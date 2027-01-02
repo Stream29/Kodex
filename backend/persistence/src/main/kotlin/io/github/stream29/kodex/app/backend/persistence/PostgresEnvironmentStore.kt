@@ -9,14 +9,11 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
-import io.github.stream29.kodex.environment.host.EnvironmentHandshakePreflight
-import io.github.stream29.kodex.environment.host.EnvironmentHandshakeRegisterResult
 import io.github.stream29.kodex.environment.host.EnvironmentHandshakeRegistration
 import io.github.stream29.kodex.environment.host.EnvironmentScopeTransferResult
 import io.github.stream29.kodex.environment.host.EnvironmentStore
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
-import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
@@ -27,7 +24,6 @@ import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
-import java.sql.Connection
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineDispatcher
@@ -91,54 +87,6 @@ public class PostgresEnvironmentStore(
         listOf(environmentId, ownerKind, tenantId, userId, displayName, customDisplayName, osPlatform, hostname, revokedAt, lastHeartbeatAt, createdAt)
     }
 
-    private class HandshakeAbortBeforeCommit : RuntimeException()
-
-    private fun Long.toOptionalConnectionGeneration(): ConnectionGeneration? =
-        if (this >= 1L) ConnectionGeneration(this) else null
-
-    private fun JdbcTransaction.applyHandshakeStatementTimeouts(
-        lockTimeoutMs: Long = HandshakePgLockTimeoutMillis,
-        statementTimeoutMs: Long = HandshakePgStatementTimeoutMillis,
-    ) {
-        val jdbc = connection.connection as Connection
-        jdbc.createStatement().use { stmt ->
-            stmt.execute("SET LOCAL lock_timeout = '${lockTimeoutMs}ms'")
-            stmt.execute("SET LOCAL statement_timeout = '${statementTimeoutMs}ms'")
-        }
-    }
-
-    override fun inspectHandshakeEnvironment(environmentId: EnvironmentId): EnvironmentHandshakePreflight? =
-        database.transaction {
-            env.select(
-                env.ownerKind, env.tenantId, env.userId, env.nextConnectionGeneration, env.lastHeartbeatAt,
-            ).where { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() }
-                .singleOrNull()?.let { row ->
-                    EnvironmentHandshakePreflight(
-                        owner = row.environmentOwner(),
-                        currentGeneration = row[env.nextConnectionGeneration].toOptionalConnectionGeneration(),
-                        lastHeartbeatAt = row[env.lastHeartbeatAt]?.normalizeToPostgresMicros(),
-                    )
-                }
-        }
-
-    override fun inspectHandshakeEnvironmentLocked(environmentId: EnvironmentId): EnvironmentHandshakePreflight? =
-        database.transaction {
-            applyHandshakeStatementTimeouts()
-            env.select(
-                env.revokedAt, env.ownerKind, env.tenantId, env.userId, env.nextConnectionGeneration, env.lastHeartbeatAt,
-            ).where { env.environmentId eq environmentId.value }
-                .forUpdate()
-                .singleOrNull()
-                ?.takeIf { it[env.revokedAt] == null }
-                ?.let { row ->
-                    EnvironmentHandshakePreflight(
-                        owner = row.environmentOwner(),
-                        currentGeneration = row[env.nextConnectionGeneration].toOptionalConnectionGeneration(),
-                        lastHeartbeatAt = row[env.lastHeartbeatAt]?.normalizeToPostgresMicros(),
-                    )
-                }
-        }
-
     override fun registerHandshake(
         environmentId: EnvironmentId,
         displayName: String,
@@ -146,109 +94,43 @@ public class PostgresEnvironmentStore(
         hostname: String,
         discoveredShells: List<AutoDetectedShell>,
         hostDefaultShell: String?,
-    ): EnvironmentHandshakeRegistration? = when (
-        val res = registerHandshakeAttempt(
-            environmentId = environmentId,
-            displayName = displayName,
-            osPlatform = osPlatform,
-            hostname = hostname,
-            discoveredShells = discoveredShells,
-            hostDefaultShell = hostDefaultShell,
-        )
-    ) {
-        is EnvironmentHandshakeRegisterResult.Committed -> res.registration
-        else -> null
-    }
-
-    override fun registerHandshakeAttempt(
-        environmentId: EnvironmentId,
-        displayName: String,
-        osPlatform: OsPlatform,
-        hostname: String,
-        discoveredShells: List<AutoDetectedShell>,
-        hostDefaultShell: String?,
-        expectedOwner: ResourceOwner?,
-        expectedPreviousGeneration: ConnectionGeneration?,
-        checkExpectedPreviousGeneration: Boolean,
-        beforeCommit: ((EnvironmentHandshakeRegistration) -> Boolean)?,
-    ): EnvironmentHandshakeRegisterResult {
+    ): EnvironmentHandshakeRegistration? {
         val name = displayName.trim()
         val host = hostname.trim()
         require(name.isNotEmpty()) { "Environment displayName must not be blank." }
         require(host.isNotEmpty()) { "Environment hostname must not be blank." }
-        return try {
-            namedEnvironmentTransaction {
-                applyHandshakeStatementTimeouts()
-                val row = env.select(
-                    env.revokedAt, env.ownerKind, env.tenantId, env.userId,
-                    env.autoDetectedShellsJson, env.hostDefaultShell, env.nextConnectionGeneration,
-                ).where { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() }
-                    .forUpdate().singleOrNull()
-                    ?: return@namedEnvironmentTransaction EnvironmentHandshakeRegisterResult.Revoked
-                val rowOwner = row.environmentOwner()
-                if (expectedOwner != null && rowOwner != expectedOwner) {
-                    return@namedEnvironmentTransaction EnvironmentHandshakeRegisterResult.OwnerChanged(rowOwner)
+        return namedEnvironmentTransaction {
+            val row = env.select(
+                env.revokedAt, env.autoDetectedShellsJson, env.hostDefaultShell, env.nextConnectionGeneration,
+            ).where { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() }
+                .forUpdate().singleOrNull() ?: return@namedEnvironmentTransaction null
+            val shells = if (discoveredShells.isNotEmpty() || hostDefaultShell != null) {
+                row.shellState(environmentId, osPlatform).withDetectedShells(discoveredShells, hostDefaultShell)
+            } else null
+            env.updateReturning(
+                listOf(env.nextConnectionGeneration, env.ownerKind, env.tenantId, env.userId),
+                where = { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() },
+            ) {
+                it[env.displayName] = name
+                it[env.osPlatform] = osPlatform.name
+                it[env.hostname] = host
+                it[env.lastHeartbeatAt] = clock.now()
+                if (shells != null) {
+                    it[env.autoDetectedShellsJson] = encodeAutoDetectedShells(shells.autoDetected)
+                    it[env.hostDefaultShell] = shells.hostDefaultShell
                 }
-                val previousGeneration = row[env.nextConnectionGeneration].toOptionalConnectionGeneration()
-                if (checkExpectedPreviousGeneration && previousGeneration != expectedPreviousGeneration) {
-                    return@namedEnvironmentTransaction EnvironmentHandshakeRegisterResult.AbortedBeforeCommit
-                }
-                val shells = if (discoveredShells.isNotEmpty() || hostDefaultShell != null) {
-                    row.shellState(environmentId, osPlatform).withDetectedShells(discoveredShells, hostDefaultShell)
-                } else null
-                val registration = env.updateReturning(
-                    listOf(env.nextConnectionGeneration, env.ownerKind, env.tenantId, env.userId),
-                    where = { (env.environmentId eq environmentId.value) and env.revokedAt.isNull() },
-                ) {
-                    it[env.displayName] = name
-                    it[env.osPlatform] = osPlatform.name
-                    it[env.hostname] = host
-                    it[env.lastHeartbeatAt] = clock.now()
-                    if (shells != null) {
-                        it[env.autoDetectedShellsJson] = encodeAutoDetectedShells(shells.autoDetected)
-                        it[env.hostDefaultShell] = shells.hostDefaultShell
-                    }
-                    it[env.nextConnectionGeneration] = env.nextConnectionGeneration + 1L
-                }.singleOrNull()?.let {
-                    EnvironmentHandshakeRegistration(
-                        generation = ConnectionGeneration(it[env.nextConnectionGeneration]),
-                        owner = it.environmentOwner(),
-                        previousGeneration = previousGeneration,
-                    )
-                } ?: return@namedEnvironmentTransaction EnvironmentHandshakeRegisterResult.Revoked
-                if (beforeCommit != null && !beforeCommit(registration)) {
-                    throw HandshakeAbortBeforeCommit()
-                }
-                EnvironmentHandshakeRegisterResult.Committed(registration)
+                it[env.nextConnectionGeneration] = env.nextConnectionGeneration + 1L
+            }.singleOrNull()?.let {
+                EnvironmentHandshakeRegistration(
+                    generation = ConnectionGeneration(it[env.nextConnectionGeneration]),
+                    owner = it.environmentOwner(),
+                )
             }
-        } catch (_: HandshakeAbortBeforeCommit) {
-            EnvironmentHandshakeRegisterResult.AbortedBeforeCommit
         }
     }
 
-    override fun rollbackUnpublishedGeneration(
-        environmentId: EnvironmentId,
-        expectedNewGeneration: ConnectionGeneration,
-        previousGeneration: ConnectionGeneration?,
-    ): Boolean = database.transaction {
-        applyHandshakeStatementTimeouts()
-        val restoreValue = previousGeneration?.value ?: 0L
-        env.update({
-            (env.environmentId eq environmentId.value) and
-                env.revokedAt.isNull() and
-                (env.nextConnectionGeneration eq expectedNewGeneration.value)
-        }) {
-            it[env.nextConnectionGeneration] = restoreValue
-        } == 1
-    }
-
-    private companion object {
-        private const val HandshakePgLockTimeoutMillis: Long = 2_000L
-        private const val HandshakePgStatementTimeoutMillis: Long = 3_000L
-    }
-
     private fun <T> namedEnvironmentTransaction(block: JdbcTransaction.() -> T): T = try {
-        database.transaction(block)
+        database.transaction(block = block)
     } catch (failure: PostgresFailure) {
         if (failure.kind != PostgresErrorKind.UniqueViolation) throw failure
         throw IllegalArgumentException("Environment name is already in use.")

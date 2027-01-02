@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
@@ -19,8 +16,6 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Global parts of FrontendApplicationBinding; Agent view lifetimes remain with their own adapter. */
@@ -34,11 +29,7 @@ public class FrontendGlobalDomains internal constructor(
     public val newLineKey: StateFlow<NewLineKey>,
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
-    public val sessionGroups: SessionGroupReads,
-    public val catalogChanges: SharedFlow<Long>,
     public val recentDirectories: RecentDirectoriesRegistry,
-    public val catalogInvalidations: CatalogInvalidationSource? = null,
-    public val tabInvalidations: Flow<Pair<CatalogInvalidation, Long?>>? = null,
 )
 
 /** An outer null status in [onAccountEmailStatus] only notifies that the prior observation is invalidated. */

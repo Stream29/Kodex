@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -262,35 +261,6 @@ public interface KodexAgentStorage {
         limit: Int = Int.MAX_VALUE,
         direction: CommitGroupPageDirection = CommitGroupPageDirection.First,
     ): List<IndexedAgentCommit> = error("Part-bounded reads are unavailable on this storage.")
-
-    /**
-     * Reads one bounded page of typed narrow [DispatchFactRow] entries in the half-open part
-     * interval `(afterExclusive, (through.headIndex, throughPartIndex)]` (or from `(1, 0)` when
-     * [afterExclusive] is `null`), filtered by [kinds] and leaf discriminators before selecting
-     * [limit] parts from [direction].
-     *
-     * Returned [DispatchFactPage.items] are always sorted in strictly ascending `(commitIndex, partIndex)`
-     * order. [limit] counts projected parts, never whole commit groups; `0` still enforces
-     * [through.revertClock] and reports whether a matching part exists via [DispatchFactPage.hasMore];
-     * [Int.MAX_VALUE] means unlimited (`hasMore = false`).
-     *
-     * Backends must enforce [through.revertClock] even for empty reads, clamp the upper bound via
-     * [clampDispatchReadUpperBound], populate each row's complete intra-group [DispatchFactRow.groupParts]
-     * from index/type metadata without decoding unrelated sibling payloads, and never fall back to
-     * decoding full historical payloads (checkpoints, tools, message bodies, Gemini steps, or
-     * settings instructions/option catalogs) before filtering.
-     *
-     * @throws IllegalArgumentException if [throughPartIndex] < 0 or [limit] < 0.
-     * @throws RevertClockMismatchException if the storage's current revert clock differs from [through.revertClock].
-     */
-    public suspend fun readDispatchFactPage(
-        through: TimelineHead,
-        kinds: Set<DispatchFactKind>,
-        afterExclusive: HistoryPosition? = null,
-        throughPartIndex: Int = Int.MAX_VALUE,
-        limit: Int = DispatchReadPaging.DefaultPageSize,
-        direction: CommitGroupPageDirection = CommitGroupPageDirection.First,
-    ): DispatchFactPage = error("Dispatch fact projection reads are unavailable on this storage.")
 
     public suspend fun readCommitGroupPage(
         range: LongRange,
@@ -686,56 +656,52 @@ public data class DeferredProgressNote(
     }
 }
 
-/** Local evidence only. Neither negative result proves that the original write did not happen. */
-public sealed interface AcpDispatchReadback {
-    public data class Unique(
-        public val position: HistoryPosition,
-        public val frontier: MainTrackFrontier,
-    ) : AcpDispatchReadback
+/** Private current-session lookup for an authorized observer. No write or dispatch capability. */
+public interface AcpSessionReader : KodexAgentStorage {
+    /** Obtain the exact clocks, status, physical head part and pending snapshot in one store read. */
+    public suspend fun executionBoundary(): ExecutionBoundary
 
-    public data object NoMatch : AcpDispatchReadback
-    public data object Unknown : AcpDispatchReadback
-
-    public companion object {
-        /** [parts] is the first two main-track parts in (before, now], without a cursor filter. */
-        public fun fromLockedParts(
-            before: MainTrackFrontier,
-            now: MainTrackFrontier,
-            expectedCursor: Continuation.Acp,
-            parts: List<IndexedAgentCommit>,
-        ): AcpDispatchReadback {
-            if (now.mainTrackIndex < before.mainTrackIndex || expectedCursor.waitingForAskIds != emptySet<AskId>() ||
-                expectedCursor.lastDispatchedCommitIndex == null
-            ) return Unknown
-            if (now.mainTrackIndex == before.mainTrackIndex) return NoMatch
-            if (parts.isEmpty()) return Unknown
-            val only = parts.singleOrNull() ?: return NoMatch
-            // The upper bound is itself a main-track position. A truncated range cannot prove C.
-            if (only.commitIndex != now.mainTrackIndex) return Unknown
-            if (only.partIndex != 0 || only.commit != expectedCursor) return NoMatch
-            return Unique(only.position, now)
-        }
-    }
+    /** Read only the current agent's private cursor, conditional on the same durable cut. */
+    public suspend fun readAcpCursor(expected: ExecutionBoundary): AcpSessionCursor?
 }
 
-public interface MutableKodexAgentStorage : KodexAgentStorage {
+public interface MutableKodexAgentStorage : AcpSessionReader {
+    /** Lock, check the exact cut and holder, then write the group and its associated effects once. */
+    public suspend fun commitExecutionIfAt(write: ExecutionWrite): Long
+
+    /** Wait for the writer under the same lock order and prove the exact result, never re-dispatch. */
+    public suspend fun reconcileExecution(write: ExecutionWrite): ExecutionWriteResult
+
+    /** Resolve the answer delivery sources for this exact external session through the physical head. */
+    public suspend fun readAcpQuestions(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+    ): AcpQuestionObligations
+
+    /**
+     * Under the agent lock, compare the entire K, e/k, open turn and question obligations.
+     * For native compaction, persist only the corresponding pre-reclaim source in this transaction.
+     * A lost response is reconciled before granting permission to touch the remote session.
+     */
+    public suspend fun takeAcpCursorIfAt(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+        expectedLeaseId: String,
+        preReclaim: ManualCompactionPreReclaimSource?,
+    ): Unit
+
+    /** Compare the exact old clock and state under lock. A stale close cannot seal a successor. */
+    public suspend fun sealTurnIfAt(
+        expected: ExecutionBoundary,
+        target: TurnStatus,
+    ): Boolean
+
     public suspend fun beginTurn(
         expectedTurnClock: TurnClock? = null,
         verifyLease: (() -> Unit)? = null,
     ): Pair<TimelineHead, MainTrackFrontier>
 
     public suspend fun stopTurn(turnClock: TurnClock): Boolean = false
-
-    /**
-     * Reconcile only a lost ordinary ACP dispatch commit on this writer's open turn.
-     * Under the agent lock, check both clocks and invoke the trusted, local-only
-     * [verifyLease] fence. The lower bound is not a current-frontier equality guard.
-     */
-    public suspend fun readBackAcpDispatch(
-        before: MainTrackFrontier,
-        expectedCursor: Continuation.Acp,
-        verifyLease: () -> Unit,
-    ): AcpDispatchReadback
 
     public suspend fun commitInitial(
         expectedRevertClock: RevertClock,
@@ -785,6 +751,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedLeaseId: String? = null,
         sourceEventIds: Map<Int, String> = emptyMap(),
         pendingFence: ManualCompactionPendingFence? = null,
+        acp: AcpCursorChange? = null,
     ): ManualCompactionCommitResult = error("Manual compaction receipts are unavailable on this storage.")
 
     /**
@@ -794,22 +761,36 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
      * Validation order under the storage write lock:
      * 1. Check [revertClock] (else [RevertClockMismatchException]).
      * 2. Check [turnClock], and if [expectedLeaseId] is non-null require the turn to still be open
-     *    (else [MainTrackFrontierMismatchException]).
-     * 3. Look up committed source IDs for [batch.sourceEventIds] values and run [prepareFailureBatch]:
+     *    (else [MainTrackFrontierMismatchException]). When [expectedLeaseId] is `null` (inherited
+     *    cancelling settlement after PG pre-seal set `turn_status = 'parked'`), [verifyLease] re-checks
+     *    the inheritor's active lease under the same write lock before any write or flag clearance.
+     * 3. If [verifyLease] is non-null, invoke it under the write lock before mutating history or
+     *    clearing `cancelling_handoff_pending`; any thrown failure aborts the transaction.
+     * 4. Look up committed source IDs for [batch.sourceEventIds] values and run [prepareFailureBatch]:
      *    - On [FailureBatchPlan.AlreadyCommitted]: require `mainTrackIndex <= actualMainTrackIndex`
      *      (else [MainTrackFrontierMismatchException]), locate the exact row carrying
      *      [FailureBatchInput.primarySourceEventId], require it to be `Completed.Failure`
-     *      (else [DuplicateSourceEventException]), and return [FailureBatchReceipt.AlreadyCommitted]
-     *      with that row's `commit_index` and [FailureBatchPlan.ackableSourceEventIds] without mutating.
+     *      (else [DuplicateSourceEventException]), and when `turnClock.value > 0L` and
+     *      `batch.primarySourceEventId == turnFailureReceiptSourceEventId(revertClock, turnClock)`
+     *      conditionally clear `cancelling_handoff_pending = false` for the locked [turnClock] in
+     *      the same transaction without appending history, advancing `durableVersion`, or emitting
+     *      duplicate completion events; return [FailureBatchReceipt.AlreadyCommitted] with that
+     *      row's `commit_index`, [FailureBatchPlan.ackableSourceEventIds], and the exact
+     *      [FailureBatchReceipt.cancellingHandoffCleared] proof (never inferred from `turn_status`).
      *    - On [FailureBatchPlan.Write]: require `mainTrackIndex == actualMainTrackIndex`
      *      (else [MainTrackFrontierMismatchException]), validate and transform the batch
      *      ([validateCommitBatch], ACP native ask effects), resolve sources with
      *      [resolveBatchSourceEventIds] (`RejectBatch` for explicit sources, `AbsorbInferredEvent`
      *      for derived dynamic events), persist atomically (publishing completion where supported),
-     *      and return [FailureBatchReceipt.Written] with the allocated `commit_index`, actual stored
-     *      commits, and [FailureBatchPlan.ackableSourceEventIds].
+     *      and when `turnClock.value > 0L` and
+     *      `batch.primarySourceEventId == turnFailureReceiptSourceEventId(revertClock, turnClock)`
+     *      clear `cancelling_handoff_pending = false` for the locked [turnClock] in the same
+     *      transaction; return [FailureBatchReceipt.Written] with the allocated `commit_index`,
+     *      actual stored commits, [FailureBatchPlan.ackableSourceEventIds], and
+     *      [FailureBatchReceipt.cancellingHandoffCleared].
      *
-     * Unknown write outcomes must propagate as exceptions without fabricating a receipt.
+     * Unknown write outcomes must propagate as exceptions without fabricating a receipt or
+     * asserting `cancelling_handoff_pending = false`.
      */
     public suspend fun commitFailureBatchIfAt(
         revertClock: RevertClock,
@@ -818,7 +799,56 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         batch: FailureBatchInput,
         timestamp: Instant = Clock.System.now(),
         expectedLeaseId: String? = null,
+        verifyLease: (() -> Unit)? = null,
     ): FailureBatchReceipt
+
+    /**
+     * Dedicated conditional non-write settlement transaction for all `failActiveTurn` early-return
+     * paths under an inherited cancelling handoff (`handoff == true`, §3.4).
+     *
+     * Validation and classification under the storage write lock (`FOR NO KEY UPDATE` on PG):
+     * 1. Require `turnClock.value > 0L`.
+     * 2. Lock the agent record and sample the authoritative same-lock `(lockedRevertClock,
+     *    lockedTurnClock, lockedTurnOpen, lockedCancellingHandoffPending)`. If
+     *    `lockedTurnClock != turnClock`, do not mutate and return
+     *    [CancellingHandoffSettlementReceipt.Unconfirmed].
+     * 3. Invoke [verifyLease] under the write lock to re-verify the inheritor's active lease on
+     *    [turnClock]; any thrown failure aborts the transaction without clearing the flag.
+     * 4. Inspect the current valid history of `lockedRevertClock`:
+     *    - If a `Completed.Failure` row carries
+     *      `source_event_id == turnFailureReceiptSourceEventId(lockedRevertClock, turnClock)`,
+     *      conditionally set `cancelling_handoff_pending = false` for the locked [turnClock] in
+     *      the same transaction and return [CancellingHandoffSettlementReceipt.AlreadySettled].
+     *    - Otherwise evaluate `val lowerBound = successLowerBoundFor(lockedRevertClock)`. Only when
+     *      `lowerBound != null` (requiring `lowerBound >= 0L`) and the latest effective main-track
+     *      execution position in `lockedRevertClock` is `Completed.Success` at
+     *      `commitIndex > lowerBound`, conditionally set `cancelling_handoff_pending = false` for
+     *      the locked [turnClock] in the same transaction and return
+     *      [CancellingHandoffSettlementReceipt.SuccessWon]. Missing `lowerBound` must never claim
+     *      `SuccessWon` from an arbitrary historical `Completed.Success`.
+     *    - Otherwise leave `cancelling_handoff_pending` untouched and return
+     *      [CancellingHandoffSettlementReceipt.Unconfirmed].
+     *
+     * Pure clearance never appends history, never advances `durableVersion`, never emits business
+     * completion events, and never treats `turn_status == 'parked'` as clearing the handoff flag.
+     * Implementations must execute real locked persistence (no no-op defaults).
+     */
+    public suspend fun settleCancellingHandoffByEvidence(
+        turnClock: TurnClock,
+        verifyLease: () -> Unit,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): CancellingHandoffSettlementReceipt.NonWrite
+
+    /**
+     * Reads the authoritative durable `(revertClock, turnClock, turnOpen, cancellingHandoffPending)`
+     * state of the agent record (§3.4), used to re-verify whether `cancelling_handoff_pending` for
+     * turn `k` is durably `false` (for example after an unknown commit outcome) before authorizing
+     * Redis `releaseAndWake(..., stopSettled = true)`.
+     *
+     * Implementations must read the real persistent `cancelling_handoff_pending` flag and must
+     * never infer clearance from `turnOpen == false` or supply a default `false`.
+     */
+    public suspend fun currentTurnHandoffStatus(): TurnHandoffStatus
 
     public suspend fun addPendingIfAt(
         revertClock: RevertClock,
@@ -935,12 +965,9 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
     /**
      * Creates an [AskUserSource.AcpNative] entry fenced to [acpDispatchFence]. Requires
-     * `source.externalSessionId == acpDispatchFence.externalSessionId` and verifies revert clock, open
-     * turn, and active non-compaction ACP cursor `(C, E)` with `waitingForAskIds == emptySet()`
-     * under the write lock before source deduplication, form validation, or ID allocation.
-     *
-     * @throws AcpNativeAskFenceMismatchException if the revert clock/turn remain valid but the active ACP
-     *   cursor no longer matches [acpDispatchFence].
+     * `source.externalSessionId == acpDispatchFence.externalSessionId`, an open turn with matching
+     * clocks, the authorized call/attachment, empty K and a current NoQuestion decision.
+     * Recheck before source deduplication, form validation or ID allocation.
      */
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
@@ -949,17 +976,13 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedRevertClock: RevertClock?,
         source: AskUserSource.AcpNative,
         acpDispatchFence: AcpNativeAskDispatchFence,
-    ): AskUserCreation = error("Fenced ACP native ask creation is not supported by this storage.")
+    ): AskUserCreation
 
-    /**
-     * Narrowly withdraws pending `SteerTurn` `AcpNative` asks present in the latest snapshot but
-     * absent from the snapshot at [fence.cursorCommitIndex], after verifying revert clock, open turn, and
-     * that the active ACP cursor still matches [fence] with `waitingForAskIds == emptySet()`.
-     */
-    public suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+    /** Close the current call's unanswered native questions only while it still owns the open turn and K is absent. */
+    public suspend fun withdrawPendingAcpNativeAsksIfOwned(
         fence: AcpNativeAskDispatchFence,
         timestamp: Instant = Clock.System.now(),
-    ): AcpNativeAskCleanupOutcome = error("ACP native ask cursor withdrawal is not supported by this storage.")
+    ): Boolean
 
     /**
      * Checks [expectedRevertClock], existence and pending status in that order under the write lock.
@@ -1029,8 +1052,7 @@ public fun <T> List<T>.executionPositionInGroup(typeOf: (T) -> CommitType): T? =
  *
  * This return value is not nullable message text, an execution position, a completion source, or
  * an authorization token. A non-empty [Snapshot.PendingTools] snapshot wins and is returned as-is.
- * Otherwise transparent switch checkpoints ([CompactionPoint.Repaired], [CompactionPoint.Pruned],
- * [CompactionPoint.Handoff]) are filtered out and [executionPositionInGroup] is reused; any
+ * Otherwise [executionPositionInGroup] skips all transparent checkpoints; any
  * position other than [Completed.Success] (including `null`) is returned directly. When the
  * position is [Completed.Success], the last non-lifecycle, non-[CommitType.WorkReasoning] commit
  * in [CommitType.StateHistoryCommitTypes] is returned if it is [AssistantMessage.Final], otherwise
@@ -1039,12 +1061,9 @@ public fun <T> List<T>.executionPositionInGroup(typeOf: (T) -> CommitType): T? =
  */
 public fun List<AgentCommit>.finalAnswerBoundaryInGroup(): AgentCommit? {
     firstOrNull { it is Snapshot.PendingTools && it.items.isNotEmpty() }?.let { return it }
-    val effective = filterNot {
-        it is CompactionPoint.Repaired || it is CompactionPoint.Pruned || it is CompactionPoint.Handoff
-    }
-    val position = effective.executionPositionInGroup { it.commitType }
+    val position = executionPositionInGroup { it.commitType }
     if (position !is Completed.Success) return position
-    val trailing = effective.lastOrNull {
+    val trailing = lastOrNull {
         val type = it.commitType
         !type.isLifecycleDecision &&
             type != CommitType.WorkReasoning &&
@@ -1063,7 +1082,7 @@ public fun validateCommitBatch(commits: List<AgentCommit>, currentPending: () ->
             require(pending?.items.isNullOrEmpty()) { "Cannot complete with a non-empty pending snapshot." }
             if (pending == null && currentPending().isNotEmpty()) return commits + Snapshot.PendingTools(emptyList())
         }
-        CommitType.Resume, CommitType.AssistantMessageFinal, CommitType.CompactionPoint ->
+        CommitType.Resume, CommitType.AssistantMessageFinal ->
             require((pending?.items ?: currentPending()).isEmpty()) { "Cannot advance with pending tools." }
         else -> Unit
     }
@@ -1075,35 +1094,6 @@ public suspend fun KodexAgentStorage.getEffectivePendingCommitAt(
     expectedRevertClock: RevertClock? = null,
 ): IndexedAgentCommit? =
     getLastCommitsIn(1L..index, setOf(CommitType.SnapshotPendingTools), 1, expectedRevertClock).lastOrNull()
-
-/** A source on another part (e.g. switch settings) is a collision, never a checkpoint receipt. */
-public data class CompactionReceipt(public val terminal: IndexedAgentCommit?, public val sourceOccupied: Boolean)
-
-public suspend fun KodexAgentStorage.compactionReceipt(commandId: String, through: TimelineHead): CompactionReceipt {
-    val source = findSourceRow("control:$commandId", through)
-    val body = source?.commit
-    if (body is CompactionPoint && (body.commandId == null || body.commandId == commandId) ||
-        body is IndexEvent.NoSteer.CompactionRejected && body.compaction.commandId == commandId
-    ) return CompactionReceipt(source, true)
-
-    // Legacy receipts and collision rejections can have no source.
-    var end = through.headIndex
-    val types = setOf(CommitType.CompactionPoint, CommitType.IndexEventNoSteer)
-    while (end > 0) {
-        val page = getLastCommitsIn(1L..end, types, 64, through.revertClock)
-        if (page.isEmpty()) break
-        val row = page.lastOrNull {
-            when (val commit = it.commit) {
-                is CompactionPoint -> source == null && commit.commandId == commandId
-                is IndexEvent.NoSteer.CompactionRejected -> commit.compaction.commandId == commandId
-                else -> false
-            }
-        }
-        if (row != null) return CompactionReceipt(row, source != null)
-        end = page.first().commitIndex - 1
-    }
-    return CompactionReceipt(null, source != null)
-}
 
 public suspend fun KodexAgentStorage.getCommitsIn(
     range: LongRange,

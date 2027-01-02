@@ -6,6 +6,7 @@ plugins {
 
 dependencies {
     api(project(":auth-contract"))
+    implementation(project(":utils-coroutines"))
     implementation(project(":utils-diagnostics"))
     api(project(":tool-spawn-terminal-contract"))
     api(project(":agent-core-identity"))

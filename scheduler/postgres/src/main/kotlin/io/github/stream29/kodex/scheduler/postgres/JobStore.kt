@@ -67,7 +67,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
     }
 
     override fun <P : Any> inspect(ref: JobRef<P>): JobSnapshot? =
-        query("SELECT $JobSnapshotColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ?", ref.kind.value, ref.key.value) {
+        query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ?", ref.kind.value, ref.key.value) {
             jobSnapshot()
         }.singleOrNull()
 
@@ -77,7 +77,7 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         val connection = jdbc
         val array = connection.createArrayOf("text", keys.map(JobKey::value).toTypedArray())
         try {
-            return query("SELECT $JobSnapshotColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ANY (?)", def.kind.value, array) {
+            return query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ANY (?)", def.kind.value, array) {
                 JobKey(getString("job_key")) to jobSnapshot()
             }.toMap()
         } finally {
@@ -199,28 +199,134 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         )
     }
 
-    fun expireExhausted(limit: Int): List<DeadLetterRecord> {
-        val records = query(
+    /**
+     * Phase 1 of `expireExhausted` (§2.5): bounded read-only candidate key discovery without
+     * acquiring any `scheduled_jobs` row lock.
+     */
+    fun findExpiredExhaustedCandidates(limit: Int): List<ExpiredExhaustedCandidate> {
+        checkScope()
+        require(limit > 0) { "Expired candidate limit must be positive." }
+        return query(
             """
-            WITH picked AS (
-                SELECT kind, job_key FROM scheduled_jobs
-                WHERE status = '$Claimed' AND lease_until <= ? AND attempt = max_attempts
-                ORDER BY lease_until, kind, job_key LIMIT ? FOR UPDATE SKIP LOCKED
-            )
-            UPDATE scheduled_jobs j
-            SET status = '$DeadLetter', lease_owner = NULL, lease_until = NULL, last_error = 'LEASE_EXPIRED_UNKNOWN'
-            FROM picked p WHERE (j.kind, j.job_key) = (p.kind, p.job_key)
-            RETURNING j.kind, j.job_key, j.revision, j.fire_seq, j.scheduled_at, j.attempt, j.last_error
+            SELECT kind, job_key, revision, fire_seq, scheduled_at, lease_owner, attempt, max_attempts
+            FROM scheduled_jobs
+            WHERE status = '$Claimed' AND lease_until <= ? AND attempt = max_attempts
+            ORDER BY lease_until, kind, job_key
+            LIMIT ?
             """.trimIndent(),
-            databaseNow(), limit, read = ResultSet::deadLetterRecord,
-        )
-        if (records.isNotEmpty()) {
-            transaction.hintAfterCommit(JobHint.Dead)
-            for (record in records) {
-                transaction.hintScheduleCatalogIfApplicable(record.id.kind, record.id.key)
+            databaseNow(),
+            limit,
+        ) {
+            ExpiredExhaustedCandidate(
+                id = fireId(),
+                due = instant("scheduled_at"),
+                leaseOwner = requireNotNull(nullableLong("lease_owner")),
+                attempt = getInt("attempt"),
+                maxAttempts = getInt("max_attempts"),
+            )
+        }
+    }
+
+    /**
+     * Phase 2 of `expireExhausted` for non-domain-governed job kinds: locks candidate rows in
+     * canonical `(kind COLLATE "C", job_key COLLATE "C")` order with `SKIP LOCKED` and rechecks
+     * candidate identity, lease owner, expiry, and attempt exhaustion under lock.
+     */
+    fun expireExhaustedDirect(candidates: List<ExpiredExhaustedCandidate>): List<DeadLetterRecord> {
+        checkScope()
+        if (candidates.isEmpty()) return emptyList()
+        require(candidates.none { it.id.kind == JobKind.ScheduleFire }) {
+            "JobKind '${JobKind.ScheduleFire.value}' requires two-phase domain settlement and cannot use direct expireExhausted."
+        }
+        val connection = jdbc
+        val arrays = ArrayList<java.sql.Array>(6)
+        val records = try {
+            val kinds = connection.createArrayOf("text", candidates.map { it.id.kind.value }.toTypedArray()).also(arrays::add)
+            val keys = connection.createArrayOf("text", candidates.map { it.id.key.value }.toTypedArray()).also(arrays::add)
+            val revisions = connection.createArrayOf("int8", candidates.map { it.id.version.revision }.toTypedArray()).also(arrays::add)
+            val fireSeqs = connection.createArrayOf("int8", candidates.map { it.id.version.fireSeq }.toTypedArray()).also(arrays::add)
+            val leaseOwners = connection.createArrayOf("int8", candidates.map { it.leaseOwner }.toTypedArray()).also(arrays::add)
+            val attempts = connection.createArrayOf("int4", candidates.map { it.attempt }.toTypedArray()).also(arrays::add)
+            query(
+                """
+                WITH candidates(kind, job_key, revision, fire_seq, lease_owner, attempt) AS (
+                    SELECT *
+                    FROM ROWS FROM (
+                        pg_catalog.unnest(?::text[]),
+                        pg_catalog.unnest(?::text[]),
+                        pg_catalog.unnest(?::bigint[]),
+                        pg_catalog.unnest(?::bigint[]),
+                        pg_catalog.unnest(?::bigint[]),
+                        pg_catalog.unnest(?::integer[])
+                    )
+                ),
+                picked AS (
+                    SELECT j.kind, j.job_key
+                    FROM scheduled_jobs j
+                    JOIN candidates c
+                      ON j.kind = c.kind COLLATE "C"
+                     AND j.job_key = c.job_key COLLATE "C"
+                     AND j.revision = c.revision
+                     AND j.fire_seq = c.fire_seq
+                     AND j.lease_owner = c.lease_owner
+                     AND j.attempt = c.attempt
+                    WHERE j.status = '$Claimed'
+                      AND j.lease_until <= ?
+                      AND j.attempt = j.max_attempts
+                    ORDER BY j.kind COLLATE "C", j.job_key COLLATE "C"
+                    FOR UPDATE OF j SKIP LOCKED
+                )
+                UPDATE scheduled_jobs j
+                SET status = '$DeadLetter', lease_owner = NULL, lease_until = NULL, last_error = '$LeaseExpiredUnknownError'
+                FROM picked p
+                WHERE j.kind = p.kind AND j.job_key = p.job_key
+                RETURNING j.kind, j.job_key, j.revision, j.fire_seq, j.scheduled_at, j.attempt, j.last_error
+                """.trimIndent(),
+                kinds,
+                keys,
+                revisions,
+                fireSeqs,
+                leaseOwners,
+                attempts,
+                databaseNow(),
+                read = ResultSet::deadLetterRecord,
+            )
+        } finally {
+            for (array in arrays) {
+                runCatching { array.free() }
             }
         }
+        if (records.isNotEmpty()) {
+            transaction.hintAfterCommit(JobHint.Dead)
+        }
         return records
+    }
+
+    /**
+     * Phase 2 of `expireExhausted` for a domain-governed job kind, invoked strictly after the
+     * enclosing [PgJobDomainSettler] acquired canonical upstream locks (`users/Tree -> agents -> schedules`).
+     */
+    fun settleExpiredExhaustedLocked(candidate: ExpiredExhaustedCandidate): JobTransitionOutcome {
+        checkScope()
+        val row = lock(candidate.id.kind, candidate.id.key) ?: return JobTransitionOutcome.Skipped
+        val time = databaseNow()
+        if (!row.matchesExpiredCandidate(candidate, time)) return JobTransitionOutcome.Skipped
+        val before = row.toJobSnapshot()
+        update(
+            """
+            UPDATE scheduled_jobs
+            SET status = '$DeadLetter', lease_owner = NULL, lease_until = NULL, last_error = '$LeaseExpiredUnknownError'
+            WHERE kind = ? AND job_key = ?
+            """.trimIndent(),
+            row.id.kind.value,
+            row.id.key.value,
+        )
+        transaction.hintAfterCommit(JobHint.Dead)
+        transaction.hintScheduleCatalogIfApplicable(row.id.kind, row.id.key)
+        return JobTransitionOutcome.DeadLettered(
+            before = before,
+            record = DeadLetterRecord(row.id, row.due, row.attempt, LeaseExpiredUnknownError),
+        )
     }
 
     fun claim(slots: Int, expiredFirst: Boolean, lease: Duration): List<Claim> {
@@ -276,7 +382,17 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         return true
     }
 
-    fun succeed(claim: Claim, effect: PgEffect, checkActive: () -> Unit) {
+    /** Direct `succeed` for non-domain-governed job kinds; rejects [JobKind.ScheduleFire]. */
+    fun succeedDirect(claim: Claim, effect: PgEffect, checkActive: () -> Unit) {
+        checkScope()
+        require(claim.id.kind != JobKind.ScheduleFire) {
+            "JobKind '${JobKind.ScheduleFire.value}' requires same-connection domain settlement and cannot use direct succeed."
+        }
+        settleSucceedLocked(claim, effect, checkActive)
+    }
+
+    fun settleSucceedLocked(claim: Claim, effect: PgEffect, checkActive: () -> Unit): JobTransitionOutcome {
+        checkScope()
         val effectTime = databaseNow()
         checkActive()
         try {
@@ -298,11 +414,14 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         } catch (_: IllegalArgumentException) {
             throw JobExecutionFailure("INVALID_NEXT_TRIGGER", permanent = true)
         }
-        if (next == null) {
+        val before = row.toJobSnapshot()
+        val outcome = if (next == null) {
             update("DELETE FROM scheduled_jobs WHERE kind = ? AND job_key = ?", claim.id.kind.value, claim.id.key.value)
             transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
+            JobTransitionOutcome.Completed(before = before)
         } else {
             if (row.id.version.fireSeq == Long.MAX_VALUE) throw JobExecutionFailure("GENERATION_EXHAUSTED", permanent = true)
+            val nextVersion = row.id.version.copy(fireSeq = row.id.version.fireSeq + 1L)
             update(
                 """
                 UPDATE scheduled_jobs
@@ -314,14 +433,42 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             )
             transaction.hintAfterCommit(JobHint.Ready)
             transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
+            JobTransitionOutcome.Rescheduled(
+                before = before,
+                nextVersion = nextVersion,
+                nextScheduledAt = next,
+            )
         }
         checkActive()
+        return outcome
     }
 
-    fun fail(claim: Claim, retry: RetryPolicy?, reason: JobExecutionFailure): DeadLetterRecord? {
-        val row = lock(claim.id.kind, claim.id.key) ?: return null
+    /**
+     * Phase 1 of `fail` (§2.5): read-only lease-ownership check without acquiring any
+     * `scheduled_jobs` row lock.
+     */
+    fun peekOwnedFailCandidate(claim: Claim): OwnedFailCandidate? {
+        checkScope()
+        val row = readUnlocked(claim.id.kind, claim.id.key) ?: return null
+        if (!row.owns(claim, databaseNow())) return null
+        return OwnedFailCandidate(row.id, row.due, row.attempt, row.maxAttempts)
+    }
+
+    /** Direct `fail` for non-domain-governed job kinds; rejects [JobKind.ScheduleFire]. */
+    fun failDirect(claim: Claim, retry: RetryPolicy?, reason: JobExecutionFailure): DeadLetterRecord? {
+        checkScope()
+        require(claim.id.kind != JobKind.ScheduleFire) {
+            "JobKind '${JobKind.ScheduleFire.value}' requires two-phase domain settlement and cannot use direct fail."
+        }
+        return (settleClaimFailureLocked(claim, retry, reason) as? JobTransitionOutcome.DeadLettered)?.record
+    }
+
+    fun settleClaimFailureLocked(claim: Claim, retry: RetryPolicy?, reason: JobExecutionFailure): JobTransitionOutcome {
+        checkScope()
+        val row = lock(claim.id.kind, claim.id.key) ?: return JobTransitionOutcome.Skipped
         val time = databaseNow()
-        if (!row.owns(claim, time)) return null
+        if (!row.owns(claim, time)) return JobTransitionOutcome.Skipped
+        val before = row.toJobSnapshot()
         var code = reason.code
         val retryAt = if (reason.permanent || row.attempt >= row.maxAttempts || retry == null) {
             null
@@ -344,7 +491,14 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             )
             transaction.hintAfterCommit(JobHint.Ready)
             transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
-            return null
+            return JobTransitionOutcome.Retried(
+                before = before,
+                id = claim.id,
+                scheduledAt = row.due,
+                readyAt = retryAt,
+                attempt = row.attempt,
+                lastError = code,
+            )
         }
         update(
             """
@@ -356,7 +510,10 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
         )
         transaction.hintAfterCommit(JobHint.Dead)
         transaction.hintScheduleCatalogIfApplicable(claim.id.kind, claim.id.key)
-        return DeadLetterRecord(claim.id, row.due, row.attempt, code)
+        return JobTransitionOutcome.DeadLettered(
+            before = before,
+            record = DeadLetterRecord(claim.id, row.due, row.attempt, code),
+        )
     }
 
     private fun exists(kind: JobKind, key: JobKey): Boolean =
@@ -364,13 +521,20 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
             getBoolean(1)
         }.single()
 
-    private fun lock(kind: JobKind, key: JobKey): LockedJob? =
-        query("SELECT $JobLockColumns FROM scheduled_jobs WHERE kind = ? AND job_key = ? FOR UPDATE", kind.value, key.value) {
-            LockedJob(
-                fireId(), instant("scheduled_at"), getString("status"), getLong("lease_owner"),
-                nullableInstant("lease_until"), getInt("attempt"), getInt("max_attempts"), storedSpec(),
-            )
+    private fun readUnlocked(kind: JobKind, key: JobKey): LockedJob? =
+        query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ?", kind.value, key.value) {
+            lockedJob()
         }.singleOrNull()
+
+    private fun lock(kind: JobKind, key: JobKey): LockedJob? =
+        query("SELECT * FROM scheduled_jobs WHERE kind = ? AND job_key = ? FOR UPDATE", kind.value, key.value) {
+            lockedJob()
+        }.singleOrNull()
+
+    private fun ResultSet.lockedJob(): LockedJob = LockedJob(
+        fireId(), instant("scheduled_at"), getString("status"), nullableLong("lease_owner"),
+        nullableInstant("lease_until"), getInt("attempt"), getInt("max_attempts"), getString("last_error"), storedSpec(),
+    )
 
     private fun <P : Any> insert(def: JobDefinition<P>, key: JobKey, payload: P, spec: ScheduleSpec): Version? {
         val plan = spec.normalized().toStoredPlan()
@@ -420,20 +584,51 @@ internal class JobStore(private val transaction: JdbcTransaction) : JobScheduler
     }
 }
 
+internal const val LeaseExpiredUnknownError: String = "LEASE_EXPIRED_UNKNOWN"
+
 internal data class Claim(val id: FireId, val due: Instant, val owner: Long, val payload: String)
+
+internal data class ExpiredExhaustedCandidate(
+    val id: FireId,
+    val due: Instant,
+    val leaseOwner: Long,
+    val attempt: Int,
+    val maxAttempts: Int,
+)
+
+internal data class OwnedFailCandidate(
+    val id: FireId,
+    val due: Instant,
+    val attempt: Int,
+    val maxAttempts: Int,
+)
 
 private data class LockedJob(
     val id: FireId,
     val due: Instant,
     val status: String,
-    val owner: Long,
+    val owner: Long?,
     val leaseUntil: Instant?,
     val attempt: Int,
     val maxAttempts: Int,
+    val lastError: String?,
     val spec: StoredSpec,
 ) {
     fun owns(claim: Claim, time: Instant): Boolean =
         status == Claimed && id == claim.id && owner == claim.owner && leaseUntil != null && leaseUntil > time
+
+    fun matchesExpiredCandidate(candidate: ExpiredExhaustedCandidate, time: Instant): Boolean =
+        status == Claimed &&
+            id == candidate.id &&
+            owner == candidate.leaseOwner &&
+            attempt == maxAttempts &&
+            attempt == candidate.attempt &&
+            leaseUntil != null &&
+            leaseUntil <= time
+
+    fun toJobSnapshot(): JobSnapshot = JobSnapshot(
+        id.version, spec.toSchedule(due), due, jobStatusFromWire(status), attempt, lastError,
+    )
 }
 
 private data class StoredPlan(val spec: StoredSpec, val due: Instant)
@@ -460,16 +655,8 @@ private fun ScheduleSpec.toStoredPlan(): StoredPlan = when (this) {
 
 private val JobRef<*>.kind: JobKind get() = definition.kind
 
-private const val ScheduleFireJobKind: String = "schedule.fire"
-
-private const val JobSnapshotColumns: String =
-    "job_key, revision, fire_seq, spec_type, cron, zone_id, interval_us, scheduled_at, status, attempt, last_error"
-
-private const val JobLockColumns: String =
-    "kind, job_key, revision, fire_seq, scheduled_at, status, lease_owner, lease_until, attempt, max_attempts, spec_type, cron, zone_id, interval_us"
-
 private fun JdbcTransaction.hintScheduleCatalogIfApplicable(kind: JobKind, key: JobKey) {
-    if (kind.value == ScheduleFireJobKind) {
+    if (kind == JobKind.ScheduleFire) {
         val scheduleId = key.value.toLongOrNull()
         hintCatalogAfterCommit(scheduleId?.let { "$ScheduleCatalogHintPrefix$it" })
     }
@@ -486,6 +673,9 @@ private fun ResultSet.instant(column: String): Instant = requireNotNull(nullable
 private fun ResultSet.nullableInstant(column: String): Instant? =
     getObject(column, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
 
+private fun ResultSet.nullableLong(column: String): Long? =
+    getLong(column).let { if (wasNull()) null else it }
+
 private fun ResultSet.version(): Version = Version(getLong("revision"), getLong("fire_seq"))
 
 private fun ResultSet.fireId(): FireId = FireId(JobKind(getString("kind")), JobKey(getString("job_key")), version())
@@ -498,13 +688,16 @@ private fun ResultSet.storedSpec(): StoredSpec {
     return StoredSpec(getString("spec_type"), getString("cron"), getString("zone_id"), micros)
 }
 
+private fun jobStatusFromWire(status: String): JobStatus = when (status) {
+    Scheduled -> JobStatus.Scheduled
+    Claimed -> JobStatus.Claimed
+    DeadLetter -> JobStatus.DeadLetter
+    else -> error("Unknown scheduler status")
+}
+
 private fun ResultSet.jobSnapshot(): JobSnapshot {
     val due = instant("scheduled_at")
-    val status = when (getString("status")) {
-        Scheduled -> JobStatus.Scheduled
-        Claimed -> JobStatus.Claimed
-        DeadLetter -> JobStatus.DeadLetter
-        else -> error("Unknown scheduler status")
-    }
-    return JobSnapshot(version(), storedSpec().toSchedule(due), due, status, getInt("attempt"), getString("last_error"))
+    return JobSnapshot(
+        version(), storedSpec().toSchedule(due), due, jobStatusFromWire(getString("status")), getInt("attempt"), getString("last_error"),
+    )
 }

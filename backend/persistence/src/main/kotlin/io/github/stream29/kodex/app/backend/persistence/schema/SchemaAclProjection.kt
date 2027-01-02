@@ -8,6 +8,7 @@ internal const val DefaultReadOnlyRoleName: String = "kodex_sql_ro"
 internal const val PublicGranteeOid: Long = 0L
 
 private const val MaintainMinServerVersionNum: Int = 170_000
+private const val RoleSetPrivilegeMinServerVersionNum: Int = 160_000
 private const val CatalogSearchPath: String = "pg_catalog, pg_temp"
 
 internal enum class SchemaPrivilege {
@@ -176,6 +177,10 @@ internal data class SchemaAclProjection(
     val rolePrivilegesByOid: Map<Long, EffectiveRolePrivileges>,
     val roleUsageMemberships: Set<RoleMembershipPair>,
     val currentUserAdminMemberships: Set<Long>,
+    val supportsRoleSetPrivilege: Boolean = serverVersionNum >= RoleSetPrivilegeMinServerVersionNum,
+    val roleSetMemberships: Set<RoleMembershipPair> = emptySet(),
+    val roleAdminMemberships: Set<RoleMembershipPair> = emptySet(),
+    val roleMemberMemberships: Set<RoleMembershipPair> = emptySet(),
 ) {
     val currentUserRole: RoleProjection?
         get() = rolesByOid[currentUserOid]
@@ -188,6 +193,30 @@ internal data class SchemaAclProjection(
 
     fun hasRoleUsage(memberOid: Long, targetRoleOid: Long): Boolean =
         RoleMembershipPair(memberOid, targetRoleOid) in roleUsageMemberships
+
+    fun canSetRole(memberOid: Long, targetRoleOid: Long): Boolean =
+        RoleMembershipPair(memberOid, targetRoleOid) in roleSetMemberships
+
+    fun hasRoleAdmin(memberOid: Long, targetRoleOid: Long): Boolean =
+        RoleMembershipPair(memberOid, targetRoleOid) in roleAdminMemberships
+
+    fun isRoleMember(memberOid: Long, targetRoleOid: Long): Boolean =
+        RoleMembershipPair(memberOid, targetRoleOid) in roleMemberMemberships
+
+    fun setRoleTargetOidsFor(memberOid: Long): Set<Long> =
+        roleSetMemberships.asSequence()
+            .filter { it.memberOid == memberOid && it.roleOid != memberOid }
+            .mapTo(linkedSetOf(), RoleMembershipPair::roleOid)
+
+    fun adminTargetOidsFor(memberOid: Long): Set<Long> =
+        roleAdminMemberships.asSequence()
+            .filter { it.memberOid == memberOid && it.roleOid != memberOid }
+            .mapTo(linkedSetOf(), RoleMembershipPair::roleOid)
+
+    fun memberTargetOidsFor(memberOid: Long): Set<Long> =
+        roleMemberMemberships.asSequence()
+            .filter { it.memberOid == memberOid && it.roleOid != memberOid }
+            .mapTo(linkedSetOf(), RoleMembershipPair::roleOid)
 
     fun hasCurrentUserAdminOn(roleOid: Long): Boolean =
         roleOid in currentUserAdminMemberships
@@ -448,6 +477,7 @@ private fun readSchemaAclProjectionInScopedPath(
 ): SchemaAclProjection {
     val header = readHeaderState(connection, namespaceOid, schema)
     val supportsMaintain = header.serverVersionNum >= MaintainMinServerVersionNum
+    val supportsRoleSet = header.serverVersionNum >= RoleSetPrivilegeMinServerVersionNum
     val schemaAclEntries = readSchemaAclEntries(connection, namespaceOid)
     val schemaObjectAcl = SchemaObjectAcl(
         namespaceOid = header.namespaceOid,
@@ -462,6 +492,7 @@ private fun readSchemaAclProjectionInScopedPath(
     val defaultAcls = readDefaultAcls(connection, namespaceOid)
 
     val aclGranteeOids = collectNonPublicGranteeOids(schemaAclEntries, relations, functions)
+    val defaultAclGranteeOids = collectDefaultAclNonPublicGranteeOids(defaultAcls)
     val candidateRoleNames = buildSet {
         addAll(requestedRoles)
         if (includeDefaultReaderIfPresent) add(DefaultReadOnlyRoleName)
@@ -501,20 +532,49 @@ private fun readSchemaAclProjectionInScopedPath(
         }
     }
 
-    val rolesByOid = readRoles(connection, candidateRoleOids, candidateRoleNames)
+    val initialRolesByOid = readRoles(connection, candidateRoleOids, candidateRoleNames)
+    val initialRolesByName = initialRolesByOid.values.associateBy { it.name }
+
+    val initialProbeRoleOids = buildSet {
+        add(header.currentUserOid)
+        for (roleName in requestedRoles) {
+            initialRolesByName[roleName]?.let { add(it.oid) }
+        }
+        if (includeDefaultReaderIfPresent) {
+            initialRolesByName[DefaultReadOnlyRoleName]?.let { add(it.oid) }
+        }
+        for (granteeOid in aclGranteeOids) {
+            if (granteeOid in initialRolesByOid) add(granteeOid)
+        }
+        for (granteeOid in defaultAclGranteeOids) {
+            if (granteeOid in initialRolesByOid) add(granteeOid)
+        }
+        // Include relation/function default-ACL creators and SECURITY DEFINER function owners so ownership
+        // and split-role escalation verification can evaluate their USAGE and effective privileges.
+        for (def in defaultAcls) {
+            if ((def.objectTypeCode == "r" || def.objectTypeCode == "f") && def.roleOid in initialRolesByOid) {
+                add(def.roleOid)
+            }
+        }
+        for (fn in functions) {
+            if (fn.securityDefiner && fn.ownerOid in initialRolesByOid) add(fn.ownerOid)
+        }
+    }
+
+    val discoveredMemberTargetOids = readNonSuperuserMemberTargetOids(connection, initialProbeRoleOids)
+    val missingDiscoveredOids = discoveredMemberTargetOids - initialRolesByOid.keys
+    val rolesByOid = if (missingDiscoveredOids.isEmpty()) {
+        initialRolesByOid
+    } else {
+        initialRolesByOid + readRoles(connection, missingDiscoveredOids, emptySet())
+    }
     val rolesByName = rolesByOid.values.associateBy { it.name }
     val missingRequestedRoles = requestedRoles.filterTo(linkedSetOf()) { it !in rolesByName }
 
     val probeRoleOids = buildSet {
-        add(header.currentUserOid)
-        for (roleName in requestedRoles) {
-            rolesByName[roleName]?.let { add(it.oid) }
-        }
-        if (includeDefaultReaderIfPresent) {
-            rolesByName[DefaultReadOnlyRoleName]?.let { add(it.oid) }
-        }
-        for (granteeOid in aclGranteeOids) {
-            if (granteeOid in rolesByOid) add(granteeOid)
+        addAll(initialProbeRoleOids)
+        for (targetOid in discoveredMemberTargetOids) {
+            if (targetOid in rolesByOid) add(targetOid)
         }
     }
     val usageTargetRoleOids = buildSet {
@@ -528,15 +588,24 @@ private fun readSchemaAclProjectionInScopedPath(
         for (def in defaultAcls) {
             if (def.roleOid in rolesByOid) add(def.roleOid)
         }
-        // Include non-PUBLIC ACL grantee roles and all probed roles so effective privilege attribution
-        // and aclexplode closure can verify inherited grants via pg_has_role(..., 'USAGE').
+        // Include non-PUBLIC ACL & default-ACL grantee roles and all probed roles (including
+        // transitive SET/MEMBER/ADMIN targets) so ownership, inheritance, and escalation paths
+        // resolve accurately via pg_has_role(...).
         for (granteeOid in aclGranteeOids) {
+            if (granteeOid in rolesByOid) add(granteeOid)
+        }
+        for (granteeOid in defaultAclGranteeOids) {
             if (granteeOid in rolesByOid) add(granteeOid)
         }
         addAll(probeRoleOids)
     }
 
-    val roleUsageMemberships = readRoleUsageMemberships(connection, probeRoleOids, usageTargetRoleOids)
+    val roleMemberships = readRoleMemberships(
+        connection = connection,
+        memberOids = probeRoleOids,
+        targetRoleOids = usageTargetRoleOids,
+        supportsRoleSet = supportsRoleSet,
+    )
     val currentUserAdminMemberships = readAdminMemberships(connection, header.currentUserOid, rolesByOid.keys)
     val publicPrivileges = readPublicEffectivePrivileges(connection, namespaceOid, supportsMaintain)
     val rolePrivilegesByOid = readNamedRolesEffectivePrivileges(
@@ -572,8 +641,12 @@ private fun readSchemaAclProjectionInScopedPath(
         aclGranteeOids = aclGranteeOids,
         publicPrivileges = publicPrivileges,
         rolePrivilegesByOid = rolePrivilegesByOid,
-        roleUsageMemberships = roleUsageMemberships,
+        roleUsageMemberships = roleMemberships.usage,
         currentUserAdminMemberships = currentUserAdminMemberships,
+        supportsRoleSetPrivilege = supportsRoleSet,
+        roleSetMemberships = roleMemberships.setRole,
+        roleAdminMemberships = roleMemberships.admin,
+        roleMemberMemberships = roleMemberships.member,
     )
 }
 
@@ -948,6 +1021,47 @@ private fun collectNonPublicGranteeOids(
     }
 }
 
+private fun collectDefaultAclNonPublicGranteeOids(defaultAcls: List<DefaultAclEntry>): Set<Long> = buildSet {
+    for (def in defaultAcls) {
+        for (entry in def.aclEntries) {
+            if (!entry.isPublic) add(entry.granteeOid)
+        }
+    }
+}
+
+private fun readNonSuperuserMemberTargetOids(
+    connection: Connection,
+    memberOids: Set<Long>,
+): Set<Long> {
+    if (memberOids.isEmpty()) return emptySet()
+    return connection.withOidArray(memberOids) { memberArray ->
+        connection.prepareStatement(
+            """
+            SELECT DISTINCT t.oid
+            FROM pg_catalog.pg_roles m
+            CROSS JOIN pg_catalog.pg_roles t
+            WHERE m.oid = ANY (?::text[]::oid[])
+              AND NOT m.rolsuper
+              AND t.oid <> m.oid
+              AND (
+                  pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER')
+                  OR pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER WITH ADMIN OPTION')
+              )
+            ORDER BY t.oid
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setArray(1, memberArray)
+            stmt.executeQuery().use { rs ->
+                buildSet {
+                    while (rs.next()) {
+                        add(rs.getLong(1))
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun readRoles(
     connection: Connection,
     roleOids: Set<Long>,
@@ -997,32 +1111,69 @@ private fun readRoles(
     }
 }
 
-private fun readRoleUsageMemberships(
+private data class RoleMembershipMatrix(
+    val usage: Set<RoleMembershipPair>,
+    val setRole: Set<RoleMembershipPair>,
+    val admin: Set<RoleMembershipPair>,
+    val member: Set<RoleMembershipPair>,
+)
+
+private fun readRoleMemberships(
     connection: Connection,
     memberOids: Set<Long>,
-    targetOwnerOids: Set<Long>,
-): Set<RoleMembershipPair> {
-    if (memberOids.isEmpty() || targetOwnerOids.isEmpty()) return emptySet()
+    targetRoleOids: Set<Long>,
+    supportsRoleSet: Boolean,
+): RoleMembershipMatrix {
+    if (memberOids.isEmpty() || targetRoleOids.isEmpty()) {
+        return RoleMembershipMatrix(emptySet(), emptySet(), emptySet(), emptySet())
+    }
+    val setPrivilegeExpr = if (supportsRoleSet) {
+        "pg_catalog.pg_has_role(m.oid, t.oid, 'SET')"
+    } else {
+        "pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER')"
+    }
     return connection.withOidArray(memberOids) { memberArray ->
-        connection.withOidArray(targetOwnerOids) { targetArray ->
+        connection.withOidArray(targetRoleOids) { targetArray ->
             connection.prepareStatement(
                 """
-                SELECT m.oid, t.oid
+                SELECT m.oid,
+                       t.oid,
+                       pg_catalog.pg_has_role(m.oid, t.oid, 'USAGE'),
+                       $setPrivilegeExpr,
+                       pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER WITH ADMIN OPTION'),
+                       pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER')
                 FROM pg_catalog.pg_roles m
                 CROSS JOIN pg_catalog.pg_roles t
                 WHERE m.oid = ANY (?::text[]::oid[])
                   AND t.oid = ANY (?::text[]::oid[])
-                  AND pg_catalog.pg_has_role(m.oid, t.oid, 'USAGE')
+                  AND (
+                      pg_catalog.pg_has_role(m.oid, t.oid, 'USAGE')
+                      OR $setPrivilegeExpr
+                      OR pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER WITH ADMIN OPTION')
+                      OR pg_catalog.pg_has_role(m.oid, t.oid, 'MEMBER')
+                  )
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setArray(1, memberArray)
                 stmt.setArray(2, targetArray)
                 stmt.executeQuery().use { rs ->
-                    buildSet {
-                        while (rs.next()) {
-                            add(RoleMembershipPair(memberOid = rs.getLong(1), roleOid = rs.getLong(2)))
-                        }
+                    val usage = linkedSetOf<RoleMembershipPair>()
+                    val setRole = linkedSetOf<RoleMembershipPair>()
+                    val admin = linkedSetOf<RoleMembershipPair>()
+                    val member = linkedSetOf<RoleMembershipPair>()
+                    while (rs.next()) {
+                        val pair = RoleMembershipPair(memberOid = rs.getLong(1), roleOid = rs.getLong(2))
+                        if (rs.getBoolean(3)) usage.add(pair)
+                        if (rs.getBoolean(4)) setRole.add(pair)
+                        if (rs.getBoolean(5)) admin.add(pair)
+                        if (rs.getBoolean(6)) member.add(pair)
                     }
+                    RoleMembershipMatrix(
+                        usage = usage,
+                        setRole = setRole,
+                        admin = admin,
+                        member = member,
+                    )
                 }
             }
         }

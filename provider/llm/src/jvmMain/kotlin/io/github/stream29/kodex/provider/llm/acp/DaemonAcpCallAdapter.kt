@@ -5,14 +5,7 @@ import io.github.stream29.kodex.acp.backend.AcpLaunchKey
 import io.github.stream29.kodex.acp.backend.AcpLocalCallClient
 import io.github.stream29.kodex.acp.backend.AcpLocalCallEventAssembler
 import io.github.stream29.kodex.acp.backend.projectionHash
-import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
-import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
-import io.github.stream29.kodex.acp.contract.AcpRpcException
-import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
-import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
+import io.github.stream29.kodex.acp.contract.*
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -27,36 +20,24 @@ import io.github.stream29.kodex.env.protocol.AcpLocalLeaseOrigin
 import io.github.stream29.kodex.env.protocol.AcpLocalStageOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalTarget
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalCancelWriteMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalStagePayloadBytes
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import java.util.UUID
 import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.*
 
 private val AdapterLogger = KotlinLogging.logger {}
-private const val AdapterCancelTotalBudgetMs = 8_000L
-private const val AdapterCancelWriteTimeoutMs = 3_000L
+private const val AdapterCancelTotalBudgetMs = CancelTotalBudgetMs
+private const val AdapterCancelWriteTimeoutMs = MaxAcpLocalCancelWriteMillis
 private const val AdapterCancelNotReadyRetryMs = 25L
+private const val LostAuthorizeProbeTimeoutMs = MaxAcpLocalCancelWriteMillis
 private const val WorstCasePromptRpcId: Int = Int.MAX_VALUE
 private const val DefaultMaxTrackedAttachments: Int = 4_096
 private val AdapterFastCancelBackoffMs = longArrayOf(0L, 100L, 600L, 1_800L)
@@ -75,24 +56,14 @@ internal data class AcpAttachmentKey(
     val attachmentGeneration: Long,
 ) {
     fun matches(binding: AcpCallBinding): Boolean =
-        agentId == binding.call.agentId &&
-            environmentId == binding.call.environmentId.value &&
-            connectionGeneration == binding.call.generation.value &&
-            invocationId == binding.call.invocationId &&
-            bridgeId == binding.call.bridgeId &&
-            clientId == binding.call.clientId &&
-            cwd == binding.call.cwd &&
-            externalSessionId == binding.externalSessionId &&
-            attachmentGeneration == binding.attachmentGeneration
+        agentId == binding.call.agentId && environmentId == binding.call.environmentId.value &&
+            connectionGeneration == binding.call.generation.value && invocationId == binding.call.invocationId &&
+            bridgeId == binding.call.bridgeId && clientId == binding.call.clientId && cwd == binding.call.cwd &&
+            externalSessionId == binding.externalSessionId && attachmentGeneration == binding.attachmentGeneration
 }
 
-/**
- * In-memory, bounded per-attachment fingerprints of confirmed complete remote-context deliveries.
- * Never persisted: release, quarantine, compact, restart, or replica switch forces a fresh sync.
- */
-internal class AcpRemoteContextRegistry(
-    private val maxEntries: Int = DefaultMaxTrackedAttachments,
-) {
+/** Bounded in-memory remote-context fingerprints per attachment; never persisted. */
+internal class AcpRemoteContextRegistry(private val maxEntries: Int = DefaultMaxTrackedAttachments) {
     private val lock = Any()
     private val delivered = object : LinkedHashMap<AcpAttachmentKey, String>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AcpAttachmentKey, String>?): Boolean =
@@ -100,64 +71,56 @@ internal class AcpRemoteContextRegistry(
     }
 
     fun get(key: AcpAttachmentKey): String? = synchronized(lock) { delivered[key] }
-
     fun recordDelivered(key: AcpAttachmentKey, fingerprint: String) {
         synchronized(lock) {
             delivered.keys.removeIf { it.agentId == key.agentId && it != key }
             delivered[key] = fingerprint
         }
     }
-
-    fun invalidate(key: AcpAttachmentKey) {
-        synchronized(lock) { delivered.remove(key) }
-    }
-
-    fun invalidate(binding: AcpCallBinding) {
-        synchronized(lock) { delivered.keys.removeIf { it.matches(binding) } }
-    }
-
-    fun invalidateAgent(agentId: AgentId) {
-        synchronized(lock) { delivered.keys.removeIf { it.agentId == agentId } }
-    }
+    fun invalidate(key: AcpAttachmentKey) { synchronized(lock) { delivered.remove(key) } }
+    fun invalidate(binding: AcpCallBinding) { synchronized(lock) { delivered.keys.removeIf { it.matches(binding) } } }
+    fun invalidateAgent(agentId: AgentId) { synchronized(lock) { delivered.keys.removeIf { it.agentId == agentId } } }
 }
 
 internal val DefaultAcpRemoteContextRegistry: AcpRemoteContextRegistry = AcpRemoteContextRegistry()
 
 /**
+ * Narrow caller authority gate enforced before remote ACP mutations on one [HeldLocalAcpSession].
+ * [consumeCursorBeforeFirstMutation] runs at most once per call before the first remote write
+ * (`Configure`, `Prompt`, or `Compact`) to verify authority and conditionally consume `K`.
+ */
+internal interface AcpCallMutationAuthority {
+    suspend fun verifyAuthority(binding: AcpCallBinding, step: AcpWriteStep)
+    suspend fun consumeCursorBeforeFirstMutation(binding: AcpCallBinding, step: AcpWriteStep)
+}
+
+/** Raised when a remote ACP step's outcome cannot be proven; forbids re-authorization, hot reuse, and ledger clear. */
+internal class AcpCallOutcomeUnknownException(
+    val call: AcpCallIdentity,
+    val step: AcpWriteStep,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/**
  * Result of one native ACP `/compact` attempt on a held Daemon attachment.
- *
- * The [AcpPromptCommit] passed to [AcpLocalCallClient] is strictly a transport call-ledger
- * authorization placeholder and is NEVER a persisted PostgreSQL `Continuation.Acp` (`C`) cursor.
- * Only [CompletedEndTurn] — observed from this exact attempt with `stopReason == "end_turn"`,
- * zero cancel writes, non-dirty exit, and active turn ownership verified before authorization
- * and after completion — authorizes restoring `K` in the manual compaction transaction.
+ * Only [CompletedEndTurn] from this exact call with clean `end_turn` and verified authority permits restoring `K`.
  */
 internal sealed interface AcpNativeCompactOutcome {
     val wireSendEntered: Boolean
+    val canRestoreCursor: Boolean get() = this is CompletedEndTurn
+    val canClearSettledCall: Boolean get() = this !is Unconfirmed
 
-    val canRestoreCursor: Boolean
-        get() = this is CompletedEndTurn
-
-    val canClearSettledCall: Boolean
-        get() = this !is Unconfirmed
-
-    data class CompletedEndTurn(
-        val binding: AcpCallBinding,
-        val result: AcpV1PromptResult,
-    ) : AcpNativeCompactOutcome {
+    data class CompletedEndTurn(val binding: AcpCallBinding, val result: AcpV1PromptResult) : AcpNativeCompactOutcome {
         init {
             require(result.stopReason == "end_turn") {
                 "CompletedEndTurn requires stopReason == 'end_turn' (got '${result.stopReason}')."
             }
         }
-
         override val wireSendEntered: Boolean = true
     }
 
-    data class NotSent(
-        val stage: String,
-        val reason: String,
-    ) : AcpNativeCompactOutcome {
+    data class NotSent(val stage: String, val reason: String) : AcpNativeCompactOutcome {
         override val wireSendEntered: Boolean = false
     }
 
@@ -171,15 +134,12 @@ internal sealed interface AcpNativeCompactOutcome {
         override val wireSendEntered: Boolean = true
     }
 
-    data class Unconfirmed(
-        val reason: String,
-        val cause: Throwable? = null,
-    ) : AcpNativeCompactOutcome {
+    data class Unconfirmed(val reason: String, val cause: Throwable? = null) : AcpNativeCompactOutcome {
         override val wireSendEntered: Boolean = true
     }
 }
 
-/** Held stateless call lease returned by one Daemon acquire. */
+/** Held call lease bound to one original [AcpCallPin] and an in-memory monotonic [AcpWriteStep] sequence. */
 internal class HeldLocalAcpSession(
     val binding: AcpCallBinding,
     val client: AcpClientConfig,
@@ -188,102 +148,194 @@ internal class HeldLocalAcpSession(
     configRev: Long,
     nativeCompact: Boolean,
 ) {
+    private val stepLock = Any()
+    private var nextStepIndex: Long = 0L
+    private var inFlightStep: AcpWriteStep? = null
+    private var terminalStep: AcpWriteStep? = null
+    private var stepsSealed: Boolean = false
+
+    val call: AcpCallIdentity get() = binding.call
+    val pin: AcpCallPin get() = binding.call.pin
+
     @Volatile var configOptions: List<AcpConfigOption> = configOptions
     @Volatile var configRev: Long = configRev
     @Volatile var nativeCompact: Boolean = nativeCompact
-    @Volatile var remoteConfigMutated: Boolean = false
-        private set
-    @Volatile var dirty: Boolean = false
-        private set
-    @Volatile var remoteOutcomeUnknown: Boolean = false
-        private set
-    @Volatile var retired: Boolean = false
-        private set
-    val launchHash: String =
-        AcpLaunchKey(client.environmentId, client.command, client.args).projectionHash()
+    @Volatile var cursorConsumed: Boolean = false; private set
+    @Volatile var remoteConfigMutated: Boolean = false; private set
+    @Volatile var dirty: Boolean = false; private set
+    @Volatile var remoteOutcomeUnknown: Boolean = false; private set
+    @Volatile var retired: Boolean = false; private set
 
+    val launchHash: String = AcpLaunchKey(client.environmentId, client.command, client.args).projectionHash()
     val attachmentKey: AcpAttachmentKey = AcpAttachmentKey(
-        agentId = binding.call.agentId,
-        environmentId = binding.call.environmentId.value,
-        connectionGeneration = binding.call.generation.value,
-        invocationId = binding.call.invocationId,
-        bridgeId = binding.call.bridgeId,
-        clientId = binding.call.clientId,
-        cwd = binding.call.cwd,
-        launchHash = launchHash,
-        externalSessionId = binding.externalSessionId,
-        attachmentGeneration = binding.attachmentGeneration,
+        call.agentId, call.environmentId.value, call.generation.value, call.invocationId, call.bridgeId,
+        call.clientId, call.cwd, launchHash, binding.externalSessionId, binding.attachmentGeneration,
     )
 
+    val hasInFlightStep: Boolean get() = synchronized(stepLock) { inFlightStep != null }
     val shouldRetireOnAbort: Boolean
-        get() = dirty || origin == AcpLocalLeaseOrigin.Created
+        get() = dirty || remoteOutcomeUnknown || remoteConfigMutated || cursorConsumed ||
+            origin == AcpLocalLeaseOrigin.Created
+    val canClearSettledCall: Boolean get() = !remoteOutcomeUnknown && !hasInFlightStep
+    val doNotReattachSameSession: Boolean get() = dirty || remoteOutcomeUnknown || retired
 
-    val canClearSettledCall: Boolean
-        get() = !remoteOutcomeUnknown
+    internal fun markCursorConsumed() { synchronized(stepLock) { cursorConsumed = true } }
+    internal fun markRemoteConfigMutated() { remoteConfigMutated = true }
+    internal fun sealSteps() { synchronized(stepLock) { stepsSealed = true } }
+    internal fun markDirty() { synchronized(stepLock) { dirty = true; stepsSealed = true } }
+    internal fun markUnknownRemoteOutcome() { synchronized(stepLock) { dirty = true; remoteOutcomeUnknown = true; stepsSealed = true } }
+    internal fun markRetired() { synchronized(stepLock) { dirty = true; retired = true; stepsSealed = true } }
 
-    val doNotReattachSameSession: Boolean
-        get() = dirty
-
-    internal fun markRemoteConfigMutated() {
-        remoteConfigMutated = true
+    internal fun requireStepOpen(): Long = synchronized(stepLock) {
+        check(!stepsSealed && !dirty && !retired && !remoteOutcomeUnknown && inFlightStep == null && terminalStep == null) {
+            "ACP call '${call.callId.value}' is closed, dirty, retired, or already has an active/terminal step."
+        }
+        nextStepIndex
     }
 
-    internal fun markDirty() {
-        dirty = true
+    internal fun previewConfigureStep(configId: String, value: String): AcpWriteStep = synchronized(stepLock) {
+        val index = requireStepOpen()
+        check(index < Long.MAX_VALUE) { "ACP write step index exhausted for call '${call.callId.value}'." }
+        AcpWriteStep(index, AcpWriteKind.Configure, acpConfigWriteStepSha256(binding.externalSessionId, configId, value))
     }
 
-    internal fun markUnknownRemoteOutcome() {
-        dirty = true
-        remoteOutcomeUnknown = true
+    internal fun beginConfigureStep(step: AcpWriteStep) {
+        synchronized(stepLock) {
+            val expected = requireStepOpen()
+            check(step.kind == AcpWriteKind.Configure && step.index == expected && step.matchesPurpose(pin)) {
+                "Invalid ACP configure step ${step.index} (expected $expected) for call '${call.callId.value}'."
+            }
+            inFlightStep = step
+        }
     }
 
-    internal fun markRetired() {
-        dirty = true
-        retired = true
+    internal fun finishConfigureStep(step: AcpWriteStep, consumedOnRemote: Boolean) {
+        synchronized(stepLock) {
+            if (inFlightStep == step) inFlightStep = null
+            if (consumedOnRemote && !stepsSealed) nextStepIndex += 1L else stepsSealed = true
+        }
+    }
+
+    internal fun validateStagedPromptStep(
+        expectedStageId: String,
+        staged: AcpLocalStageOutcome.Staged,
+        rawLineBytes: Int,
+        rawDigest: String,
+    ): AcpWriteStep = synchronized(stepLock) {
+        val expectedIndex = requireStepOpen()
+        val step = staged.step
+        require(pin.compactCommandId == null) { "Prompt step is forbidden on a compact-pinned ACP call." }
+        require(staged.stageId == expectedStageId) { "Staged ACP stageId '${staged.stageId}' != '$expectedStageId'." }
+        require(step.kind == AcpWriteKind.Prompt && step.matchesPurpose(pin)) { "Staged step kind '${step.kind}' mismatches call pin." }
+        require(step.index == expectedIndex) { "Staged step index ${step.index} != expected $expectedIndex." }
+        require(staged.lineBytes in rawLineBytes..AcpStreamMaxLineBytes) {
+            "Staged lineBytes=${staged.lineBytes} is inconsistent with rawLineBytes=$rawLineBytes."
+        }
+        if (staged.lineBytes == rawLineBytes) {
+            require(step.contentSha256 == rawDigest) { "Staged ACP prompt digest mismatch without daemon prefix." }
+        }
+        step
+    }
+
+    internal fun previewCompactStep(): AcpWriteStep = synchronized(stepLock) {
+        val index = requireStepOpen()
+        require(pin.compactCommandId != null) { "Native /compact step requires a non-null compactCommandId pin." }
+        AcpWriteStep(index, AcpWriteKind.Compact, acpCompactWriteStepSha256(binding.externalSessionId))
+    }
+
+    internal fun beginTerminalStep(step: AcpWriteStep) {
+        synchronized(stepLock) {
+            val expected = requireStepOpen()
+            check(step.kind != AcpWriteKind.Configure && step.index == expected && step.matchesPurpose(pin)) {
+                "Invalid ACP terminal step ${step.index}/${step.kind} (expected $expected) for call '${call.callId.value}'."
+            }
+            inFlightStep = step
+            terminalStep = step
+            stepsSealed = true
+        }
+    }
+
+    internal fun finishTerminalStep(step: AcpWriteStep, unknownOutcome: Boolean) {
+        synchronized(stepLock) {
+            if (inFlightStep == step) inFlightStep = null
+            stepsSealed = true
+            if (unknownOutcome) {
+                dirty = true
+                remoteOutcomeUnknown = true
+            }
+        }
     }
 
     fun knownConfigValue(id: String): String? =
         configOptions.lastOrNull { it.id == id }?.currentValue?.takeIf(String::isNotBlank)
 
     fun toAttachResult(acquired: AcpLocalAcquireOutcome.Acquired): AcpAttachResult = when (acquired.origin) {
-        AcpLocalLeaseOrigin.Reused -> AcpAttachResult.Reused(
-            acquired.binding.externalSessionId,
-            configOptions,
-            acquired.systemPromptDelivery,
-        )
-        AcpLocalLeaseOrigin.Restored -> AcpAttachResult.Resumed(
-            acquired.binding.externalSessionId,
-            configOptions,
-            acquired.systemPromptDelivery,
-        )
-        AcpLocalLeaseOrigin.Created -> AcpAttachResult.Created(
-            acquired.binding.externalSessionId,
-            configOptions,
-            acquired.systemPromptDelivery,
-        )
+        AcpLocalLeaseOrigin.Reused -> AcpAttachResult.Reused(acquired.binding.externalSessionId, configOptions, acquired.systemPromptDelivery)
+        AcpLocalLeaseOrigin.Restored -> AcpAttachResult.Resumed(acquired.binding.externalSessionId, configOptions, acquired.systemPromptDelivery)
+        AcpLocalLeaseOrigin.Created -> AcpAttachResult.Created(acquired.binding.externalSessionId, configOptions, acquired.systemPromptDelivery)
     }
 }
 
 /**
- * Thin Worker-side adapter bridging stateless [AcpLocalCallClient] operations to
- * [AcpLlmProvider]'s contracts without retaining process ownership or raw byte streams.
+ * Thin Worker-side adapter bridging stateless [AcpLocalCallClient] operations to ACP execution
+ * without retaining process ownership, raw byte streams, or durable dispatch ledgers.
  */
 internal class DaemonAcpCallAdapter(
     private val client: AcpLocalCallClient,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     private val remoteContextRegistry: AcpRemoteContextRegistry = DefaultAcpRemoteContextRegistry,
 ) {
-    suspend fun acquire(target: AcpLocalTarget, mode: AcpLocalAcquireMode): AcpLocalAcquireOutcome =
-        client.acquire(target, mode)
+    private sealed interface TerminalStepResult {
+        data class NotSent(val stage: String, val reason: String) : TerminalStepResult
+        data class Completed(
+            val result: AcpV1PromptResult,
+            val preemptionWon: Boolean,
+            val cancelWritesEntered: Int,
+            val dirtyCancelExit: Boolean,
+            val quarantined: Boolean,
+        ) : TerminalStepResult
+        data class PeerRejected(
+            val stage: String,
+            val message: String,
+            val rpc: AcpRpcException,
+            val cancelWritesEntered: Int,
+            val dirtyCancelExit: Boolean,
+        ) : TerminalStepResult
+        data class TimedOut(val quarantined: Boolean) : TerminalStepResult
+        data class Unknown(val reason: String, val cause: Throwable?) : TerminalStepResult
+    }
 
-    suspend fun writeConfig(
-        binding: AcpCallBinding,
-        configId: String,
-        value: String,
-        timeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-    ): AcpLocalConfigOutcome {
-        val opId = UUID.randomUUID().toString()
-        return client.writeConfig(binding, opId, configId, value, timeoutMs)
+    suspend fun acquire(target: AcpLocalTarget, mode: AcpLocalAcquireMode): AcpLocalAcquireOutcome {
+        val outcome = client.acquire(target, mode)
+        if (outcome is AcpLocalAcquireOutcome.Acquired && outcome.binding.call != target.call) {
+            withContext(NonCancellable) {
+                runCatching { client.release(outcome.binding.call, outcome.binding.attachmentGeneration, retireAfterUse = true) }
+                    .onFailure { if (it is CancellationException) throw it }
+            }
+            return AcpLocalAcquireOutcome.Stale
+        }
+        return outcome
+    }
+
+    suspend fun lookupLiveBinding(
+        agentId: AgentId,
+        envId: String,
+        generation: Long,
+        clientId: String,
+        cwd: String,
+        launchHash: String,
+        externalSessionId: String?,
+        pin: AcpCallPin,
+    ): Pair<AcpCallIdentity, AcpCallBinding>? {
+        val found = client.lookupLiveBinding(
+            agentId, envId, generation, clientId, cwd, launchHash, externalSessionId, pin,
+        ) ?: return null
+        val (call, binding) = found
+        val matches = binding.call == call && call.pin == pin && call.agentId == agentId &&
+            call.environmentId.value == envId && call.generation.value == generation &&
+            call.clientId == clientId && call.cwd == cwd &&
+            (externalSessionId == null || binding.externalSessionId == externalSessionId)
+        return found.takeIf { matches }
     }
 
     suspend fun publishConfig(held: HeldLocalAcpSession) {
@@ -297,18 +349,9 @@ internal class DaemonAcpCallAdapter(
     }
 
     /**
-     * Applies the ordered config plan over the held Daemon lease during real attach, skipping
-     * already-matching observed values.
-     *
-     * - [beforeFirstRemoteWrite] runs at most once, immediately before the first actual remote
-     *   `session/set_config_option` write (never invoked when all options already match).
-     * - Every required option (`entry.required(isAgy)`) written remotely must return a non-blank
-     *   fresh matching echo (`freshObservedValue == targetValue`), and every required option in
-     *   the plan must align with the final observed options before returning.
-     * - Any mismatch, missing fresh echo, lost reply/timeout, disconnect, stale outcome, or
-     *   post-mutation failure retires [held] immediately (`retireAfterUse = true`) so it cannot be
-     *   reused or reattached; unsettled/unknown writes also mark [HeldLocalAcpSession.remoteOutcomeUnknown]
-     *   so callers do NOT clear the Redis call ledger.
+     * Applies the ordered config plan sequentially over [held], consuming `K` once before the first
+     * remote `Configure` write, enforcing monotonic [AcpWriteStep] + [acpConfigWriteStepSha256],
+     * verifying item-by-item fresh echo, and retiring as unknown on any lost reply or stale/disconnect.
      */
     suspend fun applyConfigPlan(
         held: HeldLocalAcpSession,
@@ -319,376 +362,411 @@ internal class DaemonAcpCallAdapter(
         includeAgyFixedMode: Boolean,
         isAgy: Boolean,
         requireActiveModelAtEnd: Boolean,
+        authority: AcpCallMutationAuthority,
         writeTimeoutMs: Long = LiveConfigWriteTimeoutMs,
-        beforeFirstRemoteWrite: suspend () -> Unit = {},
         beforeWrite: suspend () -> Unit = {},
         afterWriteCheck: () -> Unit = {},
         isEnvStillOnline: () -> Boolean = { true },
     ): Boolean {
-        check(!held.dirty && !held.retired) {
-            "Cannot apply ACP config plan on a dirty or retired attachment for client '${held.client.id}'."
-        }
+        held.requireStepOpen()
         val boundedTimeoutMs = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
         val entries = AcpProviderSupport.buildConfigPlan(
-            clientConfig = held.client,
-            configOverrides = configOverrides,
-            frozenDefaultModel = frozenDefaultModel,
-            includeDefaults = includeDefaults,
-            includeAgyFixedMode = includeAgyFixedMode,
-            isAgy = isAgy,
+            held.client, configOverrides, frozenDefaultModel, includeDefaults, includeAgyFixedMode, isAgy,
         )
         val modelEntry = entries.firstOrNull { it.id == "model" }
         val ordered = if (isAgy) {
-            entries.sortedBy { entry ->
-                when (entry.id) {
-                    "model" -> 0
-                    "thought_level" -> 1
-                    "mode" -> 3
-                    else -> 2
-                }
-            }
+            entries.sortedBy { when (it.id) { "model" -> 0; "thought_level" -> 1; "mode" -> 3; else -> 2 } }
         } else entries
-
         var wroteOption = false
         var verifiedModelForDependents = false
-        var firstRemoteWritePrepared = false
         val freshEchoedValues = linkedMapOf<String, String>()
 
-        suspend fun failAndRetireIfNeeded(
-            dirty: Boolean,
-            unknownOutcome: Boolean,
-            failure: Throwable,
-        ): Nothing {
-            if (dirty || unknownOutcome || held.remoteConfigMutated) {
+        suspend fun failAndRetire(dirty: Boolean, unknownOutcome: Boolean, failure: Throwable): Nothing {
+            if (dirty || unknownOutcome || held.remoteConfigMutated || held.cursorConsumed) {
                 retireAttachment(held, unknownOutcome = unknownOutcome, primaryFailure = failure)
             }
             throw failure
         }
 
+        suspend fun rejectOption(
+            source: AcpConfigOptionSource,
+            cfgId: String,
+            target: String,
+            observed: String?,
+            choices: List<String>,
+            detail: String,
+            dirty: Boolean,
+            rpcCause: AcpRpcException? = null,
+        ): Nothing = failAndRetire(
+            dirty = dirty,
+            unknownOutcome = false,
+            failure = buildConfigOptionRejection(operation, held.client, source, cfgId, target, observed, choices, detail, rpcCause = rpcCause),
+        )
+
+        suspend fun failUnknownConfig(step: AcpWriteStep, cfgId: String, online: Boolean, onlineDetail: String, offlineDetail: String): Nothing {
+            held.finishConfigureStep(step, consumedOnRemote = false)
+            held.markRemoteConfigMutated()
+            val failure: Throwable = if (online) {
+                buildAttachFailure(operation, "config_option:$cfgId", held.client, onlineDetail, retryable = false)
+            } else {
+                RecoverableTurnInterruptionException(offlineDetail)
+            }
+            retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
+            currentCoroutineContext().ensureActive()
+            throw failure
+        }
+
+        fun choicesFor(cfgId: String): List<String> =
+            held.configOptions.lastOrNull { it.id == cfgId }?.validChoiceValues().orEmpty()
+
         for (entry in ordered) {
-            val cfgId = entry.id
-            val targetValue = entry.value
-            val source = entry.source
+            val cfgId = entry.id; val targetValue = entry.value; val source = entry.source
             val mustFail = entry.required(isAgy)
-            val optionMeta = held.configOptions.lastOrNull { it.id == cfgId }
-            val availableChoices = optionMeta?.validChoiceValues().orEmpty()
+            val availableChoices = choicesFor(cfgId)
             val observedValue = held.knownConfigValue(cfgId)
 
             if (source != AcpConfigOptionSource.AgyFixedMode) {
                 if (targetValue.isBlank()) {
-                    if (mustFail) {
-                        val rejection = buildConfigOptionRejection(
-                            operation, held.client, source, cfgId, targetValue, observedValue, availableChoices,
-                            "Target value for ACP config option '$cfgId' must not be blank.",
-                        )
-                        failAndRetireIfNeeded(dirty = held.remoteConfigMutated, unknownOutcome = false, failure = rejection)
-                    }
+                    if (mustFail) rejectOption(source, cfgId, targetValue, observedValue, availableChoices,
+                        "Target value for ACP config option '$cfgId' must not be blank.", held.remoteConfigMutated)
                     continue
                 }
                 if (entry.unavailable(isAgy, availableChoices)) {
-                    if (mustFail) {
-                        val rejection = buildConfigOptionRejection(
-                            operation, held.client, source, cfgId, targetValue, observedValue, availableChoices,
-                            "Target value '$targetValue' for ACP config option '$cfgId' is not in available choices.",
-                        )
-                        failAndRetireIfNeeded(dirty = held.remoteConfigMutated, unknownOutcome = false, failure = rejection)
-                    }
-                    AdapterLogger.warn {
-                        redactMcpDiagnostic(
-                            "Ignoring unavailable ${source.label} '$cfgId'='$targetValue' for client '${held.client.id}'.",
-                        ).withoutNul()
-                    }
+                    if (mustFail) rejectOption(source, cfgId, targetValue, observedValue, availableChoices,
+                        "Target value '$targetValue' for ACP config option '$cfgId' is not in available choices.", held.remoteConfigMutated)
+                    warnRedacted("Ignoring unavailable ${source.label} '$cfgId'='$targetValue' for client '${held.client.id}'.")
                     continue
                 }
             }
             if (observedValue == targetValue) continue
             if (isAgy && cfgId != "model" && cfgId != "mode" && !verifiedModelForDependents) {
                 try {
-                    requireAgyActiveModelReady(
-                        held.client, held.binding.externalSessionId, held.configOptions,
-                        modelEntry?.value, modelEntry?.source, operation,
-                    )
-                } catch (failure: Throwable) {
-                    failAndRetireIfNeeded(dirty = true, unknownOutcome = false, failure = failure)
-                }
+                    requireAgyActiveModelReady(held.client, held.binding.externalSessionId, held.configOptions, modelEntry?.value, modelEntry?.source, operation)
+                } catch (failure: Throwable) { failAndRetire(dirty = true, unknownOutcome = false, failure = failure) }
                 verifiedModelForDependents = true
             }
+
+            val step = held.previewConfigureStep(cfgId, targetValue)
             try {
-                beforeWrite()
-                currentCoroutineContext().ensureActive()
-                afterWriteCheck()
-                if (!firstRemoteWritePrepared) {
-                    beforeFirstRemoteWrite()
-                    firstRemoteWritePrepared = true
-                    currentCoroutineContext().ensureActive()
-                    afterWriteCheck()
-                }
+                ensureAuthorizedForMutation(held, step, authority) { beforeWrite(); currentCoroutineContext().ensureActive(); afterWriteCheck(); true }
             } catch (failure: Throwable) {
-                failAndRetireIfNeeded(
-                    dirty = held.remoteConfigMutated || firstRemoteWritePrepared,
-                    unknownOutcome = false,
-                    failure = failure,
-                )
+                failAndRetire(dirty = held.remoteConfigMutated || held.cursorConsumed, unknownOutcome = false, failure = failure)
             }
 
+            val opId = UUID.randomUUID().toString()
+            val deadline = timeSource.markNow() + boundedTimeoutMs.milliseconds
+            held.beginConfigureStep(step)
             var timedOutOnline = false
             val writeResult: AcpLocalConfigOutcome? = try {
-                withTimeoutOrNull(boundedTimeoutMs) {
-                    writeConfig(held.binding, cfgId, targetValue, boundedTimeoutMs)
-                }.also { result ->
-                    if (result == null) timedOutOnline = isEnvStillOnline()
+                val remaining = remainingMillis(deadline)
+                if (remaining <= 0L) { timedOutOnline = isEnvStillOnline(); null } else {
+                    withTimeoutOrNull(remaining) { client.writeConfig(held.binding, opId, cfgId, targetValue, step, remaining) }
+                        .also { if (it == null) timedOutOnline = isEnvStillOnline() }
                 }
             } catch (failure: Throwable) {
                 held.markRemoteConfigMutated()
+                held.finishConfigureStep(step, consumedOnRemote = false)
                 retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
                 throw failure
             }
 
             if (writeResult == null) {
-                held.markRemoteConfigMutated()
-                val onlineAtTimeout = timedOutOnline && isEnvStillOnline()
-                val timeoutFailure: Throwable = if (onlineAtTimeout) {
-                    buildAttachFailure(
-                        operation, "config_option:$cfgId", held.client,
-                        "timed out waiting for config option '$cfgId' write after $boundedTimeoutMs ms",
-                        retryable = false,
-                    )
-                } else {
-                    RecoverableTurnInterruptionException(
-                        "ACP disconnected during config option '$cfgId' write.",
-                    )
-                }
-                retireAttachment(held, unknownOutcome = true, primaryFailure = timeoutFailure)
-                currentCoroutineContext().ensureActive()
-                throw timeoutFailure
+                failUnknownConfig(step, cfgId, timedOutOnline && isEnvStillOnline(),
+                    "timed out waiting for config option '$cfgId' write after $boundedTimeoutMs ms",
+                    "ACP disconnected during config option '$cfgId' write.")
             }
 
             when (writeResult) {
                 is AcpLocalConfigOutcome.Succeeded -> {
+                    held.finishConfigureStep(step, consumedOnRemote = true)
                     held.markRemoteConfigMutated()
                     held.configOptions = writeResult.options
                     held.configRev = maxOf(held.configRev, writeResult.configRev)
                     publishConfig(held)
-                    try {
-                        afterWriteCheck()
-                    } catch (failure: Throwable) {
-                        retireAttachment(held, unknownOutcome = false, primaryFailure = failure)
-                        throw failure
-                    }
+                    try { afterWriteCheck() } catch (failure: Throwable) { failAndRetire(dirty = true, unknownOutcome = false, failure = failure) }
                     wroteOption = true
                     val freshObserved = writeResult.freshObservedValue?.takeIf(String::isNotBlank)
-                    val latestChoices = held.configOptions.lastOrNull { it.id == cfgId }?.validChoiceValues().orEmpty()
-                    val optionSnapshotValue = held.knownConfigValue(cfgId)
-                    val snapshotContradicts = held.configOptions.isNotEmpty() && optionSnapshotValue != targetValue
+                    val snapshotValue = held.knownConfigValue(cfgId)
                     if (mustFail) {
-                        if (freshObserved == null) {
-                            val rejection = buildConfigOptionRejection(
-                                operation, held.client, source, cfgId, targetValue, null, latestChoices,
-                                "ACP session did not return a fresh echo for config option '$cfgId': expected '$targetValue', observed '<none>'.",
-                            )
-                            retireAttachment(held, unknownOutcome = false, primaryFailure = rejection)
-                            throw rejection
-                        }
-                        if (freshObserved != targetValue) {
-                            val rejection = buildConfigOptionRejection(
-                                operation, held.client, source, cfgId, targetValue, freshObserved, latestChoices,
-                                "ACP session did not apply config option '$cfgId': expected '$targetValue', observed '$freshObserved'.",
-                            )
-                            retireAttachment(held, unknownOutcome = false, primaryFailure = rejection)
-                            throw rejection
-                        }
-                        if (snapshotContradicts) {
-                            val rejection = buildConfigOptionRejection(
-                                operation, held.client, source, cfgId, targetValue, optionSnapshotValue, latestChoices,
-                                "ACP session options snapshot did not confirm config option '$cfgId': expected '$targetValue', observed '${optionSnapshotValue ?: "<none>"}'.",
-                            )
-                            retireAttachment(held, unknownOutcome = false, primaryFailure = rejection)
-                            throw rejection
-                        }
+                        val latestChoices = choicesFor(cfgId)
+                        if (freshObserved == null) rejectOption(source, cfgId, targetValue, null, latestChoices,
+                            "ACP session did not return a fresh echo for config option '$cfgId': expected '$targetValue', observed '<none>'.", dirty = true)
+                        if (freshObserved != targetValue) rejectOption(source, cfgId, targetValue, freshObserved, latestChoices,
+                            "ACP session did not apply config option '$cfgId': expected '$targetValue', observed '$freshObserved'.", dirty = true)
+                        if (held.configOptions.isNotEmpty() && snapshotValue != targetValue) rejectOption(source, cfgId, targetValue, snapshotValue, latestChoices,
+                            "ACP session options snapshot did not confirm config option '$cfgId': expected '$targetValue', observed '${snapshotValue ?: "<none>"}'.", dirty = true)
                         freshEchoedValues[cfgId] = freshObserved
                     } else if (freshObserved == null || freshObserved != targetValue) {
-                        AdapterLogger.warn {
-                            redactMcpDiagnostic(
-                                "ACP optional ${source.label} '$cfgId' did not confirm target '$targetValue' " +
-                                    "(observed='${freshObserved ?: "<none>"}') for client '${held.client.id}'.",
-                            ).withoutNul()
-                        }
+                        warnRedacted("ACP optional ${source.label} '$cfgId' did not confirm target '$targetValue' (observed='${freshObserved ?: "<none>"}') for client '${held.client.id}'.")
                     }
                 }
                 is AcpLocalConfigOutcome.Rejected -> {
-                    val confirmedRpcRejection =
-                        writeResult.stage == "set_config_option" && !writeResult.rpcCode.isNullOrBlank()
-                    if (!confirmedRpcRejection) {
-                        held.markRemoteConfigMutated()
-                        val unknownFailure: Throwable = if (isEnvStillOnline()) {
-                            buildAttachFailure(
-                                operation,
-                                "config_option:$cfgId",
-                                held.client,
-                                "config option '$cfgId' write outcome unknown (${writeResult.stage}): ${redactMcpDiagnostic(writeResult.message).withoutNul()}",
-                                retryable = false,
-                            )
-                        } else {
-                            RecoverableTurnInterruptionException(
-                                "ACP disconnected during config option '$cfgId' write (${writeResult.stage}).",
-                            )
-                        }
-                        retireAttachment(held, unknownOutcome = true, primaryFailure = unknownFailure)
-                        throw unknownFailure
+                    if (writeResult.stage != "set_config_option" || writeResult.rpcCode.isNullOrBlank()) {
+                        failUnknownConfig(step, cfgId, isEnvStillOnline(),
+                            "config option '$cfgId' write outcome unknown (${writeResult.stage}): ${redactMcpDiagnostic(writeResult.message).withoutNul()}",
+                            "ACP disconnected during config option '$cfgId' write (${writeResult.stage}).")
                     }
+                    held.finishConfigureStep(step, consumedOnRemote = true)
                     val rpcEx = AcpRpcException(writeResult.rpcCode.orEmpty(), writeResult.message)
                     if (isAgy && cfgId == "model") {
                         val latestCatalog = listModels(held.configOptions)
                         if (latestCatalog.isEmptyCatalog && isAgyModelParamRejection(rpcEx)) {
-                            val canRetryFreshCreate =
-                                !held.remoteConfigMutated && held.origin == AcpLocalLeaseOrigin.Created
-                            val emptyFailure = buildEmptyModelCatalogFailure(
-                                operation, held.client, held.binding.externalSessionId, latestCatalog,
-                                retryable = canRetryFreshCreate, rpcCause = rpcEx,
-                            )
-                            retireAttachment(held, unknownOutcome = false, primaryFailure = emptyFailure)
-                            throw emptyFailure
+                            val retryFresh = !held.remoteConfigMutated && held.origin == AcpLocalLeaseOrigin.Created
+                            failAndRetire(dirty = true, unknownOutcome = false, failure = buildEmptyModelCatalogFailure(
+                                operation, held.client, held.binding.externalSessionId, latestCatalog, retryFresh, rpcEx))
                         }
                     }
-                    if (mustFail) {
-                        val latestChoices = held.configOptions.lastOrNull { it.id == cfgId }?.validChoiceValues().orEmpty()
-                        val rejection = buildConfigOptionRejection(
-                            operation, held.client, source, cfgId, targetValue,
-                            held.knownConfigValue(cfgId), latestChoices,
-                            "ACP session rejected config option '$cfgId'.",
-                            rpcCause = rpcEx,
-                        )
-                        retireAttachment(held, unknownOutcome = false, primaryFailure = rejection)
-                        throw rejection
-                    }
-                    AdapterLogger.warn {
-                        redactMcpDiagnostic(
-                            "Ignoring unsupported ${source.label} '$cfgId' for client '${held.client.id}': ${formatMcpDiagnostic(rpcEx)}",
-                        ).withoutNul()
-                    }
+                    if (mustFail) rejectOption(source, cfgId, targetValue, held.knownConfigValue(cfgId), choicesFor(cfgId),
+                        "ACP session rejected config option '$cfgId'.", dirty = true, rpcCause = rpcEx)
+                    warnRedacted("Ignoring unsupported ${source.label} '$cfgId' for client '${held.client.id}': ${formatMcpDiagnostic(rpcEx)}")
                 }
-                AcpLocalConfigOutcome.Disconnected -> {
-                    held.markRemoteConfigMutated()
-                    val failure = RecoverableTurnInterruptionException("ACP environment disconnected during config write.")
-                    retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
-                    throw failure
-                }
-                AcpLocalConfigOutcome.Stale -> {
-                    held.markRemoteConfigMutated()
-                    val failure = RecoverableTurnInterruptionException("ACP attachment is no longer active for config write.")
-                    retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
-                    throw failure
+                AcpLocalConfigOutcome.Disconnected, AcpLocalConfigOutcome.Stale -> {
+                    val detail = if (writeResult is AcpLocalConfigOutcome.Disconnected) "ACP environment disconnected during config write."
+                    else "ACP attachment is no longer active for config write."
+                    failUnknownConfig(step, cfgId, online = false, onlineDetail = detail, offlineDetail = detail)
                 }
             }
         }
 
         for (entry in ordered) {
             if (!entry.required(isAgy)) continue
-            val cfgId = entry.id
-            val targetValue = entry.value
-            val optionMeta = held.configOptions.lastOrNull { it.id == cfgId }
-            val latestChoices = optionMeta?.validChoiceValues().orEmpty()
-            val observedValue = if (held.configOptions.isNotEmpty()) {
-                held.knownConfigValue(cfgId)
-            } else {
-                freshEchoedValues[cfgId]
-            }
+            val cfgId = entry.id; val targetValue = entry.value; val latestChoices = choicesFor(cfgId)
+            val observedValue = if (held.configOptions.isNotEmpty()) held.knownConfigValue(cfgId) else freshEchoedValues[cfgId]
             if (entry.source != AcpConfigOptionSource.AgyFixedMode && entry.unavailable(isAgy, latestChoices)) {
-                val rejection = buildConfigOptionRejection(
-                    operation, held.client, entry.source, cfgId, targetValue, observedValue, latestChoices,
+                rejectOption(entry.source, cfgId, targetValue, observedValue, latestChoices,
                     "Target value '$targetValue' for ACP config option '$cfgId' is not in available choices after applying config plan.",
-                )
-                failAndRetireIfNeeded(dirty = held.remoteConfigMutated || wroteOption, unknownOutcome = false, failure = rejection)
+                    held.remoteConfigMutated || wroteOption)
             }
             if (observedValue != targetValue) {
-                val detail = if (observedValue == null) {
-                    "ACP session did not confirm required config option '$cfgId': expected '$targetValue', observed '<none>'."
-                } else {
-                    "ACP session config option '$cfgId' does not match target after applying config plan: expected '$targetValue', observed '$observedValue'."
-                }
-                val rejection = buildConfigOptionRejection(
-                    operation, held.client, entry.source, cfgId, targetValue, observedValue, latestChoices, detail,
-                )
-                failAndRetireIfNeeded(dirty = held.remoteConfigMutated || wroteOption, unknownOutcome = false, failure = rejection)
+                val detail = if (observedValue == null) "ACP session did not confirm required config option '$cfgId': expected '$targetValue', observed '<none>'."
+                else "ACP session config option '$cfgId' does not match target after applying config plan: expected '$targetValue', observed '$observedValue'."
+                rejectOption(entry.source, cfgId, targetValue, observedValue, latestChoices, detail, held.remoteConfigMutated || wroteOption)
             }
         }
 
         if (isAgy && requireActiveModelAtEnd) {
             try {
-                requireAgyActiveModelReady(
-                    held.client, held.binding.externalSessionId, held.configOptions,
-                    modelEntry?.value, modelEntry?.source, operation,
-                )
-            } catch (failure: Throwable) {
-                failAndRetireIfNeeded(dirty = true, unknownOutcome = false, failure = failure)
-            }
+                requireAgyActiveModelReady(held.client, held.binding.externalSessionId, held.configOptions, modelEntry?.value, modelEntry?.source, operation)
+            } catch (failure: Throwable) { failAndRetire(dirty = true, unknownOutcome = false, failure = failure) }
         }
         return wroteOption
     }
 
-    /**
-     * Executes the two-phase stage -> commit C -> small authorize -> ordered event drain protocol
-     * while preserving cooperative cancellation (`8s` fast/slow backoff + `cancel_unfenced` confirm
-     * before `cancel_2`) and single explicit Stop cancel when `cancelWrites == 0`.
-     */
+    /** Executes stage -> verify final staged [AcpWriteStep] -> consume `K` once -> single-use CAS authorize -> terminal drain. */
     suspend fun executePrompt(
-        binding: AcpCallBinding,
+        held: HeldLocalAcpSession,
         parts: List<AcpPromptPart>,
-        commitIntent: AcpPromptCommitIntent,
-        commitCursor: suspend () -> AcpPromptCommit,
+        authority: AcpCallMutationAuthority,
         preemptingControlChanges: Flow<Unit>,
-        beforeCommitCheck: suspend () -> Boolean,
+        beforeAuthorizeCheck: suspend () -> Boolean = { true },
         onWireSendEntered: () -> Unit = {},
         onUpdate: suspend (AcpV1SessionUpdate) -> Unit,
         onConfigObserved: suspend (List<AcpConfigOption>) -> Unit = {},
         onCompactSupport: (Boolean) -> Unit = {},
-        onQuarantineRequired: suspend () -> Unit,
+        onQuarantineRequired: suspend () -> Unit = {},
         canSendStopCancel: suspend () -> Boolean,
         canPreempt: suspend () -> Boolean,
         writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-        isCompact: Boolean = false,
     ): AcpPromptOutcome {
-        val stageId = UUID.randomUUID().toString()
-        if (!isCompact) {
-            val encodedParts = encodePromptParts(parts)
-            when (val staged = client.stagePrompt(binding, stageId, encodedParts)) {
-                is AcpLocalStageOutcome.Staged -> Unit
-                is AcpLocalStageOutcome.Rejected ->
-                    throw IllegalStateException("ACP prompt stage rejected (${staged.stage}): ${staged.message}")
-                is AcpLocalStageOutcome.Stale -> return AcpPromptOutcome.NotSent
-            }
+        require(held.pin.compactCommandId == null) { "Cannot execute a normal ACP prompt on a compact-pinned call." }
+        require(parts.isNotEmpty()) { "ACP prompt parts must not be empty." }
+        held.requireStepOpen()
+
+        val partsArray = encodePromptPartsJson(parts)
+        val encodedParts = AcpContractJson.encodeToString(JsonArray.serializer(), partsArray).encodeToByteArray()
+        require(encodedParts.size in 1..MaxAcpLocalStagePayloadBytes) {
+            "ACP prompt stage payload (${encodedParts.size} bytes) exceeds $MaxAcpLocalStagePayloadBytes-byte limit."
         }
-        var committed = false
+        val rawParams = acpPromptWriteParams(held.binding.externalSessionId, partsArray)
+        val rawLineBytes = encodedPromptLineBytes(rawParams)
+        require(rawLineBytes in 1..AcpStreamMaxLineBytes) {
+            "ACP session/prompt line ($rawLineBytes bytes) exceeds $AcpStreamMaxLineBytes-byte limit."
+        }
+        val rawDigest = acpWriteContentSha256(AcpMethodPrompt, rawParams)
+
+        val stageId = UUID.randomUUID().toString()
+        val step: AcpWriteStep = when (val staged = client.stagePrompt(held.binding, stageId, encodedParts)) {
+            is AcpLocalStageOutcome.Staged -> try {
+                held.validateStagedPromptStep(stageId, staged, rawLineBytes, rawDigest)
+            } catch (invalid: IllegalArgumentException) {
+                abortStageSafely(held.binding, stageId)
+                held.sealSteps()
+                throw IllegalStateException("ACP prompt stage verification failed: ${invalid.message}", invalid)
+            }
+            is AcpLocalStageOutcome.Rejected ->
+                throw IllegalStateException("ACP prompt stage rejected (${staged.stage}): ${staged.message}")
+            is AcpLocalStageOutcome.Stale -> { held.sealSteps(); return AcpPromptOutcome.NotSent }
+        }
+
+        val ready = try {
+            ensureAuthorizedForMutation(held, step, authority) { beforeAuthorizeCheck() && !canPreempt() }
+        } catch (failure: Throwable) {
+            abortStageSafely(held.binding, stageId)
+            throw failure
+        }
+        if (!ready) { abortStageSafely(held.binding, stageId); return AcpPromptOutcome.NotSent }
+
+        return when (
+            val result = authorizeAndDrainTerminalStep(
+                held, "prompt", stageId, step, writeTimeoutMs, preemptingControlChanges, onWireSendEntered,
+                onUpdate, onConfigObserved, onCompactSupport, onQuarantineRequired, canSendStopCancel, canPreempt, abortStageOnDeclined = true,
+            )
+        ) {
+            is TerminalStepResult.NotSent -> AcpPromptOutcome.NotSent
+            is TerminalStepResult.Completed -> AcpPromptOutcome.Completed(
+                result.result, result.preemptionWon, result.cancelWritesEntered, result.dirtyCancelExit, result.quarantined, false,
+            )
+            is TerminalStepResult.PeerRejected -> throw result.rpc
+            is TerminalStepResult.TimedOut -> AcpPromptOutcome.TimedOut(held.binding.externalSessionId, result.quarantined, false)
+            is TerminalStepResult.Unknown -> throw AcpCallOutcomeUnknownException(held.call, step, result.reason, result.cause)
+        }
+    }
+
+    /** Executes one native ACP `/compact` attempt on [held] with shared [acpCompactWriteStepSha256] and monotonic [AcpWriteStep]. */
+    suspend fun executeNativeCompact(
+        held: HeldLocalAcpSession,
+        authority: AcpCallMutationAuthority,
+        beforeAuthorize: suspend () -> Boolean = { true },
+        onConfigObserved: suspend (List<AcpConfigOption>) -> Unit = {},
+        canSendStopCancel: suspend () -> Boolean = { false },
+        writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
+    ): AcpNativeCompactOutcome {
+        if (held.dirty || held.retired || held.remoteOutcomeUnknown || held.hasInFlightStep) {
+            return AcpNativeCompactOutcome.NotSent("attachment_dirty", "ACP attachment is dirty, retired, or busy and cannot run native /compact.")
+        }
+        if (held.pin.compactCommandId == null) {
+            return AcpNativeCompactOutcome.NotSent("purpose_mismatch", "ACP native /compact requires a compactCommandId on the call pin.")
+        }
+        if (!held.nativeCompact) {
+            return AcpNativeCompactOutcome.NotSent("compact_unsupported", "ACP session does not advertise native /compact.")
+        }
+
+        val step = held.previewCompactStep()
+        if (!ensureAuthorizedForMutation(held, step, authority, beforeAuthorize)) {
+            return AcpNativeCompactOutcome.NotSent("before_authorize", "ACP /compact authorization gate declined before dispatch.")
+        }
+
+        return when (
+            val result = authorizeAndDrainTerminalStep(
+                held, "/compact", "compact-${UUID.randomUUID()}", step, writeTimeoutMs,
+                preemptingControlChanges = null, onWireSendEntered = {}, onUpdate = null,
+                onConfigObserved = onConfigObserved, onCompactSupport = {}, onQuarantineRequired = {},
+                canSendStopCancel = canSendStopCancel, canPreempt = null, abortStageOnDeclined = false,
+            )
+        ) {
+            is TerminalStepResult.NotSent -> AcpNativeCompactOutcome.NotSent(result.stage, result.reason)
+            is TerminalStepResult.Completed -> {
+                remoteContextRegistry.invalidate(held.attachmentKey)
+                val cleanEndTurn = result.result.stopReason == "end_turn" && result.cancelWritesEntered == 0 && !result.dirtyCancelExit
+                if (!cleanEndTurn) {
+                    retireAttachment(held, unknownOutcome = false)
+                    AcpNativeCompactOutcome.Rejected(
+                        "ACP /compact did not finish cleanly with end_turn (stopReason=${result.result.stopReason.withoutNul()}, " +
+                            "cancelWritesEntered=${result.cancelWritesEntered}, dirty=${result.dirtyCancelExit}).",
+                        stopReason = result.result.stopReason,
+                        cancelWritesEntered = result.cancelWritesEntered,
+                        dirtyCancelExit = result.dirtyCancelExit,
+                    )
+                } else {
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        authority.verifyAuthority(held.binding, step)
+                    } catch (failure: Throwable) {
+                        retireAttachment(held, unknownOutcome = false, primaryFailure = failure)
+                        throw failure
+                    }
+                    AcpNativeCompactOutcome.CompletedEndTurn(held.binding, result.result)
+                }
+            }
+            is TerminalStepResult.PeerRejected -> AcpNativeCompactOutcome.Rejected(
+                "ACP /compact rejected by peer (${result.stage}): ${result.message}",
+                result.rpc, cancelWritesEntered = result.cancelWritesEntered, dirtyCancelExit = result.dirtyCancelExit,
+            )
+            is TerminalStepResult.TimedOut -> AcpNativeCompactOutcome.Unconfirmed("ACP /compact timed out waiting for terminal event.")
+            is TerminalStepResult.Unknown -> AcpNativeCompactOutcome.Unconfirmed(result.reason, result.cause)
+        }
+    }
+
+    suspend fun release(held: HeldLocalAcpSession, retireAfterUse: Boolean = false) {
+        held.sealSteps()
+        val effectiveRetire = retireAfterUse || held.dirty || held.remoteOutcomeUnknown
+        if (effectiveRetire) {
+            held.markDirty()
+            remoteContextRegistry.invalidate(held.binding)
+        }
+        if (held.retired) return
+        client.release(held.binding.call, held.binding.attachmentGeneration, effectiveRetire)
+        if (effectiveRetire) held.markRetired()
+    }
+
+    suspend fun release(binding: AcpCallBinding, retireAfterUse: Boolean = false) {
+        if (retireAfterUse) remoteContextRegistry.invalidate(binding)
+        client.release(binding.call, binding.attachmentGeneration, retireAfterUse)
+    }
+
+    suspend fun clearSettledCall(call: AcpCallIdentity): Boolean = client.clearSettledCall(call)
+
+    /** Clears the Redis call-ledger occupancy pin ONLY when no step on [held] is in flight or unconfirmed. */
+    suspend fun clearSettledCallIfConfirmed(held: HeldLocalAcpSession): Boolean =
+        if (held.canClearSettledCall) client.clearSettledCall(held.binding.call) else false
+
+    private suspend fun authorizeAndDrainTerminalStep(
+        held: HeldLocalAcpSession,
+        opLabel: String,
+        stageId: String,
+        step: AcpWriteStep,
+        writeTimeoutMs: Long,
+        preemptingControlChanges: Flow<Unit>?,
+        onWireSendEntered: () -> Unit,
+        onUpdate: (suspend (AcpV1SessionUpdate) -> Unit)?,
+        onConfigObserved: suspend (List<AcpConfigOption>) -> Unit,
+        onCompactSupport: (Boolean) -> Unit,
+        onQuarantineRequired: suspend () -> Unit,
+        canSendStopCancel: suspend () -> Boolean,
+        canPreempt: (suspend () -> Boolean)?,
+        abortStageOnDeclined: Boolean,
+    ): TerminalStepResult {
+        val binding = held.binding
+        val boundedTimeoutMs = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
+        held.beginTerminalStep(step)
+
+        var authorizeLostReply = false
+        var authorizeFailure: Exception? = null
         try {
-            if (!beforeCommitCheck()) {
-                if (!isCompact) client.abortStage(binding, stageId)
-                return AcpPromptOutcome.NotSent
-            }
-            if (!client.recordCommitIntent(binding, commitIntent)) {
-                if (!isCompact) client.abortStage(binding, stageId)
-                return AcpPromptOutcome.NotSent
-            }
-            val actualCommit = try {
-                commitCursor()
-            } catch (_: PromptPreSendYield) {
-                if (!isCompact) client.abortStage(binding, stageId)
-                return AcpPromptOutcome.NotSent
-            }
-            committed = true
-            if (!client.recordCommitted(binding, actualCommit)) {
-                if (!isCompact) client.abortStage(binding, stageId)
-                return AcpPromptOutcome.NotSent
-            }
-            val authorized = client.authorizePrompt(binding, stageId, actualCommit, writeTimeoutMs, isCompact)
-            if (!authorized) {
-                if (!isCompact) client.abortStage(binding, stageId)
-                return AcpPromptOutcome.NotSent
+            if (!client.authorizePrompt(binding, stageId, step, boundedTimeoutMs)) {
+                held.finishTerminalStep(step, unknownOutcome = false)
+                if (abortStageOnDeclined) abortStageSafely(binding, stageId)
+                return TerminalStepResult.NotSent("authorize", "Could not authorize ACP $opLabel.")
             }
         } catch (cancelled: CancellationException) {
-            if (!committed && !isCompact) {
-                withContext(NonCancellable) { client.abortStage(binding, stageId) }
+            withContext(NonCancellable) {
+                tryStopCancelOnce(binding, canSendStopCancel)
+                held.finishTerminalStep(step, unknownOutcome = true)
+                retireAttachment(held, unknownOutcome = true, primaryFailure = cancelled)
             }
             throw cancelled
+        } catch (failure: Exception) {
+            if (failure.isProviderWriteOwnershipLost()) {
+                held.finishTerminalStep(step, unknownOutcome = true)
+                retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
+                throw failure
+            }
+            // Lost authorize reply: never re-authorize or presume hot reuse; inspect only this call's stream.
+            authorizeLostReply = true
+            authorizeFailure = failure
+            held.markDirty()
+        }
+
+        fun finishNotSent(stage: String, reason: String): TerminalStepResult {
+            held.finishTerminalStep(step, unknownOutcome = false)
+            if (authorizeLostReply) held.markDirty()
+            return TerminalStepResult.NotSent(stage, reason)
+        }
+
+        suspend fun finishUnknown(reason: String, cause: Throwable? = authorizeFailure): TerminalStepResult {
+            held.finishTerminalStep(step, unknownOutcome = true)
+            retireAttachment(held, unknownOutcome = true, primaryFailure = cause)
+            return TerminalStepResult.Unknown(reason, cause)
         }
 
         val promptStart = timeSource.markNow()
@@ -697,440 +775,213 @@ internal class DaemonAcpCallAdapter(
         var quarantinedBeforeResend = false
         var cancelWritesEntered = 0
         var terminal: AcpLocalCallEvent? = null
-        val assembler = AcpLocalCallEventAssembler(binding) { ackedChunks ->
-            client.ackEvents(binding, ackedChunks)
-        }
-        val budgetExpired = CompletableDeferred<Unit>()
+        val assembler = AcpLocalCallEventAssembler(binding) { acked -> client.ackEvents(binding, acked) }
         var timedOut = false
+        var probeTimedOut = false
+        var anyChunkObserved = false
+
         try {
             coroutineScope {
                 var budgetTimerJob: Job? = null
+                var probeTimerJob: Job? = null
                 val readerJob = launch {
                     client.observeEventChunks(binding).collect { chunk ->
+                        if (!anyChunkObserved) { anyChunkObserved = true; probeTimerJob?.cancel() }
                         val event = assembler.accept(chunk) ?: return@collect
                         if (!wireEnteredNotified && event !is AcpLocalCallEvent.NotAttempted) {
-                            wireEnteredNotified = true
-                            onWireSendEntered()
+                            wireEnteredNotified = true; onWireSendEntered()
                         }
                         when (event) {
-                            is AcpLocalCallEvent.SessionUpdate -> onUpdate(event.update)
-                            is AcpLocalCallEvent.SessionUpdateBatch -> event.updates.forEach { onUpdate(it) }
-                            is AcpLocalCallEvent.ConfigObserved -> onConfigObserved(event.options)
-                            is AcpLocalCallEvent.CompactSupport -> onCompactSupport(event.supported)
-                            is AcpLocalCallEvent.Completed,
-                            is AcpLocalCallEvent.NotAttempted,
-                            is AcpLocalCallEvent.Failed,
-                            is AcpLocalCallEvent.Interrupted,
-                            -> terminal = event
+                            is AcpLocalCallEvent.SessionUpdate -> onUpdate?.invoke(event.update)
+                            is AcpLocalCallEvent.SessionUpdateBatch -> onUpdate?.let { emit -> event.updates.forEach { emit(it) } }
+                            is AcpLocalCallEvent.ConfigObserved -> if (event.externalSessionId == binding.externalSessionId) {
+                                held.configOptions = event.options
+                                held.configRev = maxOf(held.configRev, event.configRev)
+                                onConfigObserved(event.options)
+                            }
+                            is AcpLocalCallEvent.CompactSupport -> if (event.externalSessionId == binding.externalSessionId) {
+                                held.nativeCompact = event.supported; onCompactSupport(event.supported)
+                            }
+                            is AcpLocalCallEvent.Completed, is AcpLocalCallEvent.NotAttempted,
+                            is AcpLocalCallEvent.Failed, is AcpLocalCallEvent.Interrupted, -> terminal = event
                         }
                     }
-                    if (terminal == null) {
-                        terminal = assembler.finishStream()
+                    if (terminal == null) terminal = assembler.finishStream()
+                }
+                if (authorizeLostReply) {
+                    probeTimerJob = launch {
+                        delay(LostAuthorizeProbeTimeoutMs)
+                        if (!anyChunkObserved && terminal == null) {
+                            probeTimedOut = true
+                            readerJob.cancel(CancellationException("ACP $opLabel lost-authorize original-call probe expired"))
+                        }
                     }
                 }
-                val cancelJob = launch {
-                    var wonAt: ComparableTimeMark? = null
-                    preemptingControlChanges.collect {
-                        if (terminal != null || timedOut) return@collect
-                        if (!preemptionWon) {
-                            if (!canPreempt()) return@collect
-                            preemptionWon = true
-                            val won = timeSource.markNow()
-                            wonAt = won
-                            budgetTimerJob = launch {
-                                val remaining = (AdapterCancelTotalBudgetMs - won.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
-                                if (remaining > 0L) delay(remaining)
-                                if (terminal == null) {
-                                    timedOut = true
-                                    budgetExpired.complete(Unit)
-                                    readerJob.cancel(CancellationException("ACP cancellation budget expired"))
+                val cancelJob = if (preemptingControlChanges != null && canPreempt != null) {
+                    launch {
+                        var wonAt: ComparableTimeMark? = null
+                        var nextSlot = 0
+                        preemptingControlChanges.collect {
+                            if (terminal != null || timedOut || probeTimedOut) return@collect
+                            if (!preemptionWon) {
+                                if (!canPreempt()) return@collect
+                                preemptionWon = true
+                                val won = timeSource.markNow()
+                                wonAt = won
+                                budgetTimerJob = launch {
+                                    val rem = (AdapterCancelTotalBudgetMs - won.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+                                    if (rem > 0L) delay(rem)
+                                    if (terminal == null) {
+                                        timedOut = true
+                                        readerJob.cancel(CancellationException("ACP cancellation budget expired"))
+                                    }
                                 }
                             }
-                        }
-                        val t0 = checkNotNull(wonAt)
-                        val deltaMs = (t0 - promptStart).inWholeMilliseconds.coerceAtLeast(0L)
-                        val schedule = if (deltaMs < 100L) AdapterFastCancelBackoffMs else AdapterSteadyCancelBackoffMs
-                        var slot = 0
-                        while (slot < schedule.size && terminal == null && !timedOut) {
-                            val elapsed = t0.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L)
-                            if (elapsed >= AdapterCancelTotalBudgetMs) break
-                            if (slot > 0) {
-                                val waitMs = (schedule[slot] - elapsed).coerceAtLeast(0L)
-                                if (waitMs > 0L) delay(minOf(waitMs, AdapterCancelTotalBudgetMs - elapsed))
+                            val t0 = checkNotNull(wonAt)
+                            val deltaMs = (t0 - promptStart).inWholeMilliseconds.coerceAtLeast(0L)
+                            val schedule = if (deltaMs < 100L) AdapterFastCancelBackoffMs else AdapterSteadyCancelBackoffMs
+                            while (nextSlot < schedule.size && terminal == null && !timedOut && !probeTimedOut) {
+                                val elapsed = t0.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L)
+                                if (elapsed >= AdapterCancelTotalBudgetMs) break
+                                if (nextSlot > 0) {
+                                    val waitMs = (schedule[nextSlot] - elapsed).coerceAtLeast(0L)
+                                    if (waitMs > 0L) delay(minOf(waitMs, AdapterCancelTotalBudgetMs - elapsed))
+                                }
+                                if (terminal != null || timedOut || probeTimedOut || !canPreempt()) return@collect
+                                if (nextSlot >= 1 && !quarantinedBeforeResend) {
+                                    onQuarantineRequired()
+                                    remoteContextRegistry.invalidate(held.attachmentKey)
+                                    quarantinedBeforeResend = true
+                                }
+                                val seq = nextSlot + 1
+                                val status = client.cancelPrompt(binding, seq, quarantinedBeforeResend)
+                                if (status == AcpLocalCancelStatus.IgnoredNotReady) {
+                                    val rem = (AdapterCancelTotalBudgetMs - t0.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+                                    if (rem <= 0L) break
+                                    delay(minOf(AdapterCancelNotReadyRetryMs, rem))
+                                    continue
+                                }
+                                if (status == AcpLocalCancelStatus.Entered) cancelWritesEntered = maxOf(cancelWritesEntered, seq)
+                                if (status == AcpLocalCancelStatus.IgnoredSealed ||
+                                    status == AcpLocalCancelStatus.RejectedNeedsFence ||
+                                    status == AcpLocalCancelStatus.Stale
+                                ) break
+                                nextSlot++
                             }
-                            if (terminal != null || timedOut || !canPreempt()) return@collect
-                            if (slot >= 1 && !quarantinedBeforeResend) {
-                                onQuarantineRequired()
-                                quarantinedBeforeResend = true
-                            }
-                            val seq = slot + 1
-                            val status = client.cancelPrompt(
-                                binding = binding,
-                                cancelSeq = seq,
-                                cancelUnfencedConfirmed = quarantinedBeforeResend,
-                            )
-                            if (status == AcpLocalCancelStatus.IgnoredNotReady && slot == 0) {
-                                delay(minOf(AdapterCancelNotReadyRetryMs, (AdapterCancelTotalBudgetMs - t0.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)))
-                                continue
-                            }
-                            if (status == AcpLocalCancelStatus.Entered) {
-                                cancelWritesEntered = maxOf(cancelWritesEntered, seq)
-                            }
-                            if (status == AcpLocalCancelStatus.IgnoredSealed ||
-                                status == AcpLocalCancelStatus.RejectedNeedsFence ||
-                                status == AcpLocalCancelStatus.Stale
-                            ) {
-                                break
-                            }
-                            slot++
                         }
                     }
-                }
-                try {
-                    readerJob.join()
-                } finally {
-                    budgetTimerJob?.cancel()
-                    cancelJob.cancel()
-                    assembler.reset()
+                } else null
+                try { readerJob.join() } finally {
+                    probeTimerJob?.cancel(); budgetTimerJob?.cancel(); cancelJob?.cancel(); assembler.reset()
                 }
             }
         } catch (cancelled: CancellationException) {
-            if (!budgetExpired.isCompleted) {
-                withContext(NonCancellable) {
-                    if (terminal == null && cancelWritesEntered == 0) {
-                        withTimeoutOrNull(AdapterCancelWriteTimeoutMs) {
-                            if (canSendStopCancel() && currentCoroutineContext().isActive) {
-                                client.cancelPrompt(
-                                    binding = binding,
-                                    cancelSeq = 1,
-                                    cancelUnfencedConfirmed = false,
-                                    allowCancellingPhase = true,
-                                )
-                            }
-                        }
-                    }
-                    if (terminal == null) remoteContextRegistry.invalidate(binding)
-                    client.release(binding.call, binding.attachmentGeneration, retireAfterUse = terminal == null)
-                }
-                throw cancelled
-            }
-        }
-        if (timedOut && terminal == null) {
             withContext(NonCancellable) {
-                remoteContextRegistry.invalidate(binding)
-                client.release(binding.call, binding.attachmentGeneration, retireAfterUse = true)
-            }
-            return AcpPromptOutcome.TimedOut(
-                externalSessionId = binding.externalSessionId,
-                quarantined = quarantinedBeforeResend,
-                disconnectedUnexpectedly = false,
-            )
-        }
-
-        return when (val finalEvent = terminal) {
-            is AcpLocalCallEvent.NotAttempted -> AcpPromptOutcome.NotSent
-            is AcpLocalCallEvent.Completed -> {
-                val totalCancels = maxOf(cancelWritesEntered, finalEvent.cancelWritesEntered)
-                val dirty = finalEvent.dirtyCancelExit ||
-                    quarantinedBeforeResend ||
-                    totalCancels >= 2 ||
-                    (totalCancels >= 1 && finalEvent.result.stopReason != "cancelled")
-                AcpPromptOutcome.Completed(
-                    result = finalEvent.result,
-                    preemptionWon = preemptionWon,
-                    cancelWritesEntered = totalCancels,
-                    dirtyCancelExit = dirty,
-                    quarantinedBeforeResend = quarantinedBeforeResend,
-                    disconnectedUnexpectedly = false,
-                )
-            }
-            is AcpLocalCallEvent.Failed -> {
-                val rpcCode = finalEvent.rpcCode
-                val rpcMessage = finalEvent.rpcMessage
-                if (rpcCode != null && rpcMessage != null) {
-                    val data = finalEvent.rpcDataJson?.let { raw ->
-                        runCatching { AcpContractJson.parseToJsonElement(raw) }.getOrNull()
-                    }
-                    throw AcpRpcException(rpcCode, rpcMessage, data)
-                }
-                throw IllegalStateException("ACP prompt failed (${finalEvent.stage}): ${finalEvent.message}")
-            }
-            is AcpLocalCallEvent.Interrupted ->
-                throw IllegalStateException("ACP prompt interrupted: ${finalEvent.message}")
-            null -> AcpPromptOutcome.TimedOut(
-                externalSessionId = binding.externalSessionId,
-                quarantined = quarantinedBeforeResend,
-                disconnectedUnexpectedly = false,
-            )
-            else -> throw IllegalStateException("Unexpected non-terminal ACP event: $finalEvent")
-        }
-    }
-
-    /**
-     * Executes one native ACP `/compact` attempt on [held].
-     *
-     * [transportIntent] and [transportCommit] are transport-level call-ledger authorization
-     * placeholders required by [AcpLocalCallClient] and are NOT a persisted PostgreSQL
-     * `Continuation.Acp` (`C`) cursor. Only [AcpNativeCompactOutcome.CompletedEndTurn] — observed
-     * from this exact attempt with `stopReason == "end_turn"`, zero cancel writes, non-dirty exit,
-     * and active turn ownership verified before authorization and after completion — authorizes
-     * restoring `K` in the manual compaction transaction.
-     */
-    suspend fun executeNativeCompact(
-        held: HeldLocalAcpSession,
-        transportIntent: AcpPromptCommitIntent,
-        transportCommit: AcpPromptCommit,
-        verifyOwnership: suspend () -> Unit,
-        beforeAuthorize: suspend () -> Boolean = { true },
-        onConfigObserved: suspend (List<AcpConfigOption>) -> Unit = {},
-        writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-    ): AcpNativeCompactOutcome {
-        if (held.dirty || held.retired) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "attachment_dirty",
-                reason = "ACP attachment is dirty or retired and cannot run native /compact.",
-            )
-        }
-        if (!held.nativeCompact) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "compact_unsupported",
-                reason = "ACP session does not advertise native /compact.",
-            )
-        }
-        currentCoroutineContext().ensureActive()
-        verifyOwnership()
-        if (!beforeAuthorize()) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "before_authorize",
-                reason = "ACP /compact authorization gate declined before dispatch.",
-            )
-        }
-
-        val binding = held.binding
-        val stageId = "compact-${UUID.randomUUID()}"
-        val boundedTimeoutMs = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
-        if (!client.recordCommitIntent(binding, transportIntent)) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "record_intent",
-                reason = "Could not record ACP /compact transport intent.",
-            )
-        }
-        if (!client.recordCommitted(binding, transportCommit)) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "record_committed",
-                reason = "Could not record ACP /compact transport placeholder.",
-            )
-        }
-        currentCoroutineContext().ensureActive()
-        verifyOwnership()
-        if (!beforeAuthorize()) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "before_authorize",
-                reason = "ACP /compact authorization gate declined before dispatch.",
-            )
-        }
-
-        val authorized = try {
-            client.authorizePrompt(
-                binding = binding,
-                stageId = stageId,
-                commit = transportCommit,
-                writeTimeoutMs = boundedTimeoutMs,
-                isCompact = true,
-            )
-        } catch (cancelled: CancellationException) {
-            retireAttachment(held, unknownOutcome = true, primaryFailure = cancelled)
-            throw cancelled
-        } catch (failure: Exception) {
-            retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
-            if (failure.isProviderWriteOwnershipLost()) throw failure
-            return AcpNativeCompactOutcome.Unconfirmed(
-                reason = "ACP /compact authorization outcome unknown: ${formatMcpDiagnostic(failure).withoutNul()}",
-                cause = failure,
-            )
-        }
-        if (!authorized) {
-            return AcpNativeCompactOutcome.NotSent(
-                stage = "authorize",
-                reason = "Could not authorize ACP native /compact.",
-            )
-        }
-
-        val assembler = AcpLocalCallEventAssembler(binding) { ackedChunks ->
-            client.ackEvents(binding, ackedChunks)
-        }
-        var terminal: AcpLocalCallEvent? = null
-        try {
-            client.observeEventChunks(binding).collect { chunk ->
-                val event = assembler.accept(chunk) ?: return@collect
-                when (event) {
-                    is AcpLocalCallEvent.ConfigObserved -> {
-                        held.configOptions = event.options
-                        held.configRev = maxOf(held.configRev, event.configRev)
-                        onConfigObserved(event.options)
-                    }
-                    is AcpLocalCallEvent.CompactSupport -> {
-                        held.nativeCompact = event.supported
-                    }
-                    is AcpLocalCallEvent.Completed,
-                    is AcpLocalCallEvent.NotAttempted,
-                    is AcpLocalCallEvent.Failed,
-                    is AcpLocalCallEvent.Interrupted,
-                    -> terminal = event
-                    is AcpLocalCallEvent.SessionUpdate,
-                    is AcpLocalCallEvent.SessionUpdateBatch,
-                    -> Unit
-                }
-            }
-            if (terminal == null) terminal = assembler.finishStream()
-        } catch (cancelled: CancellationException) {
-            if (!terminal.isProvablyNotSentCompactTerminal()) {
-                retireAttachment(held, unknownOutcome = terminal == null, primaryFailure = cancelled)
+                if (terminal == null && cancelWritesEntered == 0) tryStopCancelOnce(binding, canSendStopCancel)
+                val provablyNotSent = terminal.isProvablyNotSentTerminal()
+                val unknown = !provablyNotSent && !terminal.isConfirmedRemoteTerminal()
+                held.finishTerminalStep(step, unknownOutcome = unknown)
+                if (provablyNotSent) release(held, retireAfterUse = held.dirty || authorizeLostReply)
+                else retireAttachment(held, unknownOutcome = unknown, primaryFailure = cancelled)
             }
             throw cancelled
         } catch (failure: Exception) {
+            val provablyNotSent = terminal.isProvablyNotSentTerminal()
             if (failure.isProviderWriteOwnershipLost()) {
-                if (!terminal.isProvablyNotSentCompactTerminal()) {
-                    retireAttachment(held, unknownOutcome = terminal == null, primaryFailure = failure)
-                }
+                val unknown = !provablyNotSent && !terminal.isConfirmedRemoteTerminal()
+                held.finishTerminalStep(step, unknownOutcome = unknown)
+                if (!provablyNotSent) retireAttachment(held, unknownOutcome = unknown, primaryFailure = failure)
                 throw failure
             }
-            if (!terminal.isProvablyNotSentCompactTerminal()) {
-                retireAttachment(held, unknownOutcome = true, primaryFailure = failure)
-                return AcpNativeCompactOutcome.Unconfirmed(
-                    reason = "ACP /compact event stream failed: ${formatMcpDiagnostic(failure).withoutNul()}",
-                    cause = failure,
-                )
-            }
-        } finally {
-            assembler.reset()
+            if (!provablyNotSent) return finishUnknown("ACP $opLabel event stream failed: ${formatMcpDiagnostic(failure).withoutNul()}", failure)
+        }
+
+        if (timedOut && terminal == null) {
+            held.finishTerminalStep(step, unknownOutcome = true)
+            retireAttachment(held, unknownOutcome = true)
+            return TerminalStepResult.TimedOut(quarantinedBeforeResend)
+        }
+        if (probeTimedOut && terminal == null) {
+            val detail = authorizeFailure?.let { formatMcpDiagnostic(it).withoutNul() } ?: "probe_timeout"
+            return finishUnknown("ACP $opLabel authorization outcome unknown: $detail")
         }
 
         return when (val finalEvent = terminal) {
             is AcpLocalCallEvent.NotAttempted ->
-                AcpNativeCompactOutcome.NotSent(
-                    stage = finalEvent.stage,
-                    reason = "ACP /compact not attempted (${finalEvent.stage}): ${finalEvent.message}",
-                )
+                finishNotSent(finalEvent.stage, "ACP $opLabel not attempted (${finalEvent.stage}): ${finalEvent.message}")
             is AcpLocalCallEvent.Completed -> {
-                remoteContextRegistry.invalidate(held.attachmentKey)
-                val cleanEndTurn =
-                    finalEvent.result.stopReason == "end_turn" &&
-                        finalEvent.cancelWritesEntered == 0 &&
-                        !finalEvent.dirtyCancelExit
-                if (!cleanEndTurn) {
-                    retireAttachment(held, unknownOutcome = false)
-                    AcpNativeCompactOutcome.Rejected(
-                        reason = "ACP /compact did not finish cleanly with end_turn " +
-                            "(stopReason=${finalEvent.result.stopReason.withoutNul()}, " +
-                            "cancelWritesEntered=${finalEvent.cancelWritesEntered}, dirty=${finalEvent.dirtyCancelExit}).",
-                        stopReason = finalEvent.result.stopReason,
-                        cancelWritesEntered = finalEvent.cancelWritesEntered,
-                        dirtyCancelExit = finalEvent.dirtyCancelExit,
-                    )
-                } else {
-                    try {
-                        currentCoroutineContext().ensureActive()
-                        verifyOwnership()
-                    } catch (failure: Throwable) {
-                        retireAttachment(held, unknownOutcome = false, primaryFailure = failure)
-                        throw failure
-                    }
-                    AcpNativeCompactOutcome.CompletedEndTurn(
-                        binding = binding,
-                        result = finalEvent.result,
-                    )
-                }
+                held.finishTerminalStep(step, unknownOutcome = false)
+                val totalCancels = maxOf(cancelWritesEntered, finalEvent.cancelWritesEntered)
+                val dirty = finalEvent.dirtyCancelExit || quarantinedBeforeResend ||
+                    totalCancels >= 2 || (totalCancels >= 1 && finalEvent.result.stopReason != "cancelled")
+                if (dirty || authorizeLostReply) held.markDirty()
+                TerminalStepResult.Completed(finalEvent.result, preemptionWon, totalCancels, dirty, quarantinedBeforeResend)
             }
             is AcpLocalCallEvent.Failed -> {
                 val rpcCode = finalEvent.rpcCode
                 val rpcMessage = finalEvent.rpcMessage
-                if (!finalEvent.wireSendEntered && rpcCode == null) {
-                    AcpNativeCompactOutcome.NotSent(
-                        stage = finalEvent.stage,
-                        reason = "ACP /compact failed before wire send (${finalEvent.stage}): ${finalEvent.message}",
-                    )
-                } else if (rpcCode != null && rpcMessage != null) {
-                    val data = finalEvent.rpcDataJson?.let { raw ->
-                        runCatching { AcpContractJson.parseToJsonElement(raw) }.getOrNull()
+                when {
+                    !finalEvent.wireSendEntered && rpcCode == null ->
+                        finishNotSent(finalEvent.stage, "ACP $opLabel failed before wire send (${finalEvent.stage}): ${finalEvent.message}")
+                    rpcCode != null && rpcMessage != null -> {
+                        held.finishTerminalStep(step, unknownOutcome = false)
+                        val rpc = parseRpcException(rpcCode, rpcMessage, finalEvent.rpcDataJson)
+                        retireAttachment(held, unknownOutcome = false, primaryFailure = rpc)
+                        TerminalStepResult.PeerRejected(
+                            finalEvent.stage, finalEvent.message, rpc, finalEvent.cancelWritesEntered, finalEvent.dirtyCancelExit,
+                        )
                     }
-                    val rpcFailure = AcpRpcException(rpcCode, rpcMessage, data)
-                    retireAttachment(held, unknownOutcome = false)
-                    AcpNativeCompactOutcome.Rejected(
-                        reason = "ACP /compact rejected by peer (${finalEvent.stage}): ${finalEvent.message}",
-                        rpcFailure = rpcFailure,
-                        cancelWritesEntered = finalEvent.cancelWritesEntered,
-                        dirtyCancelExit = finalEvent.dirtyCancelExit,
-                    )
-                } else {
-                    retireAttachment(held, unknownOutcome = true)
-                    AcpNativeCompactOutcome.Unconfirmed(
-                        reason = "ACP /compact failed after wire send (${finalEvent.stage}): ${finalEvent.message}",
-                    )
+                    else -> finishUnknown("ACP $opLabel failed after wire send (${finalEvent.stage}): ${finalEvent.message}")
                 }
             }
-            is AcpLocalCallEvent.Interrupted -> {
-                if (!finalEvent.wireSendEntered) {
-                    AcpNativeCompactOutcome.NotSent(
-                        stage = "interrupted",
-                        reason = "ACP /compact interrupted before wire send: ${finalEvent.message}",
-                    )
-                } else {
-                    retireAttachment(held, unknownOutcome = true)
-                    AcpNativeCompactOutcome.Unconfirmed(
-                        reason = "ACP /compact interrupted after wire send: ${finalEvent.message}",
-                    )
-                }
+            is AcpLocalCallEvent.Interrupted -> if (!finalEvent.wireSendEntered) {
+                finishNotSent("interrupted", "ACP $opLabel interrupted before wire send: ${finalEvent.message}")
+            } else {
+                finishUnknown("ACP $opLabel interrupted: ${finalEvent.message}")
             }
-            else -> {
-                retireAttachment(held, unknownOutcome = true)
-                AcpNativeCompactOutcome.Unconfirmed(
-                    reason = "ACP /compact ended without a terminal event.",
-                )
-            }
+            else -> finishUnknown("ACP $opLabel ended without a terminal event.")
         }
     }
 
-    suspend fun release(held: HeldLocalAcpSession, retireAfterUse: Boolean = false) {
-        val effectiveRetire = retireAfterUse || held.dirty
-        if (effectiveRetire) {
-            held.markDirty()
-            remoteContextRegistry.invalidate(held.binding)
-        }
-        if (held.retired) return
-        client.release(held.binding.call, held.binding.attachmentGeneration, effectiveRetire)
-        if (effectiveRetire) {
-            held.markRetired()
-        }
-    }
-
-    suspend fun release(binding: AcpCallBinding, retireAfterUse: Boolean = false) {
-        if (retireAfterUse) remoteContextRegistry.invalidate(binding)
-        client.release(binding.call, binding.attachmentGeneration, retireAfterUse)
-    }
-
-    suspend fun clearSettledCall(call: AcpCallIdentity): Boolean =
-        client.clearSettledCall(call)
-
-    /**
-     * Clears the Redis call-ledger occupancy pin ONLY when no remote config write or `/compact`
-     * on [held] ended with an unknown outcome. Returns `false` without clearing when unknown.
-     */
-    suspend fun clearSettledCallIfConfirmed(held: HeldLocalAcpSession): Boolean {
-        if (!held.canClearSettledCall) return false
-        return client.clearSettledCall(held.binding.call)
-    }
-
-    private suspend fun retireAttachment(
+    private suspend fun ensureAuthorizedForMutation(
         held: HeldLocalAcpSession,
-        unknownOutcome: Boolean,
-        primaryFailure: Throwable? = null,
-    ) {
-        if (unknownOutcome) {
-            held.markUnknownRemoteOutcome()
-        } else {
-            held.markDirty()
+        step: AcpWriteStep,
+        authority: AcpCallMutationAuthority,
+        beforeCheck: suspend () -> Boolean,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        authority.verifyAuthority(held.binding, step)
+        if (!beforeCheck()) return false
+        if (!held.cursorConsumed) {
+            authority.consumeCursorBeforeFirstMutation(held.binding, step)
+            held.markCursorConsumed()
+            currentCoroutineContext().ensureActive()
+            authority.verifyAuthority(held.binding, step)
+            if (!beforeCheck()) return false
         }
+        return true
+    }
+
+    private suspend fun tryStopCancelOnce(binding: AcpCallBinding, canSendStopCancel: suspend () -> Boolean) {
+        runCatching {
+            withTimeoutOrNull(AdapterCancelWriteTimeoutMs) {
+                while (canSendStopCancel() && currentCoroutineContext().isActive) {
+                    val status = client.cancelPrompt(binding, cancelSeq = 1, cancelUnfencedConfirmed = false, allowCancellingPhase = true)
+                    if (status != AcpLocalCancelStatus.IgnoredNotReady) break
+                    delay(AdapterCancelNotReadyRetryMs)
+                }
+            }
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private suspend fun abortStageSafely(binding: AcpCallBinding, stageId: String) {
+        withContext(NonCancellable) {
+            runCatching { client.abortStage(binding, stageId) }.onFailure { if (it is CancellationException) throw it }
+        }
+    }
+
+    private suspend fun retireAttachment(held: HeldLocalAcpSession, unknownOutcome: Boolean, primaryFailure: Throwable? = null) {
+        if (unknownOutcome) held.markUnknownRemoteOutcome() else held.markDirty()
         withContext(NonCancellable) {
             remoteContextRegistry.invalidate(held.binding)
             if (!held.retired) {
@@ -1139,29 +990,34 @@ internal class DaemonAcpCallAdapter(
                     held.markRetired()
                 } catch (cleanupFailure: Throwable) {
                     if (cleanupFailure is CancellationException) throw cleanupFailure
-                    if (primaryFailure != null) {
-                        primaryFailure.addSuppressedIfSafe(cleanupFailure)
-                    } else {
-                        AdapterLogger.debug(cleanupFailure) {
-                            "Could not confirm ACP attachment retirement for client '${held.client.id}'."
-                        }
-                    }
+                    if (primaryFailure != null) primaryFailure.addSuppressedIfSafe(cleanupFailure)
+                    else AdapterLogger.debug(cleanupFailure) { "Could not confirm ACP retirement for '${held.client.id}'." }
                 }
             }
         }
     }
 
-    private fun AcpLocalCallEvent?.isProvablyNotSentCompactTerminal(): Boolean = when (this) {
+    private fun warnRedacted(message: String) { AdapterLogger.warn { redactMcpDiagnostic(message).withoutNul() } }
+
+    private fun parseRpcException(code: String, message: String, dataJson: String?): AcpRpcException =
+        AcpRpcException(code, message, dataJson?.let { runCatching { AcpContractJson.parseToJsonElement(it) }.getOrNull() })
+
+    private fun remainingMillis(deadline: ComparableTimeMark): Long = (-deadline.elapsedNow()).inWholeMilliseconds
+
+    private fun AcpLocalCallEvent?.isProvablyNotSentTerminal(): Boolean = when (this) {
         is AcpLocalCallEvent.NotAttempted -> true
         is AcpLocalCallEvent.Failed -> !wireSendEntered && rpcCode == null
         is AcpLocalCallEvent.Interrupted -> !wireSendEntered
         else -> false
     }
 
-    /**
-     * Checks both [MaxAcpLocalStagePayloadBytes] (staged JSON array) and [AcpStreamMaxLineBytes]
-     * (worst-case Daemon `session/prompt` JSON-RPC line including [reservedPrefixParts]).
-     */
+    private fun AcpLocalCallEvent?.isConfirmedRemoteTerminal(): Boolean = when (this) {
+        is AcpLocalCallEvent.Completed -> true
+        is AcpLocalCallEvent.Failed -> rpcCode != null && rpcMessage != null
+        else -> false
+    }
+
+    /** Checks both [MaxAcpLocalStagePayloadBytes] and [AcpStreamMaxLineBytes] including [reservedPrefixParts]. */
     fun fitsPromptBudget(
         externalSessionId: String,
         reservedPrefixParts: List<AcpPromptPart>,
@@ -1171,20 +1027,12 @@ internal class DaemonAcpCallAdapter(
     ): Boolean {
         if (candidateParts.isEmpty()) return false
         val remaining = remainingPromptPartBytes(
-            externalSessionId = externalSessionId,
-            reservedPrefixParts = reservedPrefixParts,
-            fixedParts = candidateParts.subList(0, candidateParts.size - 1),
-            maxStageBytes = maxStageBytes,
-            maxLineBytes = maxLineBytes,
+            externalSessionId, reservedPrefixParts, candidateParts.subList(0, candidateParts.size - 1), maxStageBytes, maxLineBytes,
         )
         return remaining >= 0L && encodedPromptPartBytes(candidateParts.last()).toLong() <= remaining
     }
 
-    /**
-     * Returns the remaining encoded UTF-8 JSON bytes available for one additional prompt part after
-     * reserving [reservedPrefixParts] and [fixedParts], or `-1` when fixed content already exceeds
-     * [maxStageBytes] or [maxLineBytes].
-     */
+    /** Remaining encoded UTF-8 JSON bytes for one additional prompt part, or `-1` if fixed content exceeds budget. */
     fun remainingPromptPartBytes(
         externalSessionId: String,
         reservedPrefixParts: List<AcpPromptPart>,
@@ -1196,8 +1044,7 @@ internal class DaemonAcpCallAdapter(
         val lineBudget = maxLineBytes.toLong()
         var stageBytes = 2L + fixedParts.size.toLong()
         if (stageBytes > stageBudget) return -1L
-        var lineBytes = basePromptRequestBytes(externalSessionId) +
-            (reservedPrefixParts.size + fixedParts.size).toLong()
+        var lineBytes = basePromptRequestBytes(externalSessionId) + (reservedPrefixParts.size + fixedParts.size).toLong()
         if (lineBytes > lineBudget) return -1L
         for (part in reservedPrefixParts) {
             lineBytes += encodedPromptPartBytes(part).toLong()
@@ -1213,41 +1060,30 @@ internal class DaemonAcpCallAdapter(
         return minOf(stageBudget - stageBytes, lineBudget - lineBytes)
     }
 
-    private fun basePromptRequestBytes(externalSessionId: String): Long {
-        val baseRequest = buildJsonObject {
+    private fun basePromptRequestBytes(externalSessionId: String): Long =
+        encodedPromptLineBytes(acpPromptWriteParams(externalSessionId, JsonArray(emptyList()))).toLong()
+
+    private fun encodedPromptLineBytes(params: JsonObject): Int {
+        val request = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", WorstCasePromptRpcId)
-            put("method", "session/prompt")
-            put("params", buildJsonObject {
-                put("sessionId", externalSessionId)
-                put("prompt", JsonArray(emptyList()))
-            })
+            put("method", AcpMethodPrompt)
+            put("params", params)
         }
-        return AcpContractJson.encodeToString(JsonObject.serializer(), baseRequest)
-            .encodeToByteArray().size.toLong()
+        return AcpContractJson.encodeToString(JsonObject.serializer(), request).encodeToByteArray().size
     }
 
     private fun encodePromptPartJson(part: AcpPromptPart): JsonObject = buildJsonObject {
         when (part) {
-            is AcpPromptPart.Text -> {
-                put("type", "text")
-                put("text", part.text)
-            }
-            is AcpPromptPart.Image -> {
-                put("type", "image")
-                put("data", part.dataBase64)
-                put("mimeType", part.mimeType)
-            }
+            is AcpPromptPart.Text -> { put("type", "text"); put("text", part.text) }
+            is AcpPromptPart.Image -> { put("type", "image"); put("data", part.dataBase64); put("mimeType", part.mimeType) }
         }
     }
 
     internal fun encodedPromptPartBytes(part: AcpPromptPart): Int =
         AcpContractJson.encodeToString(JsonObject.serializer(), encodePromptPartJson(part)).encodeToByteArray().size
 
-    private fun encodePromptParts(parts: List<AcpPromptPart>): ByteArray {
-        val array: JsonArray = buildJsonArray {
-            for (part in parts) add(encodePromptPartJson(part))
-        }
-        return AcpContractJson.encodeToString(JsonArray.serializer(), array).encodeToByteArray()
+    private fun encodePromptPartsJson(parts: List<AcpPromptPart>): JsonArray = buildJsonArray {
+        for (part in parts) add(encodePromptPartJson(part))
     }
 }

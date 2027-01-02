@@ -96,17 +96,117 @@ public class RedisPubSubBus internal constructor(
     private class Subscriber(
         private val onEvent: (RedisPubSubEvent) -> Unit,
         private val onClose: () -> Unit,
+        private val onDisconnected: (() -> Unit)? = null,
     ) {
         private val closed = AtomicBoolean(false)
+        private val lifecycleLock = Any()
+        // Monotonic per-connection-generation order:
+        // generation * 2L     -> confirmed / reconnected on `generation`
+        // generation * 2L + 1 -> disconnected from `generation`
+        private var appliedLifecycleOrder = 0L
+        private var pendingLifecycleOrder = 0L
+        private var currentlyConfirmed = false
+        private var drainingLifecycle = false
         var admitted = false
+        var confirmedGeneration = 0L
         var failure: Throwable? = null
 
-        fun deliver(event: RedisPubSubEvent) {
+        val hasDisconnectCallback: Boolean
+            get() = onDisconnected != null
+
+        fun markAdmitted(generation: Long) {
+            admitted = true
+            confirmedGeneration = generation
+            val order = confirmedOrder(generation)
+            synchronized(lifecycleLock) {
+                if (order > appliedLifecycleOrder) {
+                    appliedLifecycleOrder = order
+                    currentlyConfirmed = true
+                }
+            }
+        }
+
+        fun deliverMessage(event: RedisPubSubEvent.Message) {
             if (closed.get()) return
             try {
                 onEvent(event)
             } catch (error: Exception) {
                 pubSubLogger.warn(error) { "RedisPubSubBus subscriber onEvent callback failed." }
+            }
+        }
+
+        fun deliverReconnected(generation: Long) {
+            if (closed.get()) return
+            enqueueLifecycle(confirmedOrder(generation))
+        }
+
+        fun deliverDisconnected(generation: Long) {
+            if (onDisconnected == null || closed.get()) return
+            enqueueLifecycle(disconnectedOrder(generation))
+        }
+
+        private fun enqueueLifecycle(order: Long) {
+            val shouldDrain = synchronized(lifecycleLock) {
+                if (closed.get() || order <= appliedLifecycleOrder || order <= pendingLifecycleOrder) {
+                    return
+                }
+                pendingLifecycleOrder = order
+                if (drainingLifecycle) {
+                    false
+                } else {
+                    drainingLifecycle = true
+                    true
+                }
+            }
+            if (!shouldDrain) return
+            try {
+                while (true) {
+                    val action = synchronized(lifecycleLock) {
+                        val nextOrder = pendingLifecycleOrder
+                        if (closed.get() || nextOrder <= appliedLifecycleOrder) {
+                            pendingLifecycleOrder = 0L
+                            drainingLifecycle = false
+                            return
+                        }
+                        pendingLifecycleOrder = 0L
+                        appliedLifecycleOrder = nextOrder
+                        val isDisconnect = (nextOrder and 1L) != 0L
+                        if (isDisconnect) {
+                            if (currentlyConfirmed) {
+                                currentlyConfirmed = false
+                                LifecycleAction.Disconnected
+                            } else {
+                                LifecycleAction.Skip
+                            }
+                        } else {
+                            currentlyConfirmed = true
+                            LifecycleAction.Reconnected
+                        }
+                    }
+                    when (action) {
+                        LifecycleAction.Skip -> continue
+                        LifecycleAction.Reconnected -> {
+                            try {
+                                onEvent(RedisPubSubEvent.Reconnected)
+                            } catch (error: Exception) {
+                                pubSubLogger.warn(error) { "RedisPubSubBus subscriber onEvent callback failed." }
+                            }
+                        }
+                        LifecycleAction.Disconnected -> {
+                            try {
+                                onDisconnected?.invoke()
+                            } catch (error: Exception) {
+                                pubSubLogger.warn(error) { "RedisPubSubBus subscriber onDisconnected callback failed." }
+                            }
+                        }
+                    }
+                }
+            } catch (error: Throwable) {
+                synchronized(lifecycleLock) {
+                    pendingLifecycleOrder = 0L
+                    drainingLifecycle = false
+                }
+                throw error
             }
         }
 
@@ -117,6 +217,13 @@ public class RedisPubSubBus internal constructor(
             } catch (error: Exception) {
                 pubSubLogger.warn(error) { "RedisPubSubBus subscriber onClose callback failed." }
             }
+        }
+
+        private enum class LifecycleAction { Skip, Reconnected, Disconnected }
+
+        private companion object {
+            fun confirmedOrder(generation: Long): Long = generation * 2L
+            fun disconnectedOrder(generation: Long): Long = generation * 2L + 1L
         }
     }
 
@@ -159,16 +266,21 @@ public class RedisPubSubBus internal constructor(
         supervisorScope.launch {
             var generation = 0L
             for (signal in reconnectSignals) {
+                var disconnectNotify = emptyList<Subscriber>()
                 val retired = synchronized(lock) {
                     val current = activeConnection
                     if (closed || current?.usable() == true) return@synchronized null
-                    current?.invalid?.set(true)
-                    activeConnection = null
+                    if (current != null) {
+                        current.invalid.set(true)
+                        activeConnection = null
+                        disconnectNotify = collectConfirmedDisconnectListenersLocked(current.generation)
+                    }
                     current
                 }
                 if (retired != null) {
                     retired.retire()
                     resetSlots()
+                    disconnectNotify.forEach { it.deliverDisconnected(retired.generation) }
                     if (retired.retryAfterFailure && slots.isNotEmpty()) delay(1_000)
                 }
                 if (synchronized(lock) { !closed && activeConnection == null && slots.isNotEmpty() }) {
@@ -194,19 +306,23 @@ public class RedisPubSubBus internal constructor(
      * Subscribes to [channelName] (issuing Redis `SUBSCRIBE` only when refcount transitions 0 -> 1),
      * awaits wire confirmation before invoking [block], and unsubscribes on exit (1 -> 0).
      *
-     * [onEvent] and [onClose] may execute synchronously on Netty event-loop or shutdown threads and
-     * must remain strictly non-blocking. Completing [until] closes this subscription's callback
-     * stream once without affecting other subscribers.
+     * [onEvent], [onDisconnected], and [onClose] may execute synchronously on Netty event-loop,
+     * bus-supervisor, or shutdown threads and must remain strictly non-blocking. When provided,
+     * [onDisconnected] fires once when an admitted connection generation is lost (before reconnect
+     * completes); subsequent recovery delivers [RedisPubSubEvent.Reconnected] on [onEvent].
+     * Completing [until] closes this subscription's callback stream once without affecting other
+     * subscribers.
      */
     public suspend fun <T> withSubscription(
         channelName: String,
         onEvent: (RedisPubSubEvent) -> Unit,
         onClose: () -> Unit = {},
         until: Job? = null,
+        onDisconnected: (() -> Unit)? = null,
         block: suspend () -> T,
     ): T {
         synchronized(lock) { checkNotClosed() }
-        val subscriber = Subscriber(onEvent = onEvent, onClose = onClose)
+        val subscriber = Subscriber(onEvent = onEvent, onClose = onClose, onDisconnected = onDisconnected)
         val stop = until?.invokeOnCompletion { subscriber.close() }
         return try {
             admit(channelName, subscriber)
@@ -264,7 +380,7 @@ public class RedisPubSubBus internal constructor(
                         start = { reconnectSignals.trySend(Unit) }
                     } else if (slot.phase == Phase.READY) {
                         caller.ensureActive()
-                        member.admitted = true
+                        member.markAdmitted(connection.generation)
                         return
                     } else if (slot.phase == Phase.IDLE) {
                         start = reserve(connection, slot, Phase.SUBSCRIBING)
@@ -355,7 +471,10 @@ public class RedisPubSubBus internal constructor(
             } else {
                 slot.reset(Phase.READY)
                 if (slot.members.isEmpty()) next = reserve(connection, slot, Phase.UNSUBSCRIBING)
-                else if (restoring) notify = slot.members.filter { it.admitted }
+                else if (restoring) {
+                    notify = slot.members.filter { it.admitted }
+                    notify.forEach { it.confirmedGeneration = connection.generation }
+                }
             }
             if (slot.phase == Phase.IDLE && slot.members.isEmpty()) slots.remove(slot.name, slot)
             true
@@ -364,7 +483,23 @@ public class RedisPubSubBus internal constructor(
         if (!settled) return
         next?.invoke()
         token.complete(Unit)
-        if (connection.usable()) notify.forEach { it.deliver(RedisPubSubEvent.Reconnected) }
+        if (connection.usable()) notify.forEach { it.deliverReconnected(connection.generation) }
+    }
+
+    private fun collectConfirmedDisconnectListenersLocked(generation: Long): List<Subscriber> {
+        var targets: ArrayList<Subscriber>? = null
+        for (slot in slots.values) {
+            for (member in slot.members) {
+                if (member.admitted && member.confirmedGeneration == generation) {
+                    member.confirmedGeneration = 0L
+                    if (member.hasDisconnectCallback) {
+                        if (targets == null) targets = ArrayList()
+                        targets.add(member)
+                    }
+                }
+            }
+        }
+        return targets ?: emptyList()
     }
 
     private fun resetSlots(openFailure: Throwable? = null) {
@@ -424,7 +559,7 @@ public class RedisPubSubBus internal constructor(
                 val listeners = slots[channel]?.members?.iterator()
                 if (listeners != null && activeConnection === connection && connection.usable()) {
                     val event = RedisPubSubEvent.Message(message)
-                    for (listener in listeners) listener.deliver(event)
+                    for (listener in listeners) listener.deliverMessage(event)
                 }
             },
             onReconnected = { invalidate(connection) },

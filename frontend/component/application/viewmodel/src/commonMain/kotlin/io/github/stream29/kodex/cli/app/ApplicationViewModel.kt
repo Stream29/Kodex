@@ -18,8 +18,6 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameDependen
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesRegistry
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
-import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelArguments
@@ -53,9 +51,6 @@ public actual fun createApplicationViewModel(
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     summaryStore: AgentSummaryStore,
-    sessionGroups: SessionGroupReads?,
-    schedules: SchedulesCatalogPort?,
-    subagents: SubagentReads?,
     turnErrors: Flow<AgentTurnError>,
     toastHost: FrontendToastHost?,
     environmentFilesPort: EnvironmentFilesPort?,
@@ -64,7 +59,7 @@ public actual fun createApplicationViewModel(
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, summaryStore, sessionGroups, schedules, subagents, turnErrors, toastHost, environmentFilesPort,
+    ownerScope, summaryStore, turnErrors, toastHost, environmentFilesPort,
     recentDirectories, initialWorkspaceSeed,
 )
 
@@ -83,9 +78,6 @@ internal class ApplicationViewModelImpl(
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     private val summaryStore: AgentSummaryStore,
-    private val sessionGroups: SessionGroupReads? = null,
-    private val schedules: SchedulesCatalogPort? = null,
-    subagents: SubagentReads? = null,
     turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,
@@ -118,41 +110,6 @@ internal class ApplicationViewModelImpl(
     override fun subscribeSummaries(observer: (Map<AgentId, AgentSummary>) -> Unit) = summaryStore.subscribe(observer)
     override val summaries = summaryStore.summaries
     private val AgentTabViewModel.role get() = summaries.value[agentId]?.role ?: AgentTabRole.Resolving
-    private val catalogActions = object : SessionGroupActions {
-        override val store = summaryStore
-        override suspend fun open(rootAgentId: AgentId) { openSession(rootAgentId) }
-        override suspend fun rename(rootAgentId: AgentId) {
-            openRename(rootAgentId, navigation.value.tabs.firstOrNull { it.agentId == rootAgentId && it.agent.value != null })
-        }
-
-        override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
-            currentCoroutineContext().ensureActive()
-            ensureOpen()
-            val accepted = commands.async(start = CoroutineStart.UNDISPATCHED) {
-                currentCoroutineContext().ensureActive()
-                if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
-            }
-            awaitAccepted(accepted)
-        }
-
-        override suspend fun requestDelete(rootAgentId: AgentId) { openDelete(rootAgentId, null) }
-
-        override suspend fun requestNewSession(environmentId: String?, cwd: String?) = openNewSession(environmentId, cwd)
-    }
-    private val lazyCatalog = lazy { sessionGroups?.takeUnless { closed.value }?.let {
-        createSessionGroupsViewModel(commands, it, catalogActions, initialWorkspaceSeed?.sessionCatalogFolds)
-    } }
-    private val lazyTasks = lazy { sessionGroups?.takeUnless { closed.value }?.let {
-        createTasksCatalogViewModel(commands, it, catalogActions, initialWorkspaceSeed?.tasksCatalogFolds)
-    } }
-    override val sessionCatalog: SessionGroupsViewModel? get() = lazyCatalog.value
-    override val tasksCatalog get() = lazyTasks.value
-    private val lazySchedules = lazy {
-        schedules?.takeUnless { closed.value }?.let { port ->
-            createSchedulesCatalogViewModel(commands, port, catalogActions, initialWorkspaceSeed?.schedulesCatalogFolds)
-        }
-    }
-    override val schedulesCatalog get() = lazySchedules.value
 
     private val mutableNavigation = MutableStateFlow(
         ApplicationNavigationState(
@@ -166,16 +123,6 @@ internal class ApplicationViewModelImpl(
     override val navigation: StateFlow<ApplicationNavigationState> =
         mutableNavigation.asStateFlow()
     override val popup: StateFlow<ApplicationPopupState> = mutablePopup.asStateFlow()
-    override val subagentsSidebar = subagents?.let {
-        SubagentsSidebarViewModelImpl(commands, it, summaryStore, { navigation.value.selectedTab }, { target ->
-            ensureOpen()
-            sessions.resumeAgent(target)
-        }, navigate = { source, target, relation, valid ->
-            navigateFromAgent(target, relation) {
-                !closed.value && navigation.value.selectedTab === source && valid()
-            }
-        })
-    }
 
     init {
         commandOwner.invokeOnCompletion { closeOwnedResources() }
@@ -302,7 +249,6 @@ internal class ApplicationViewModelImpl(
     private fun publishNavigation(next: ApplicationNavigationState) {
         mutableNavigation.value = next
         next.selectedTab?.activate()
-        subagentsSidebar?.selectionChanged()
     }
 
     private fun parentOf(id: AgentId): AgentId? {
@@ -911,11 +857,7 @@ internal class ApplicationViewModelImpl(
 
     private fun closeOwnedResources() {
         if (!closed.compareAndSet(false, true)) return
-        subagentsSidebar?.setVisible(false)
         commandOwner.cancel()
-        if (lazyCatalog.isInitialized()) lazyCatalog.value?.close()
-        if (lazyTasks.isInitialized()) lazyTasks.value?.close()
-        if (lazySchedules.isInitialized()) lazySchedules.value?.close()
         closePopupTree()
         newSession.close()
         mutableNavigation.value.tabs.asReversed().forEach { it.close() }

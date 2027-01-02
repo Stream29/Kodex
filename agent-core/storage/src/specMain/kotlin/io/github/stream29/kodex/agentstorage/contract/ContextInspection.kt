@@ -341,8 +341,7 @@ public data class ContextAxisItem(
 public enum class ContextCompactionCutKind {
     @SerialName("native") Native,
     @SerialName("summary") Summary,
-    @SerialName("pruned") Pruned,
-    @SerialName("repaired") Repaired,
+    @SerialName("none") None,
     @SerialName("handoff") Handoff,
 }
 

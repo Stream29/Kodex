@@ -3,29 +3,12 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.openai.ResponseItemId
 import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.encoding.Decoder
-import kotlinx.serialization.encoding.Encoder
 
-private const val NativeTag = "CompactionPoint.Native"
-internal const val SummaryTag = "CompactionPoint.Summary"
-private const val PrunedTag = "CompactionPoint.Pruned"
-private const val RepairedTag = "CompactionPoint.Repaired"
-internal const val HandoffTag = "CompactionPoint.Handoff"
-internal const val SummaryField = "summary"
-internal const val ThroughCommitField = "through_commit_index"
-internal const val ThroughPartField = "through_part_index"
-internal const val RetainedItemsField = "retained_items"
-internal const val CommandIdField = "command_id"
-internal const val WindowStateField = "window_state"
-
-/** Local coordinates only: [anchor] indexes the prefix, [groups] index the active suffix. */
+/** All coordinates are local: [anchor] indexes retained history, [groups] index active work. */
 @Serializable
 public data class CompactionWindowState(
     public val v: Int,
@@ -33,21 +16,15 @@ public data class CompactionWindowState(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val groups: List<CompactionGroup> = emptyList(),
     public val privateBinding: CompactionPrivateBinding? = null,
-    public val acp: CompactionAcpState? = null,
 ) {
     init {
-        require(v == 1) { "Unsupported compaction window version: $v" }
+        require(v == 1)
         require(anchor == null || anchor >= 0)
         for (i in 1 until groups.size) require(groups[i - 1].end <= groups[i].first)
     }
-
-    internal fun validate(history: List<CompactionRetainedItem>, activeSize: Int) {
-        require(anchor == null || history.getOrNull(anchor) is StableUserMessage)
-        require(groups.isEmpty() || groups.last().end <= activeSize)
-    }
 }
 
-/** A half-open interval. [callIds] is the complete ordered expectation of the original generation. */
+/** Half-open interval. Call IDs retain their generation order, not result arrival order. */
 @Serializable
 public data class CompactionGroup(
     public val first: Int,
@@ -86,7 +63,6 @@ public enum class CompactionDelivery {
     @SerialName("covered") Covered,
 }
 
-/** Non-secret binding identity; distinct from a tool group's generating provider. */
 @Serializable
 public data class CompactionPrivateBinding(
     public val protocol: String,
@@ -95,11 +71,9 @@ public data class CompactionPrivateBinding(
     public val cwd: AgentCwd,
     public val generation: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("agent_id")
-    public val agentId: AgentId? = null,
+    @SerialName("agent_id") public val agentId: AgentId? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    @SerialName("revert_clock")
-    public val revertClock: Long? = null,
+    @SerialName("revert_clock") public val revertClock: Long? = null,
 ) {
     init {
         require(protocol.isNotBlank() && providerId.isNotBlank() && model.isNotBlank() && generation.isNotBlank())
@@ -107,174 +81,69 @@ public data class CompactionPrivateBinding(
     }
 }
 
-/** Facts that cannot be recovered from a copied ACP cursor. Null wait sets denote legacy uncertainty. */
-@Serializable
-public data class CompactionAcpState(
-    public val clientConfigId: String,
-    public val cwd: AgentCwd,
-    public val externalSessionId: String,
-    public val origin: Origin,
-    public val terminated: Boolean,
-    public val inputAfterOrigin: Boolean,
-    public val explicitResumeAfterOrigin: Boolean,
-    public val waitingForAskIds: Set<AskId>? = null,
-    public val unconsumedResume: Resume? = null,
-) {
-    init {
-        require(clientConfigId.isNotBlank() && externalSessionId.isNotBlank())
-    }
-
-    @Serializable
-    public enum class Origin {
-        @SerialName("dispatch") Dispatch,
-        @SerialName("handover") Handover,
-        @SerialName("unknown") Unknown,
-    }
-}
-
-/** Checkpoint facts visible in history, without recovery data or command identity. */
+/** Display-only cut. Never disclose native ciphertext, private binding, or retained work. */
 @Serializable
 public sealed interface CompactionCut : HistoryIndexEvent {
-    @Serializable
-    @SerialName(NativeTag)
+    @Serializable @SerialName("Window.None")
+    public data object None : CompactionCut
+
+    @Serializable @SerialName("Window.Native")
     public data object Native : CompactionCut
 
-    @Serializable
-    @SerialName(SummaryTag)
-    public data class Summary(@SerialName(SummaryField) public val summary: String) : CompactionCut
+    @Serializable @SerialName("Window.Summary")
+    public data class Summary(public val summary: String) : CompactionCut
 
-    @Serializable
-    @SerialName(PrunedTag)
-    public data object Pruned : CompactionCut
-
-    @Serializable
-    @SerialName(RepairedTag)
-    public data object Repaired : CompactionCut
-
-    /** @throws IllegalArgumentException if the commit is not positive or the part is negative. */
-    @Serializable
-    @SerialName(HandoffTag)
+    @Serializable @SerialName("Window.Handoff")
     public data class Handoff(
-        @SerialName(ThroughCommitField) public val throughCommitIndex: Long,
-        @SerialName(ThroughPartField) public val throughPartIndex: Int,
+        @SerialName("through_commit_index") public val throughCommitIndex: Long,
+        @SerialName("through_part_index") public val throughPartIndex: Int,
     ) : CompactionCut {
         init { require(throughCommitIndex > 0L && throughPartIndex >= 0) }
     }
 }
 
-/**
- * A self-contained replacement window, never a reference to a previous agent's prompt.
- * @property commandId The associated command, or null if none was recorded.
- */
+/** A single transparent checkpoint. Neither its artifact nor copied work is a top-level event. */
 @Serializable
-public sealed interface CompactionPoint : IndexCommit {
-    public val cut: CompactionCut
-    public val retainedItems: List<CompactionRetainedItem> get() = emptyList()
-    public val commandId: String? get() = null
-    public val windowState: CompactionWindowState?
+@SerialName("CompactionPoint.Window")
+public data class CompactionPoint(
+    @SerialName("retained_items") public val retainedItems: List<CompactionRetainedItem>,
+    public val artifact: Artifact?,
+    public val active: List<AgentCommit>,
+    @SerialName("window_state") public val windowState: CompactionWindowState,
+) : IndexCommit {
+    init {
+        require(active.none { it is CompactionPoint })
+        require(windowState.anchor?.let { retainedItems.getOrNull(it) is StableUserMessage } != false)
+        require(windowState.groups.all { it.end <= active.size })
+    }
 
-    /** @property id Provider item ID, or null if none was supplied. */
     @Serializable
-    @SerialName(NativeTag)
+    public sealed interface Artifact
+
+    @Serializable @SerialName("Native")
     public data class Native(
         public val id: ResponseItemId? = null,
         @SerialName("encrypted_content") public val encryptedContent: String,
-        @SerialName(RetainedItemsField) override val retainedItems: List<CompactionRetainedItem> = emptyList(),
-        @SerialName(CommandIdField) override val commandId: String? = null,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        @SerialName(WindowStateField) override val windowState: CompactionWindowState? = null,
-    ) : CompactionPoint {
-        init { windowState?.validate(retainedItems, 0) }
-        override val cut: CompactionCut.Native get() = CompactionCut.Native
-    }
+    ) : Artifact
 
-    @Serializable(with = SummaryPointSerializer::class)
-    @SerialName(SummaryTag)
-    public data class Summary(
-        override val cut: CompactionCut.Summary,
-        override val retainedItems: List<CompactionRetainedItem> = emptyList(),
-        override val commandId: String? = null,
-        override val windowState: CompactionWindowState? = null,
-    ) : CompactionPoint {
-        init { windowState?.validate(retainedItems, 0) }
+    @Serializable @SerialName("Summary")
+    public data class Summary(public val summary: String) : Artifact
 
-        /** @param commandId The associated command, or null if none was recorded. */
-        public constructor(
-            summary: String,
-            retainedItems: List<CompactionRetainedItem> = emptyList(),
-            commandId: String? = null,
-            windowState: CompactionWindowState? = null,
-        ) : this(CompactionCut.Summary(summary), retainedItems, commandId, windowState)
-
-        public val summary: String get() = cut.summary
-    }
-
-    @Serializable
-    @SerialName(PrunedTag)
-    public data class Pruned(
-        public val items: List<AgentCommit>,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        @SerialName(WindowStateField) override val windowState: CompactionWindowState? = null,
-    ) : CompactionPoint {
-        init { validateComposite(items, windowState) }
-        override val cut: CompactionCut.Pruned get() = CompactionCut.Pruned
-    }
-
-    @Serializable
-    @SerialName(RepairedTag)
-    public data class Repaired(
-        public val items: List<AgentCommit>,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        @SerialName(WindowStateField) override val windowState: CompactionWindowState? = null,
-    ) : CompactionPoint {
-        init { validateComposite(items, windowState) }
-        override val cut: CompactionCut.Repaired get() = CompactionCut.Repaired
-    }
-
-    @Serializable(with = HandoffPointSerializer::class)
-    @SerialName(HandoffTag)
+    @Serializable @SerialName("Handoff")
     public data class Handoff(
-        override val cut: CompactionCut.Handoff,
-        override val retainedItems: List<CompactionRetainedItem> = emptyList(),
-        override val windowState: CompactionWindowState? = null,
-    ) : CompactionPoint {
-        init { windowState?.validate(retainedItems, 0) }
-
-        /** @throws IllegalArgumentException if the coordinates are invalid for [CompactionCut.Handoff]. */
-        public constructor(
-            throughCommitIndex: Long,
-            throughPartIndex: Int,
-            retainedItems: List<CompactionRetainedItem> = emptyList(),
-            windowState: CompactionWindowState? = null,
-        ) : this(CompactionCut.Handoff(throughCommitIndex, throughPartIndex), retainedItems, windowState)
-
-        public val throughCommitIndex: Long get() = cut.throughCommitIndex
-        public val throughPartIndex: Int get() = cut.throughPartIndex
+        @SerialName("through_commit_index") public val throughCommitIndex: Long,
+        @SerialName("through_part_index") public val throughPartIndex: Int,
+    ) : Artifact {
+        init { require(throughCommitIndex > 0L && throughPartIndex >= 0) }
     }
-}
 
-private fun validateComposite(items: List<AgentCommit>, state: CompactionWindowState?) {
-    for ((index, item) in items.withIndex()) {
-        if (item !is CompactionPoint) continue
-        require(item.windowState == null) { "Only the outer checkpoint can carry window_state" }
-        if (state != null) require(index == 0 && item !is CompactionPoint.Pruned && item !is CompactionPoint.Repaired)
-    }
-    val boundary = items.firstOrNull() as? CompactionPoint
-    state?.validate(boundary?.retainedItems.orEmpty(), if (boundary == null) items.size else items.size - 1)
-}
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-internal expect object SummaryPointSerializer : KSerializer<CompactionPoint.Summary> {
-    override val descriptor: SerialDescriptor
-    override fun serialize(encoder: Encoder, value: CompactionPoint.Summary)
-    override fun deserialize(decoder: Decoder): CompactionPoint.Summary
-}
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-internal expect object HandoffPointSerializer : KSerializer<CompactionPoint.Handoff> {
-    override val descriptor: SerialDescriptor
-    override fun serialize(encoder: Encoder, value: CompactionPoint.Handoff)
-    override fun deserialize(decoder: Decoder): CompactionPoint.Handoff
+    public val cut: CompactionCut
+        get() = when (val value = artifact) {
+            null -> CompactionCut.None
+            is Native -> CompactionCut.Native
+            is Summary -> CompactionCut.Summary(value.summary)
+            is Handoff -> CompactionCut.Handoff(value.throughCommitIndex, value.throughPartIndex)
+        }
 }
 
 public expect fun CompactionPoint.Handoff.render(agentId: AgentId, revertClock: Long): String

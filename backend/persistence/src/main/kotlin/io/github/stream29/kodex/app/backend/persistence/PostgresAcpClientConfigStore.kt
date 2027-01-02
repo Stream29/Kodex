@@ -15,11 +15,17 @@ import io.github.stream29.kodex.acp.backend.validateAcpClientDefaults
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.agentsession.postgres.ProjectionTransactionChanges
+import io.github.stream29.kodex.agentsession.postgres.withProjectionChanges
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.app.sessioncatalog.contract.ResourceVisibilityScope
+import io.github.stream29.kodex.identity.ResourceKind
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.resolveResourceScopeTransfer
 import java.sql.Connection
@@ -32,21 +38,54 @@ import kotlin.time.Instant
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 private fun clientConfigIdOrNew(id: String?): String =
     id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
 
 private const val VisibleConfig = "c.tenant_id = ? AND (c.owner_kind = 'tenant' OR c.user_id = ?)"
 private const val OwnedConfig = "owner_kind = ? AND tenant_id = ? AND user_id IS NOT DISTINCT FROM ?"
-private const val ClientConfigColumns =
-    "owner_kind, tenant_id, user_id, config_id, name, environment_id, command, args_json, defaults_json, cached_config_options_json, updated_at"
-private const val AliasedClientConfigColumns =
-    "c.owner_kind, c.tenant_id, c.user_id, c.config_id, c.name, c.environment_id, c.command, c.args_json, c.defaults_json, c.cached_config_options_json, c.updated_at"
 
 private fun PreparedStatement.bindOwner(start: Int, owner: ResourceOwner) {
     setString(start, owner.dbKind)
     setString(start + 1, owner.dbTenantId)
     setString(start + 2, owner.dbUserId)
+}
+
+private data class UpsertedClientConfig(
+    val config: AcpClientConfig,
+    val changed: Boolean,
+)
+
+private fun ResourceOwner.requireTenantId(): TenantId = when (this) {
+    is ResourceOwner.User -> tenantId
+    is ResourceOwner.Tenant -> tenantId
+    ResourceOwner.Platform -> throw IllegalArgumentException(
+        "ACP client config requires a tenant-scoped ResourceOwner.",
+    )
+}
+
+private fun acpVisibilityScope(vararg owners: ResourceOwner): ResourceVisibilityScope {
+    require(owners.isNotEmpty()) { "ACP resource visibility requires at least one ResourceOwner." }
+    val tenantId = owners.first().requireTenantId()
+    val affectedOwners = LinkedHashSet<ResourceOwner>(owners.size)
+    for (owner in owners) {
+        require(owner.requireTenantId() == tenantId) {
+            "ACP resource visibility owners must share tenant $tenantId, got $owner."
+        }
+        affectedOwners.add(owner)
+    }
+    return ResourceVisibilityScope(
+        tenantId = tenantId,
+        affectedOwners = affectedOwners,
+    )
+}
+
+private fun ProjectionTransactionChanges.recordAcpResourceChanged(vararg owners: ResourceOwner) {
+    recordResourceChanged(
+        affectedVisibility = acpVisibilityScope(*owners),
+        resourceKind = ResourceKind.Acp,
+    )
 }
 
 /** PostgreSQL implementation of [AcpClientConfigStore] backed by `acp_client_configs`. */
@@ -59,14 +98,21 @@ public class PostgresAcpClientConfigStore(
 
     private suspend fun <T> withReadOnlyConnection(
         read: Connection.() -> T,
-    ): T = database.suspendTransaction {
+    ): T = database.suspendTransaction(isolation = PostgresTransactionIsolation.ReadCommittedReadOnly) {
         val jdbc = connection.connection as Connection
-        jdbc.isReadOnly = true
         jdbc.read()
     }
 
+    private suspend fun <T> withProjectionWriteTransaction(
+        block: JdbcTransaction.(ProjectionTransactionChanges) -> T,
+    ): T = database.suspendTransaction(isolation = PostgresTransactionIsolation.ReadCommitted) {
+        withProjectionChanges { changes ->
+            block(changes)
+        }
+    }
+
     override suspend fun listClientConfigs(caller: UserContext): List<AcpClientConfig> = withReadOnlyConnection {
-        prepareStatement("SELECT $AliasedClientConfigColumns FROM acp_client_configs c WHERE $VisibleConfig ORDER BY name, config_id").use { ps ->
+        prepareStatement("SELECT c.* FROM acp_client_configs c WHERE $VisibleConfig ORDER BY name, config_id").use { ps ->
             ps.setString(1, caller.tenantId.value)
             ps.setString(2, caller.userId.value)
             ps.executeQuery().use { rs ->
@@ -78,7 +124,7 @@ public class PostgresAcpClientConfigStore(
     override suspend fun bindClientConfig(caller: UserContext, id: String): AcpClientConfig? = withReadOnlyConnection {
         prepareStatement(
             """
-            SELECT $AliasedClientConfigColumns FROM acp_client_configs c
+            SELECT c.* FROM acp_client_configs c
             JOIN cloud_environments e ON e.environment_id = c.environment_id AND e.tenant_id = c.tenant_id
             WHERE c.config_id = ? AND $VisibleConfig AND e.revoked_at IS NULL
               AND (e.owner_kind = 'tenant' OR e.user_id = c.user_id)
@@ -107,7 +153,8 @@ public class PostgresAcpClientConfigStore(
         val nextLaunchKey = AcpLaunchKey(environmentId, command, args)
         val argsJson = AcpContractJson.encodeToString(stringListSerializer, args)
         val defaultsJson = AcpContractJson.encodeToString(stringMapSerializer, defaults)
-        database.suspendTransaction {
+        withProjectionWriteTransaction { changes ->
+            changes.assertBeforeLaneFlush("upsertClientConfig")
             requireResourceWrite(caller, owner)
             requireEnvironmentBinding(owner, environmentId)
             val conn = connection.connection as Connection
@@ -121,9 +168,12 @@ public class PostgresAcpClientConfigStore(
                 defaults = defaults,
                 defaultsJson = defaultsJson,
             )
-            hintAfterCommit(ConfigHint.Acp)
-            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(saved.id))
-            saved
+            if (saved.changed) {
+                changes.recordAcpResourceChanged(owner)
+                hintAfterCommit(ConfigHint.Acp)
+                hintCatalogAfterCommit(CatalogHintKeys.acpConfig(saved.config.id))
+            }
+            saved.config
         }
     } catch (failure: PostgresFailure) {
         if (failure.kind != PostgresErrorKind.UniqueViolation) throw failure
@@ -139,10 +189,10 @@ public class PostgresAcpClientConfigStore(
         argsJson: String,
         defaults: Map<String, String>,
         defaultsJson: String,
-    ): AcpClientConfig {
+    ): UpsertedClientConfig {
         repeat(2) {
             val existing = conn.prepareStatement(
-                "SELECT $ClientConfigColumns FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
+                "SELECT * FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
             ).use { ps ->
                 ps.setString(1, resolvedId)
                 ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
@@ -156,7 +206,10 @@ public class PostgresAcpClientConfigStore(
                 }
                 validateAcpClientDefaults(existing, nextLaunchKey, defaults)
                 val keepCache = existing.launchKey() == nextLaunchKey
-                return conn.prepareStatement(
+                if (existing.name == trimmedName && keepCache && existing.defaults == defaults) {
+                    return UpsertedClientConfig(config = existing, changed = false)
+                }
+                val updated = conn.prepareStatement(
                     """
                     UPDATE acp_client_configs
                     SET name = ?,
@@ -166,7 +219,7 @@ public class PostgresAcpClientConfigStore(
                         cached_config_options_json = CASE WHEN ? THEN cached_config_options_json ELSE '[]' END,
                         updated_at = ?
                     WHERE config_id = ? AND environment_id = ? AND $OwnedConfig
-                    RETURNING $ClientConfigColumns
+                    RETURNING *
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, trimmedName)
@@ -183,6 +236,7 @@ public class PostgresAcpClientConfigStore(
                         readClientConfig(rs)
                     }
                 }
+                return UpsertedClientConfig(config = updated, changed = true)
             }
             validateAcpClientDefaults(existing = null, nextLaunchKey = nextLaunchKey, defaults = defaults)
             val inserted = conn.prepareStatement(
@@ -191,7 +245,7 @@ public class PostgresAcpClientConfigStore(
                                                owner_kind, tenant_id, user_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (config_id) DO NOTHING
-                RETURNING $ClientConfigColumns
+                RETURNING *
                 """.trimIndent(),
             ).use { ps ->
                 ps.setString(1, resolvedId)
@@ -204,57 +258,85 @@ public class PostgresAcpClientConfigStore(
                 ps.bindOwner(8, owner)
                 ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
             }
-            if (inserted != null) return inserted
+            if (inserted != null) return UpsertedClientConfig(config = inserted, changed = true)
         }
         throw AcpClientConfigConflict("ACP client '$resolvedId' changed concurrently.")
     }
 
-    override suspend fun deleteClientConfig(caller: UserContext, owner: ResourceOwner, id: String): Boolean = database.suspendTransaction {
-        requireResourceWrite(caller, owner)
-        val conn = connection.connection as Connection
-        val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ? AND $OwnedConfig").use { ps ->
-            ps.setString(1, id)
-            ps.bindOwner(2, owner)
-            ps.executeUpdate() > 0
+    override suspend fun deleteClientConfig(caller: UserContext, owner: ResourceOwner, id: String): Boolean =
+        withProjectionWriteTransaction { changes ->
+            changes.assertBeforeLaneFlush("deleteClientConfig")
+            requireResourceWrite(caller, owner)
+            val conn = connection.connection as Connection
+            val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ? AND $OwnedConfig").use { ps ->
+                ps.setString(1, id)
+                ps.bindOwner(2, owner)
+                ps.executeUpdate() > 0
+            }
+            if (deleted) {
+                changes.recordAcpResourceChanged(owner)
+                hintAfterCommit(ConfigHint.Acp)
+                hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
+            }
+            deleted
         }
-        if (deleted) {
-            hintAfterCommit(ConfigHint.Acp)
-            hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
-        }
-        deleted
-    }
 
     override suspend fun cacheClientConfigOptions(
         caller: UserContext,
         observed: AcpClientConfig,
         options: List<AcpConfigOption>,
-    ): AcpClientConfig? = database.suspendTransaction {
+    ): AcpClientConfig? {
         val owner = requireNotNull(observed.owner)
-        requireResourceWrite(caller, owner)
-        requireEnvironmentBinding(owner, observed.environmentId)
-        val conn = connection.connection as Connection
-        val updated = conn.prepareStatement(
-            """
-            UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
-            WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
-              AND $OwnedConfig
-            RETURNING $ClientConfigColumns
-            """.trimIndent(),
-        ).use { ps ->
-            ps.setString(1, AcpContractJson.encodeToString(configListSerializer, options))
-            ps.setTimestamp(2, Timestamp(Clock.System.now().toEpochMilliseconds()))
-            ps.setString(3, observed.id)
-            ps.setString(4, observed.environmentId)
-            ps.setString(5, observed.command)
-            ps.setString(6, AcpContractJson.encodeToString(stringListSerializer, observed.args))
-            ps.bindOwner(7, owner)
-            ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
-        }
-        if (updated != null) {
+        val encodedOptions = AcpContractJson.encodeToString(configListSerializer, options)
+        val observedArgsJson = AcpContractJson.encodeToString(stringListSerializer, observed.args)
+        return withProjectionWriteTransaction { changes ->
+            changes.assertBeforeLaneFlush("cacheClientConfigOptions")
+            requireResourceWrite(caller, owner)
+            requireEnvironmentBinding(owner, observed.environmentId)
+            val conn = connection.connection as Connection
+            val existing = conn.prepareStatement(
+                """
+                SELECT * FROM acp_client_configs
+                WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
+                  AND $OwnedConfig
+                FOR UPDATE
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, observed.id)
+                ps.setString(2, observed.environmentId)
+                ps.setString(3, observed.command)
+                ps.setString(4, observedArgsJson)
+                ps.bindOwner(5, owner)
+                ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
+            } ?: return@withProjectionWriteTransaction null
+            if (existing.cachedConfigOptions == options) {
+                return@withProjectionWriteTransaction existing
+            }
+            val updated = conn.prepareStatement(
+                """
+                UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
+                WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
+                  AND $OwnedConfig
+                RETURNING *
+                """.trimIndent(),
+            ).use { ps ->
+                ps.setString(1, encodedOptions)
+                ps.setTimestamp(2, Timestamp(Clock.System.now().toEpochMilliseconds()))
+                ps.setString(3, observed.id)
+                ps.setString(4, observed.environmentId)
+                ps.setString(5, observed.command)
+                ps.setString(6, observedArgsJson)
+                ps.bindOwner(7, owner)
+                ps.executeQuery().use { rs ->
+                    check(rs.next()) { "Locked ACP client '${observed.id}' changed before caching options." }
+                    readClientConfig(rs)
+                }
+            }
+            changes.recordAcpResourceChanged(owner)
             hintAfterCommit(ConfigHint.Acp)
             hintCatalogAfterCommit(CatalogHintKeys.acpConfig(updated.id))
+            updated
         }
-        updated
     }
 
     override suspend fun transferClientConfigScope(
@@ -262,22 +344,23 @@ public class PostgresAcpClientConfigStore(
         id: String,
         targetScope: ResourceScope,
     ): AcpClientScopeTransferResult = try {
-        database.suspendTransaction {
-            if (!hasScopeTransferAuthority(caller)) return@suspendTransaction AcpClientScopeTransferResult.Forbidden
+        withProjectionWriteTransaction { changes ->
+            changes.assertBeforeLaneFlush("transferClientConfigScope")
+            if (!hasScopeTransferAuthority(caller)) return@withProjectionWriteTransaction AcpClientScopeTransferResult.Forbidden
             val conn = connection.connection as Connection
             val currentOwner = conn.prepareStatement(
                 "SELECT owner_kind, tenant_id, user_id FROM acp_client_configs WHERE config_id = ? FOR UPDATE",
             ).use { ps ->
                 ps.setString(1, id)
                 ps.executeQuery().use { rs ->
-                    if (!rs.next()) return@suspendTransaction AcpClientScopeTransferResult.NotFound
+                    if (!rs.next()) return@withProjectionWriteTransaction AcpClientScopeTransferResult.NotFound
                     resourceOwner(rs.getString(1), rs.getString(2), rs.getString(3))
                 }
             }
             val nextOwner = resolveResourceScopeTransfer(caller, currentOwner, targetScope)
-                ?: return@suspendTransaction AcpClientScopeTransferResult.Forbidden
+                ?: return@withProjectionWriteTransaction AcpClientScopeTransferResult.Forbidden
             if (nextOwner == currentOwner) {
-                return@suspendTransaction AcpClientScopeTransferResult.Transferred(currentOwner, changed = false)
+                return@withProjectionWriteTransaction AcpClientScopeTransferResult.Transferred(currentOwner, changed = false)
             }
             val updated = conn.prepareStatement(
                 """UPDATE acp_client_configs SET owner_kind = ?, user_id = ?, updated_at = ?
@@ -291,6 +374,7 @@ public class PostgresAcpClientConfigStore(
                 ps.executeUpdate()
             }
             check(updated == 1)
+            changes.recordAcpResourceChanged(currentOwner, nextOwner)
             hintAfterCommit(ConfigHint.Acp)
             hintCatalogAfterCommit(CatalogHintKeys.acpConfig(id))
             hintCatalogAfterCommit(CatalogHintKeys.acpScope(caller.tenantId))

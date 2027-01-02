@@ -313,13 +313,7 @@ public sealed interface ManualCompactionSettlementLookup {
         }
     }
 
-    /** Step 2: legacy terminal compaction receipt (`CompactionPoint` or `CompactionRejected`). */
-    public data class LegacyTerminal(
-        public val terminal: IndexedAgentCommit,
-        public val sourceOccupied: Boolean,
-    ) : ManualCompactionSettlementLookup
-
-    /** Step 2: `control:<commandId>` is occupied by a non-compaction row. */
+    /** Step 2: an occupied source is never a terminal receipt. */
     public data class LegacySourceConflict(
         public val commandId: String,
     ) : ManualCompactionSettlementLookup {
@@ -353,7 +347,7 @@ public sealed interface ManualCompactionSettlementLookup {
 /**
  * Reconciles a manual compaction command in strict WD34 D3.1 precedence:
  * 1. Narrow receipt ([KodexAgentStorage.getManualCompactionReceipt]) when an effective `agentId` is available
- * 2. Legacy `control:<commandId>` receipt ([compactionReceipt]) through [through]
+ * 2. Exact `control:<commandId>` source occupancy through [through]
  * 3. All three [ResumeIntent] pre-reclaim source keys ([findManualCompactionPreReclaim]) through [through]
  */
 public suspend fun KodexAgentStorage.lookupManualCompactionSettlement(
@@ -377,14 +371,7 @@ public suspend fun KodexAgentStorage.lookupManualCompactionSettlement(
             }
         }
     }
-    val legacy = compactionReceipt(commandId, through)
-    legacy.terminal?.let { terminal ->
-        return ManualCompactionSettlementLookup.LegacyTerminal(
-            terminal = terminal,
-            sourceOccupied = legacy.sourceOccupied,
-        )
-    }
-    if (legacy.sourceOccupied) {
+    if (findSourceRow("control:$commandId", through) != null) {
         return ManualCompactionSettlementLookup.LegacySourceConflict(commandId)
     }
     return when (

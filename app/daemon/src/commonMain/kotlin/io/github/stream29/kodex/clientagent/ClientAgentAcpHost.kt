@@ -2,13 +2,20 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpAttachFailure
+import io.github.stream29.kodex.acp.contract.AcpCompactPromptParts
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpFencedPromptOutcome
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
+import io.github.stream29.kodex.acp.contract.AcpMethodPrompt
+import io.github.stream29.kodex.acp.contract.AcpMethodSetConfigOption
 import io.github.stream29.kodex.acp.contract.AcpPromptNotAttemptedException
 import io.github.stream29.kodex.acp.contract.AcpRpcException
 import io.github.stream29.kodex.acp.contract.AcpV1Bridge
 import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
+import io.github.stream29.kodex.acp.contract.acpConfigWriteParams
+import io.github.stream29.kodex.acp.contract.acpPromptWriteParams
+import io.github.stream29.kodex.acp.contract.acpWriteContentSha256
 import io.github.stream29.kodex.acp.contract.isAgyCommand
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -16,6 +23,7 @@ import io.github.stream29.kodex.clientagent.DaemonAcpAcquisition.Lease
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AcpCallBinding
 import io.github.stream29.kodex.env.protocol.AcpCallIdentity
+import io.github.stream29.kodex.env.protocol.AcpCallObservation
 import io.github.stream29.kodex.env.protocol.AcpLocalAcquireMode
 import io.github.stream29.kodex.env.protocol.AcpLocalAcquireOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalByteAssembler
@@ -26,6 +34,7 @@ import io.github.stream29.kodex.env.protocol.AcpLocalEventJson
 import io.github.stream29.kodex.env.protocol.AcpLocalLeaseOrigin
 import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalStageOutcome
+import io.github.stream29.kodex.env.protocol.AcpPromptAdmission
 import io.github.stream29.kodex.env.protocol.AcpStreamCreditWindowChunks
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
@@ -96,6 +105,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.kotlincrypto.hash.sha2.SHA256
 
 private val AcpHostLogger = KotlinLogging.logger {}
 
@@ -359,13 +369,48 @@ internal class ClientAgentAcpHost(
     private val closing = mutableMapOf<String, Job>()
     // The slot outlives the pipes: even an idle eviction must not grant a new process
     // until the original invocation has gone through the Terminated barrier.
+    private data class LocalAcquirePreparation(
+        val command: String,
+        val args: List<String>,
+        val systemPromptAppend: String?,
+        val isReuse: Boolean,
+        val externalSessionId: String?,
+        val reuseAttachmentGeneration: Long?,
+        val newSessionHistorySha256: String?,
+    )
+
+    private data class SettledConfigWrite(
+        val binding: AcpCallBinding,
+        val configId: String,
+        val value: String,
+        val step: AcpWriteStep,
+        val outcome: AcpLocalConfigOutcome,
+    ) {
+        fun matches(frame: EnvironmentControlFrame.AcpLocalConfigWrite): Boolean =
+            binding == frame.binding && configId == frame.configId && value == frame.value && step == frame.step
+    }
+
+    private data class ActiveConfigJob(
+        val binding: AcpCallBinding,
+        val configId: String,
+        val value: String,
+        val step: AcpWriteStep,
+        val job: Job,
+    ) {
+        fun matches(frame: EnvironmentControlFrame.AcpLocalConfigWrite): Boolean =
+            binding == frame.binding && configId == frame.configId && value == frame.value && step == frame.step
+    }
+
     private class StagedPromptSlot(
         val stageId: String,
         val attachmentGeneration: Long,
         val assembler: AcpLocalByteAssembler = AcpLocalByteAssembler(MaxAcpLocalStagePayloadBytes),
     ) {
         var lastChunkSeq: Long = 0L
-        var validatedParts: JsonArray? = null
+        var binding: AcpCallBinding? = null
+        var combinedParts: JsonArray? = null
+        var expectedParams: JsonObject? = null
+        var step: AcpWriteStep? = null
         var prefixSnapshot: List<String> = emptyList()
         var lineBytes: Int = 0
         var failed: Boolean = false
@@ -374,11 +419,11 @@ internal class ClientAgentAcpHost(
     private class ActivePromptSlot(
         val binding: AcpCallBinding,
         val stageId: String,
-        val commit: AcpPromptCommit,
-        val isCompact: Boolean,
+        val step: AcpWriteStep,
         val activeCall: ActiveLocalAcpCall,
         val creditWindow: StdoutCreditWindow = StdoutCreditWindow(AcpStreamCreditWindowChunks),
     ) {
+        val isCompact: Boolean get() = step.kind == AcpWriteKind.Compact
         var job: Job? = null
         var wireSendEntered: Boolean = false
         var terminalSent: Boolean = false
@@ -388,8 +433,13 @@ internal class ClientAgentAcpHost(
     private class LocalAcquireSlot(
         val call: AcpCallIdentity,
         val mode: AcpLocalAcquireMode,
+        val preparation: LocalAcquirePreparation,
         val binding: SessionBinding,
     ) {
+        val admission: AcpPromptAdmission<LocalAcquirePreparation> =
+            AcpPromptAdmission(call, preparation).apply {
+                check(recordFirstAdmission(call, preparation) == AcpCallObservation.Recorded)
+            }
         var job: Job? = null
         var lease: Lease? = null
         var result: AcpLocalAcquireOutcome? = null
@@ -398,10 +448,11 @@ internal class ClientAgentAcpHost(
         var staged: StagedPromptSlot? = null
         var activePrompt: ActivePromptSlot? = null
         var authorizedStageId: String? = null
-        var authorizedCommit: AcpPromptCommit? = null
-        var authorizedIsCompact: Boolean = false
-        val configJobs: MutableMap<String, Job> = mutableMapOf()
-        val settledConfigOps: LinkedHashMap<String, AcpLocalConfigOutcome> = linkedMapOf()
+        var authorizedBinding: AcpCallBinding? = null
+        var authorizedStep: AcpWriteStep? = null
+        val configJobs: MutableMap<String, ActiveConfigJob> = mutableMapOf()
+        val settledConfigOps: LinkedHashMap<String, SettledConfigWrite> = linkedMapOf()
+        val settledConfigByStep: LinkedHashMap<AcpWriteStep, SettledConfigWrite> = linkedMapOf()
     }
 
     private val localOwners = mutableMapOf<AgentId, DaemonAcpOwner>()
@@ -443,7 +494,8 @@ internal class ClientAgentAcpHost(
             val probeJobs = activeProbes.values.toList()
             activeProbes.clear()
             val slotJobs = localAcquires.values.flatMap { slot ->
-                listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values
+                slot.admission.seal(slot.call)
+                listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values.map { it.job }
             }
             val closers = localAcquires.values.mapNotNull { slot ->
                 slot.staged?.assembler?.reset()
@@ -809,14 +861,16 @@ internal class ClientAgentAcpHost(
 
     suspend fun handleLocalAcquire(frame: EnvironmentControlFrame.AcpLocalAcquire, expectedEnvironmentId: String) {
         val call = frame.target.call
+        val preparation = buildLocalAcquirePreparation(frame)
         var immediateReply: Pair<SessionBinding, AcpLocalAcquireOutcome>? = null
         val jobToStart = mutex.withLock {
             val session = activeSession ?: return
             if (session.generation != call.generation || !session.canAccept() || !hostScope.isActive) return
             val existing = localAcquires[call.callId]
             if (existing != null) {
+                val obs = existing.admission.lookup(call, preparation)
                 immediateReply = when {
-                    existing.call != call || existing.mode != frame.mode || existing.released ->
+                    obs != AcpCallObservation.Duplicate || existing.mode != frame.mode || existing.released ->
                         session to AcpLocalAcquireOutcome.Stale
                     existing.result != null -> session to checkNotNull(existing.result)
                     else -> null
@@ -834,7 +888,7 @@ internal class ClientAgentAcpHost(
                 return@withLock null
             }
             pruneSettledLocalAcquiresLocked()
-            val slot = LocalAcquireSlot(call, frame.mode, session)
+            val slot = LocalAcquireSlot(call, frame.mode, preparation, session)
             localAcquires[call.callId] = slot
             hostScope.launch(start = CoroutineStart.LAZY) {
                 runLocalAcquire(slot, frame)
@@ -956,9 +1010,22 @@ internal class ClientAgentAcpHost(
                 }
                 activeSession !== slot.binding || !slot.binding.canAccept() -> null to acquiredLease
                 else -> {
-                    slot.lease = acquiredLease
-                    slot.result = outcome
-                    outcome to null
+                    val boundOk = if (outcome is AcpLocalAcquireOutcome.Acquired) {
+                        val recorded = slot.admission.recordAttachment(outcome.binding)
+                        recorded == AcpCallObservation.Recorded || recorded == AcpCallObservation.Duplicate
+                    } else {
+                        true
+                    }
+                    if (!boundOk) {
+                        slot.released = true
+                        slot.admission.seal(call)
+                        slot.result = AcpLocalAcquireOutcome.Stale
+                        AcpLocalAcquireOutcome.Stale to acquiredLease
+                    } else {
+                        slot.lease = acquiredLease
+                        slot.result = outcome
+                        outcome to null
+                    }
                 }
             }
         }
@@ -974,6 +1041,8 @@ internal class ClientAgentAcpHost(
                     val toRelease = mutex.withLock {
                         if (slot.lease === acquiredLease) {
                             slot.lease = null
+                            slot.released = true
+                            slot.admission.seal(call)
                             acquiredLease
                         } else null
                     }
@@ -999,6 +1068,8 @@ internal class ClientAgentAcpHost(
                     return
                 }
                 slot.released = true
+                slot.admission.seal(call)
+                bridges[call.bridgeId]?.local?.clearWritePermitsForCall(call.callId)
                 if (frame.retireAfterUse) slot.retireAfterUse = true
                 slot.staged?.assembler?.reset()
                 slot.staged = null
@@ -1009,7 +1080,7 @@ internal class ClientAgentAcpHost(
                         slot.retireAfterUse = true
                     }
                 }
-                slot.configJobs.values.filter { it.isActive }.forEach(jobsToCancel::add)
+                slot.configJobs.values.map { it.job }.filter { it.isActive }.forEach(jobsToCancel::add)
                 if (held != null) {
                     slot.lease = null
                     slot.result = AcpLocalAcquireOutcome.Stale
@@ -1039,6 +1110,7 @@ internal class ClientAgentAcpHost(
         val call = frame.call
         var immediateOutcome: Pair<SessionBinding, AcpLocalStageOutcome>? = null
         var completeStage: Triple<SessionBinding, StagedPromptSlot, Pair<DaemonAcpOwner, String>>? = null
+        var stagedStepIndex = -1L
         var rawComplete: ByteArray? = null
         var secrets: List<String> = emptyList()
         mutex.withLock {
@@ -1048,9 +1120,21 @@ internal class ClientAgentAcpHost(
             val held = slot?.lease
             val owner = localOwners[call.agentId]
             if (slot == null || slot.call != call || slot.released || held == null || owner == null ||
-                owner.lease !== held || !isCurrent(owner) || held.attachmentGeneration != frame.attachmentGeneration ||
-                slot.activePrompt != null
+                !isBindingCurrentLocked(session, slot, owner, held, AcpCallBinding(call, frame.attachmentGeneration, held.session.externalSessionId)) ||
+                slot.activePrompt != null || slot.authorizedStageId != null
             ) {
+                immediateOutcome = session to AcpLocalStageOutcome.Stale(frame.stageId)
+                return@withLock
+            }
+            if (call.pin.compactCommandId != null) {
+                immediateOutcome = session to AcpLocalStageOutcome.Rejected(frame.stageId, "purpose_mismatch", "Native /compact call must not stage prompt parts.", retryable = false)
+                return@withLock
+            }
+            if (slot.configJobs.isNotEmpty()) {
+                immediateOutcome = session to AcpLocalStageOutcome.Rejected(frame.stageId, "config_in_flight", "Cannot stage ACP prompt while a config write is in flight.", retryable = false)
+                return@withLock
+            }
+            val nextIndex = nextWriteStepIndexOrNull(slot.admission) ?: run {
                 immediateOutcome = session to AcpLocalStageOutcome.Stale(frame.stageId)
                 return@withLock
             }
@@ -1086,6 +1170,7 @@ internal class ClientAgentAcpHost(
             staged.lastChunkSeq = frame.chunkSeq
             if (assembled != null) {
                 rawComplete = assembled
+                stagedStepIndex = nextIndex
                 completeStage = Triple(session, staged, owner to held.session.externalSessionId)
             }
         }
@@ -1100,7 +1185,7 @@ internal class ClientAgentAcpHost(
         val (binding, staged, ownerAndSid) = completeStage ?: return
         val bytes = checkNotNull(rawComplete)
         val (owner, externalSessionId) = ownerAndSid
-        val prefixSnapshot = owner.pendingPrefixSnapshot()
+        val prefixSnapshot = mutex.withLock { owner.pendingPrefixSnapshot() }
         val validation = validateStagedPromptParts(frame.stageId, bytes, externalSessionId, prefixSnapshot, owner)
         val outcome = when (validation) {
             is StagedValidation.Rejected -> {
@@ -1117,17 +1202,26 @@ internal class ClientAgentAcpHost(
                 mutex.withLock {
                     val slot = localAcquires[call.callId]
                     val currentOwner = localOwners[call.agentId]
-                    if (slot == null || slot.released || slot.staged !== staged || currentOwner !== owner ||
-                        slot.lease !== owner.lease || !isCurrent(owner) || activeSession !== binding || !binding.canAccept()
+                    val expectedBinding = AcpCallBinding(call, frame.attachmentGeneration, externalSessionId)
+                    val held = slot?.lease
+                    if (slot == null || held == null || slot.staged !== staged || currentOwner !== owner ||
+                        !isBindingCurrentLocked(binding, slot, owner, held, expectedBinding) ||
+                        slot.activePrompt != null || slot.authorizedStageId != null || slot.configJobs.isNotEmpty() ||
+                        owner.pendingPrefixSnapshot() !== prefixSnapshot ||
+                        nextWriteStepIndexOrNull(slot.admission) != stagedStepIndex
                     ) {
                         staged.assembler.reset()
                         if (slot?.staged === staged) slot.staged = null
                         AcpLocalStageOutcome.Stale(frame.stageId)
                     } else {
-                        staged.validatedParts = validation.parts
+                        val step = AcpWriteStep(stagedStepIndex, AcpWriteKind.Prompt, validation.contentSha256)
+                        staged.binding = expectedBinding
+                        staged.combinedParts = validation.combinedParts
+                        staged.expectedParams = validation.expectedParams
+                        staged.step = step
                         staged.prefixSnapshot = prefixSnapshot
                         staged.lineBytes = validation.lineBytes
-                        AcpLocalStageOutcome.Staged(frame.stageId, validation.lineBytes)
+                        AcpLocalStageOutcome.Staged(frame.stageId, validation.lineBytes, step)
                     }
                 }
             }
@@ -1157,103 +1251,113 @@ internal class ClientAgentAcpHost(
         val auth = frame.authorization
         val call = auth.binding.call
         var rejectEvent: Pair<SessionBinding, AcpLocalCallEvent.NotAttempted>? = null
-        var launchPack: Pair<ActivePromptSlot, suspend () -> Unit>? = null
-        mutex.withLock {
+        val jobToStart = mutex.withLock {
             val session = activeSession ?: return
             if (session.generation != call.generation || !session.canAccept() || !hostScope.isActive) return
             val slot = localAcquires[call.callId]
             val held = slot?.lease
             val owner = localOwners[call.agentId]
-            if (slot == null || slot.call != call || slot.released || held == null || owner == null ||
-                owner.lease !== held || !isCurrent(owner) || !owner.matchesIdentity(call) ||
-                !owner.matchesAttachment(auth.binding.attachmentGeneration) ||
-                held.session.externalSessionId != auth.binding.externalSessionId
+            val managed = bridges[call.bridgeId]
+            if (slot == null || held == null || owner == null || managed == null || managed.owner !== owner ||
+                !isBindingCurrentLocked(session, slot, owner, held, auth.binding)
             ) {
                 rejectEvent = session to AcpLocalCallEvent.NotAttempted("stale", "ACP attachment is no longer active.", retryable = false)
-                return@withLock
+                return@withLock null
             }
             if (slot.authorizedStageId != null) {
-                if (slot.authorizedStageId == auth.stageId &&
-                    slot.authorizedCommit == auth.commit &&
-                    slot.authorizedIsCompact == auth.isCompact
-                ) {
-                    return@withLock
+                if (slot.authorizedStageId == auth.stageId && slot.authorizedBinding == auth.binding && slot.authorizedStep == auth.step) {
+                    return@withLock null
                 }
-                rejectEvent = session to AcpLocalCallEvent.NotAttempted(
-                    "conflict",
-                    "Conflicting ACP prompt authorization for active call.",
-                    retryable = false,
-                )
-                return@withLock
+                rejectEvent = session to AcpLocalCallEvent.NotAttempted("conflict", "Conflicting ACP prompt authorization for active call.", retryable = false)
+                return@withLock null
+            }
+            if (slot.configJobs.isNotEmpty()) {
+                rejectEvent = session to AcpLocalCallEvent.NotAttempted("busy", "ACP config write is still active on this attachment.", retryable = false)
+                return@withLock null
+            }
+            if (!auth.step.matchesPurpose(call.pin)) {
+                rejectEvent = session to AcpLocalCallEvent.NotAttempted("purpose_mismatch", "ACP write step kind does not match call pin purpose.", retryable = false)
+                return@withLock null
+            }
+            val expectedStepIndex = nextWriteStepIndexOrNull(slot.admission)
+            if (expectedStepIndex == null || auth.step.index != expectedStepIndex) {
+                rejectEvent = session to AcpLocalCallEvent.NotAttempted("out_of_order", "ACP write step ${auth.step.index} does not match expected step.", retryable = false)
+                return@withLock null
             }
             val parts: JsonArray
+            val expectedParams: JsonObject
             val prefixSnapshot: List<String>?
-            if (auth.isCompact) {
-                if (!owner.currentNativeCompact()) {
-                    rejectEvent = session to AcpLocalCallEvent.NotAttempted(
-                        "compact_unsupported",
-                        "ACP session does not advertise native /compact.",
-                        retryable = false,
-                    )
-                    return@withLock
-                }
-                parts = buildJsonArray { add(buildJsonObject { put("type", "text"); put("text", "/compact") }) }
-                prefixSnapshot = null
-            } else {
-                val staged = slot.staged
-                val validated = staged?.takeIf {
-                    it.stageId == auth.stageId && it.attachmentGeneration == auth.binding.attachmentGeneration && !it.failed
-                }?.validatedParts
-                if (validated == null) {
-                    rejectEvent = session to AcpLocalCallEvent.NotAttempted(
-                        "missing_stage",
-                        "ACP prompt parts were not staged before authorization.",
-                        retryable = false,
-                    )
-                    return@withLock
-                }
-                val snap = checkNotNull(staged).prefixSnapshot
-                parts = if (snap.isEmpty()) {
-                    validated
-                } else {
-                    buildJsonArray {
-                        for (prefix in snap) {
-                            add(buildJsonObject { put("type", "text"); put("text", prefix) })
-                        }
-                        for (elem in validated) add(elem)
+            when (auth.step.kind) {
+                AcpWriteKind.Compact -> {
+                    if (!owner.currentNativeCompact()) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("compact_unsupported", "ACP session does not advertise native /compact.", retryable = false)
+                        return@withLock null
                     }
+                    parts = AcpCompactPromptParts
+                    expectedParams = acpPromptWriteParams(auth.binding.externalSessionId, parts)
+                    if (acpWriteContentSha256(AcpMethodPrompt, expectedParams) != auth.step.contentSha256) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("digest_mismatch", "ACP compact authorization digest mismatch.", retryable = false)
+                        return@withLock null
+                    }
+                    prefixSnapshot = null
                 }
-                prefixSnapshot = snap
-                staged.assembler.reset()
-                slot.staged = null
+                AcpWriteKind.Prompt -> {
+                    val staged = slot.staged
+                    val combined = staged?.takeIf {
+                        it.stageId == auth.stageId && it.binding == auth.binding && !it.failed
+                    }?.combinedParts
+                    val stagedStep = staged?.step
+                    val stagedParams = staged?.expectedParams
+                    if (combined == null || stagedStep == null || stagedParams == null) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("missing_stage", "ACP prompt parts were not staged before authorization.", retryable = false)
+                        return@withLock null
+                    }
+                    if (stagedStep != auth.step) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("digest_mismatch", "ACP prompt authorization does not match frozen staged step.", retryable = false)
+                        return@withLock null
+                    }
+                    if (owner.pendingPrefixSnapshot() !== staged.prefixSnapshot) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("prefix_changed", "ACP daemon prefix changed after staging.", retryable = false)
+                        return@withLock null
+                    }
+                    if (owner.isAgyEmptyCatalog()) {
+                        rejectEvent = session to AcpLocalCallEvent.NotAttempted("empty_agy_catalog", "AGY model catalog is empty.", retryable = false)
+                        return@withLock null
+                    }
+                    parts = combined
+                    expectedParams = stagedParams
+                    prefixSnapshot = staged.prefixSnapshot
+                    staged.assembler.reset()
+                    slot.staged = null
+                }
+                AcpWriteKind.Configure -> {
+                    rejectEvent = session to AcpLocalCallEvent.NotAttempted("conflict", "Configure step is not valid for prompt authorization.", retryable = false)
+                    return@withLock null
+                }
             }
             val bridge = owner.protocol ?: run {
                 rejectEvent = session to AcpLocalCallEvent.NotAttempted("stale", "ACP protocol bridge is unavailable.", retryable = false)
-                return@withLock
+                return@withLock null
             }
             val activeCall = ActiveLocalAcpCall(call, auth.binding.attachmentGeneration, auth.binding.externalSessionId)
             if (!owner.installActiveCall(activeCall)) {
                 rejectEvent = session to AcpLocalCallEvent.NotAttempted("busy", "Another ACP prompt is active on this attachment.", retryable = false)
-                return@withLock
+                return@withLock null
             }
             slot.authorizedStageId = auth.stageId
-            slot.authorizedCommit = auth.commit
-            slot.authorizedIsCompact = auth.isCompact
-            val promptSlot = ActivePromptSlot(auth.binding, auth.stageId, auth.commit, auth.isCompact, activeCall)
+            slot.authorizedBinding = auth.binding
+            slot.authorizedStep = auth.step
+            val promptSlot = ActivePromptSlot(auth.binding, auth.stageId, auth.step, activeCall)
             slot.activePrompt = promptSlot
-            val runner: suspend () -> Unit = {
-                runLocalPrompt(slot, promptSlot, owner, held, bridge, parts, prefixSnapshot, auth.writeTimeoutMs)
-            }
-            launchPack = promptSlot to runner
+            hostScope.launch(start = CoroutineStart.LAZY) {
+                runLocalPrompt(slot, promptSlot, owner, held, managed.local, bridge, parts, expectedParams, prefixSnapshot, auth.writeTimeoutMs)
+            }.also { promptSlot.job = it }
         }
         rejectEvent?.let { (binding, event) ->
             pushSingleTerminalEvent(binding, call, auth.binding.attachmentGeneration, event, emptyList())
             return
         }
-        val (promptSlot, runner) = launchPack ?: return
-        val job = hostScope.launch(start = CoroutineStart.LAZY) { runner() }
-        mutex.withLock { promptSlot.job = job }
-        job.start()
+        jobToStart?.start()
     }
 
     private suspend fun runLocalPrompt(
@@ -1261,8 +1365,10 @@ internal class ClientAgentAcpHost(
         promptSlot: ActivePromptSlot,
         owner: DaemonAcpOwner,
         lease: Lease,
+        transport: DaemonAcpTransport,
         bridge: AcpV1Bridge,
         parts: JsonArray,
+        expectedParams: JsonObject,
         prefixSnapshot: List<String>?,
         writeTimeoutMs: Long,
     ) {
@@ -1270,6 +1376,7 @@ internal class ClientAgentAcpHost(
         val attachmentGeneration = promptSlot.binding.attachmentGeneration
         val externalSessionId = promptSlot.binding.externalSessionId
         val activeCall = promptSlot.activeCall
+        val boundedWriteTimeoutMs = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
         val secrets = collectAcpDiagnosticSecrets(owner.binding.args, emptyMap())
         var nextEventSeq = 0L
         var nextChunkSeq = 0L
@@ -1370,31 +1477,85 @@ internal class ClientAgentAcpHost(
                     }
                 }
                 val terminalEvent: AcpLocalCallEvent = try {
-                    val outcome = bridge.promptFenced(
-                        externalSessionId = externalSessionId,
-                        parts = parts,
-                        writeTimeoutMs = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis),
-                        gateLock = owner.gateLock,
-                        beforeWireSend = {
-                            val stillValid = mutex.withLock {
-                                activeSession === slot.binding && slot.binding.canAccept() &&
-                                    !slot.released && slot.lease === lease && owner.lease === lease &&
-                                    isCurrent(owner) && !owner.isAgyEmptyCatalog()
-                            }
-                            if (!stillValid) {
-                                throw AcpPromptNotAttemptedException("ACP attachment or AGY catalog invalid before wire send.")
+                    val remainingCredentialMs = (-owner.expiresAt.elapsedNow()).inWholeMilliseconds
+                    val effectiveBudgetMs = minOf(boundedWriteTimeoutMs, remainingCredentialMs)
+                    if (effectiveBudgetMs <= 0L) {
+                        throw AcpWritePermitRejectedException(
+                            timedOut = true,
+                            message = "ACP prompt write deadline expired before wire send.",
+                        )
+                    }
+                    val writeDeadline = TimeSource.Monotonic.markNow() + effectiveBudgetMs.milliseconds
+                    val permit = DaemonAcpWritePermit(
+                        generation = call.generation,
+                        bridgeId = call.bridgeId,
+                        binding = promptSlot.binding,
+                        step = promptSlot.step,
+                        expectedParams = expectedParams,
+                        deadline = writeDeadline,
+                        verifyAndConsume = { _ ->
+                            mutex.withLock {
+                                val precheckError = verifyPromptWritePreconditionsLocked(
+                                    slot = slot,
+                                    promptSlot = promptSlot,
+                                    owner = owner,
+                                    lease = lease,
+                                    prefixSnapshot = prefixSnapshot,
+                                )
+                                if (precheckError != null) return@withLock precheckError
+                                when (val taken = slot.admission.takeStep(promptSlot.binding, promptSlot.step)) {
+                                    AcpCallObservation.Recorded -> {
+                                        promptSlot.wireSendEntered = true
+                                        if (!promptSlot.isCompact && prefixSnapshot != null) {
+                                            owner.consumePrefixIfMatches(prefixSnapshot)
+                                        }
+                                        null
+                                    }
+                                    else -> "ACP single-use step consumption rejected ($taken)."
+                                }
                             }
                         },
-                        onSendEntered = {
-                            promptSlot.wireSendEntered = true
-                            if (!promptSlot.isCompact && prefixSnapshot != null) {
-                                owner.consumePrefixIfMatches(prefixSnapshot)
-                            }
-                        },
-                    ) { send, gate ->
-                        synchronized(owner.gateLock) { activeCall.gate = gate }
-                        send()
-                        true
+                    )
+                    if (!transport.armWritePermit(permit)) {
+                        throw AcpPromptNotAttemptedException("ACP transport could not arm single-use write permit.")
+                    }
+                    val outcome = try {
+                        bridge.promptFenced(
+                            externalSessionId = externalSessionId,
+                            parts = parts,
+                            writeTimeoutMs = effectiveBudgetMs,
+                            gateLock = owner.gateLock,
+                            beforeWireSend = {
+                                if (writeDeadline.hasPassedNow()) {
+                                    throw AcpWritePermitRejectedException(
+                                        timedOut = true,
+                                        message = "ACP prompt write deadline expired before wire send.",
+                                    )
+                                }
+                                val precheckError = mutex.withLock {
+                                    verifyPromptWritePreconditionsLocked(
+                                        slot = slot,
+                                        promptSlot = promptSlot,
+                                        owner = owner,
+                                        lease = lease,
+                                        prefixSnapshot = prefixSnapshot,
+                                    )
+                                }
+                                if (precheckError != null) {
+                                    throw AcpPromptNotAttemptedException(precheckError)
+                                }
+                            },
+                            onSendEntered = {
+                                // Authoritative wireSendEntered and prefix consumption occur inside
+                                // DaemonAcpTransport.sendLineWithTimeout only after permit + takeStep succeed.
+                            },
+                        ) { send, gate ->
+                            synchronized(owner.gateLock) { activeCall.gate = gate }
+                            send()
+                            true
+                        }
+                    } finally {
+                        transport.disarmWritePermit(permit)
                     }
                     when (outcome) {
                         AcpFencedPromptOutcome.NotSent ->
@@ -1405,7 +1566,7 @@ internal class ClientAgentAcpHost(
                                 outcome.cancelWritesEntered == 0 &&
                                 !outcome.dirtyCancelExit
                             ) {
-                                owner.rearmCompactPrefixIfNeeded()
+                                mutex.withLock { owner.rearmCompactPrefixIfNeeded() }
                             }
                             AcpLocalCallEvent.Completed(
                                 result = outcome.result,
@@ -1416,7 +1577,11 @@ internal class ClientAgentAcpHost(
                     }
                 } catch (notAttempted: AcpPromptNotAttemptedException) {
                     AcpLocalCallEvent.NotAttempted(
-                        stage = "before_wire_send",
+                        stage = if (notAttempted is AcpWritePermitRejectedException && notAttempted.timedOut) {
+                            "write_timeout"
+                        } else {
+                            "before_wire_send"
+                        },
                         message = redactMcpDiagnostic(notAttempted.message.orEmpty()),
                         retryable = false,
                     )
@@ -1599,31 +1764,76 @@ internal class ClientAgentAcpHost(
 
     suspend fun handleLocalConfigWrite(frame: EnvironmentControlFrame.AcpLocalConfigWrite) {
         val call = frame.binding.call
+        val expectedParams = acpConfigWriteParams(frame.binding.externalSessionId, frame.configId, frame.value)
+        val expectedDigest = acpWriteContentSha256(AcpMethodSetConfigOption, expectedParams)
+        val boundedTimeoutMs = frame.timeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
+        val opDeadline = TimeSource.Monotonic.markNow() + boundedTimeoutMs.milliseconds
         var immediate: Pair<SessionBinding, AcpLocalConfigOutcome>? = null
-        var work: Triple<SessionBinding, DaemonAcpOwner, AcpV1Bridge>? = null
-        var slotRef: LocalAcquireSlot? = null
-        mutex.withLock {
+        val jobToStart = mutex.withLock {
             val session = activeSession ?: return
             if (session.generation != call.generation || !session.canAccept() || !hostScope.isActive) return
             val slot = localAcquires[call.callId]
             val held = slot?.lease
             val owner = localOwners[call.agentId]
             val bridge = owner?.protocol
-            if (slot == null || slot.call != call || slot.released || held == null || owner == null || bridge == null ||
-                owner.lease !== held || !isCurrent(owner) || !owner.matchesIdentity(call) ||
-                !owner.matchesAttachment(frame.binding.attachmentGeneration) ||
-                held.session.externalSessionId != frame.binding.externalSessionId
+            val managed = bridges[call.bridgeId]
+            if (slot == null || held == null || owner == null || bridge == null ||
+                managed == null || managed.owner !== owner ||
+                !isBindingCurrentLocked(session, slot, owner, held, frame.binding) ||
+                slot.activePrompt != null || slot.authorizedStageId != null
             ) {
                 immediate = session to AcpLocalConfigOutcome.Stale
-                return@withLock
+                return@withLock null
             }
             slot.settledConfigOps[frame.opId]?.let { cached ->
-                immediate = session to cached
-                return@withLock
+                immediate = session to if (cached.matches(frame)) cached.outcome else {
+                    AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for opId.", retryable = false)
+                }
+                return@withLock null
             }
-            if (frame.opId in slot.configJobs) return@withLock
-            slotRef = slot
-            work = Triple(session, owner, bridge)
+            slot.configJobs[frame.opId]?.let { active ->
+                if (!active.matches(frame)) {
+                    immediate = session to AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for active opId.", retryable = false)
+                }
+                return@withLock null
+            }
+            if (slot.configJobs.isNotEmpty()) {
+                immediate = session to AcpLocalConfigOutcome.Rejected("busy", "Another ACP config write is active on this attachment.", retryable = false)
+                return@withLock null
+            }
+            if (frame.step.kind != AcpWriteKind.Configure || !frame.step.matchesPurpose(call.pin) ||
+                frame.step.contentSha256 != expectedDigest
+            ) {
+                immediate = session to AcpLocalConfigOutcome.Rejected("digest_mismatch", "ACP config write step digest or purpose mismatch.", retryable = false)
+                return@withLock null
+            }
+            slot.settledConfigByStep[frame.step]?.let { cached ->
+                immediate = session to if (cached.matches(frame)) cached.outcome else {
+                    AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for step.", retryable = false)
+                }
+                return@withLock null
+            }
+            val lastTaken = slot.admission.lastTaken
+            if (lastTaken != null && frame.step.index == lastTaken.index) {
+                immediate = session to if (lastTaken == frame.step) AcpLocalConfigOutcome.Stale else {
+                    AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for consumed step.", retryable = false)
+                }
+                return@withLock null
+            }
+            val expectedNextIndex = nextWriteStepIndexOrNull(slot.admission)
+            if (expectedNextIndex == null || frame.step.index < expectedNextIndex) {
+                immediate = session to AcpLocalConfigOutcome.Stale
+                return@withLock null
+            }
+            if (frame.step.index != expectedNextIndex) {
+                immediate = session to AcpLocalConfigOutcome.Rejected("out_of_order", "ACP config write step ${frame.step.index} does not match expected step $expectedNextIndex.", retryable = false)
+                return@withLock null
+            }
+            val job = hostScope.launch(start = CoroutineStart.LAZY) {
+                runLocalConfigWrite(session, slot, owner, held, managed.local, bridge, frame, expectedParams, opDeadline)
+            }
+            slot.configJobs[frame.opId] = ActiveConfigJob(frame.binding, frame.configId, frame.value, frame.step, job)
+            job
         }
         immediate?.let { (binding, outcome) ->
             pushLocalFrame(
@@ -1633,12 +1843,82 @@ internal class ClientAgentAcpHost(
             )
             return
         }
-        val (binding, owner, bridge) = work ?: return
-        val slot = checkNotNull(slotRef)
-        val job = hostScope.launch(start = CoroutineStart.LAZY) {
+        jobToStart?.start()
+    }
+
+    private suspend fun runLocalConfigWrite(
+        binding: SessionBinding,
+        slot: LocalAcquireSlot,
+        owner: DaemonAcpOwner,
+        held: Lease,
+        transport: DaemonAcpTransport,
+        bridge: AcpV1Bridge,
+        frame: EnvironmentControlFrame.AcpLocalConfigWrite,
+        expectedParams: JsonObject,
+        opDeadline: TimeSource.Monotonic.ValueTimeMark,
+    ) {
+        val call = frame.binding.call
+        val self = currentCoroutineContext()[Job]
+        var stepConsumed = false
+        try {
             val outcome = try {
-                owner.configMutex.withLock {
-                    val detailed = withTimeoutOrNull(frame.timeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)) {
+            owner.configMutex.withLock {
+                val preOutcome = mutex.withLock {
+                    slot.settledConfigByStep[frame.step]?.let { cached ->
+                        return@withLock if (cached.matches(frame)) cached.outcome else {
+                            AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for step.", retryable = false)
+                        }
+                    }
+                    if (!isBindingCurrentLocked(binding, slot, owner, held, frame.binding) ||
+                        slot.activePrompt != null || slot.authorizedStageId != null ||
+                        nextWriteStepIndexOrNull(slot.admission) != frame.step.index
+                    ) {
+                        return@withLock AcpLocalConfigOutcome.Stale
+                    }
+                    // A Configure step advances the step index; drop any pre-staged prompt bound to the old index.
+                    slot.staged?.assembler?.reset()
+                    slot.staged = null
+                    null
+                }
+                if (preOutcome != null) return@withLock preOutcome
+                val remainingMs = minOf(
+                    (-opDeadline.elapsedNow()).inWholeMilliseconds,
+                    (-owner.expiresAt.elapsedNow()).inWholeMilliseconds,
+                )
+                if (remainingMs <= 0L) {
+                    return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before wire send.", retryable = false)
+                }
+                val effectiveTimeoutMs = remainingMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
+                val effectiveDeadline = TimeSource.Monotonic.markNow() + effectiveTimeoutMs.milliseconds
+                val permit = DaemonAcpWritePermit(
+                    generation = call.generation,
+                    bridgeId = call.bridgeId,
+                    binding = frame.binding,
+                    step = frame.step,
+                    expectedParams = expectedParams,
+                    deadline = effectiveDeadline,
+                    verifyAndConsume = { _ ->
+                        mutex.withLock {
+                            if (!isBindingCurrentLocked(binding, slot, owner, held, frame.binding) ||
+                                slot.activePrompt != null || slot.authorizedStageId != null
+                            ) {
+                                return@withLock "ACP attachment or lease invalid before config write."
+                            }
+                            when (val taken = slot.admission.takeStep(frame.binding, frame.step)) {
+                                AcpCallObservation.Recorded -> {
+                                    stepConsumed = true
+                                    null
+                                }
+                                else -> "ACP config single-use step consumption rejected ($taken)."
+                            }
+                        }
+                    },
+                )
+                if (!transport.armWritePermit(permit)) {
+                    return@withLock AcpLocalConfigOutcome.Stale
+                }
+                try {
+                    val detailed = withTimeoutOrNull(effectiveTimeoutMs) {
                         bridge.setConfigOptionDetailed(frame.binding.externalSessionId, frame.configId, frame.value)
                     } ?: return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write timed out.", retryable = false)
                     AcpLocalConfigOutcome.Succeeded(
@@ -1646,6 +1926,15 @@ internal class ClientAgentAcpHost(
                         freshObservedValue = detailed.freshObservedValue,
                         configRev = owner.latestConfigRev(),
                     )
+                } finally {
+                    transport.disarmWritePermit(permit)
+                }
+            }
+            } catch (rejected: AcpWritePermitRejectedException) {
+                if (rejected.timedOut) {
+                    AcpLocalConfigOutcome.Rejected("timeout", redactMcpDiagnostic(rejected.message.orEmpty()), retryable = false)
+                } else {
+                    AcpLocalConfigOutcome.Stale
                 }
             } catch (rpc: AcpRpcException) {
                 // Ordinary RPC rejection must not tear down a healthy bridge.
@@ -1661,12 +1950,12 @@ internal class ClientAgentAcpHost(
                 AcpLocalConfigOutcome.Disconnected
             }
             val shouldSend = mutex.withLock {
-                slot.configJobs.remove(frame.opId)
-                while (slot.settledConfigOps.size >= MaxRetainedLocalConfigResults) {
-                    val firstKey = slot.settledConfigOps.keys.firstOrNull() ?: break
-                    slot.settledConfigOps.remove(firstKey)
+                if (slot.configJobs[frame.opId]?.job === self) slot.configJobs.remove(frame.opId)
+                if (stepConsumed) {
+                    val settled = SettledConfigWrite(frame.binding, frame.configId, frame.value, frame.step, outcome)
+                    putBounded(slot.settledConfigOps, frame.opId, settled, MaxRetainedLocalConfigResults)
+                    putBounded(slot.settledConfigByStep, frame.step, settled, MaxRetainedLocalConfigResults)
                 }
-                slot.settledConfigOps[frame.opId] = outcome
                 activeSession === binding && binding.canAccept()
             }
             if (shouldSend) {
@@ -1676,9 +1965,13 @@ internal class ClientAgentAcpHost(
                     emptyList(),
                 )
             }
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (slot.configJobs[frame.opId]?.job === self) slot.configJobs.remove(frame.opId)
+                }
+            }
         }
-        mutex.withLock { slot.configJobs[frame.opId] = job }
-        job.start()
     }
 
     suspend fun handleLocalEventAck(frame: EnvironmentControlFrame.AcpLocalEventAck) {
@@ -1693,7 +1986,12 @@ internal class ClientAgentAcpHost(
     }
 
     private sealed interface StagedValidation {
-        data class Ok(val parts: JsonArray, val lineBytes: Int) : StagedValidation
+        data class Ok(
+            val combinedParts: JsonArray,
+            val expectedParams: JsonObject,
+            val contentSha256: String,
+            val lineBytes: Int,
+        ) : StagedValidation
         data class Rejected(val outcome: AcpLocalStageOutcome.Rejected) : StagedValidation
     }
 
@@ -1745,14 +2043,12 @@ internal class ClientAgentAcpHost(
                 for (elem in parsed) add(elem)
             }
         }
+        val expectedParams = acpPromptWriteParams(externalSessionId, combined)
         val request = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", WorstCasePromptRpcId)
-            put("method", "session/prompt")
-            put("params", buildJsonObject {
-                put("sessionId", externalSessionId)
-                put("prompt", combined)
-            })
+            put("method", AcpMethodPrompt)
+            put("params", expectedParams)
         }
         val lineBytes = AcpContractJson.encodeToString(JsonObject.serializer(), request).encodeToByteArray().size
         if (lineBytes > AcpStreamMaxLineBytes) {
@@ -1765,7 +2061,93 @@ internal class ClientAgentAcpHost(
                 ),
             )
         }
-        return StagedValidation.Ok(parsed, lineBytes)
+        val contentSha256 = acpWriteContentSha256(AcpMethodPrompt, expectedParams)
+        return StagedValidation.Ok(combined, expectedParams, contentSha256, lineBytes)
+    }
+
+    private fun buildLocalAcquirePreparation(frame: EnvironmentControlFrame.AcpLocalAcquire): LocalAcquirePreparation =
+        when (val mode = frame.mode) {
+            is AcpLocalAcquireMode.Reuse -> LocalAcquirePreparation(
+                command = frame.target.command,
+                args = frame.target.args.toList(),
+                systemPromptAppend = frame.target.systemPromptAppend,
+                isReuse = true,
+                externalSessionId = mode.externalSessionId,
+                reuseAttachmentGeneration = mode.attachmentGeneration,
+                newSessionHistorySha256 = null,
+            )
+            is AcpLocalAcquireMode.Open -> LocalAcquirePreparation(
+                command = frame.target.command,
+                args = frame.target.args.toList(),
+                systemPromptAppend = frame.target.systemPromptAppend,
+                isReuse = false,
+                externalSessionId = mode.externalSessionId,
+                reuseAttachmentGeneration = null,
+                newSessionHistorySha256 = mode.newSessionHistory?.let {
+                    SHA256().digest(it.encodeToByteArray()).toHexString()
+                },
+            )
+        }
+
+    private fun nextWriteStepIndexOrNull(admission: AcpPromptAdmission<LocalAcquirePreparation>): Long? {
+        if (admission.isSealed || admission.binding == null) return null
+        val previous = admission.lastTaken ?: return 0L
+        if (previous.kind != AcpWriteKind.Configure || previous.index == Long.MAX_VALUE) return null
+        return previous.index + 1L
+    }
+
+    private fun isBindingCurrentLocked(
+        session: SessionBinding,
+        slot: LocalAcquireSlot,
+        owner: DaemonAcpOwner,
+        held: Lease,
+        expected: AcpCallBinding,
+    ): Boolean =
+        activeSession === session && session.canAccept() &&
+            !slot.released && slot.call == expected.call && slot.lease === held && owner.lease === held &&
+            isCurrent(owner) && owner.matchesIdentity(expected.call) &&
+            owner.matchesAttachment(expected.attachmentGeneration) &&
+            held.attachmentGeneration == expected.attachmentGeneration &&
+            held.session.externalSessionId == expected.externalSessionId &&
+            slot.admission.binding == expected && !slot.admission.isSealed
+
+    private fun <K, V> putBounded(map: LinkedHashMap<K, V>, key: K, value: V, limit: Int) {
+        while (map.size >= limit) {
+            val oldest = map.keys.firstOrNull() ?: break
+            map.remove(oldest)
+        }
+        map[key] = value
+    }
+
+    private fun verifyPromptWritePreconditionsLocked(
+        slot: LocalAcquireSlot,
+        promptSlot: ActivePromptSlot,
+        owner: DaemonAcpOwner,
+        lease: Lease,
+        prefixSnapshot: List<String>?,
+    ): String? {
+        if (!isBindingCurrentLocked(slot.binding, slot, owner, lease, promptSlot.binding) ||
+            slot.authorizedBinding != promptSlot.binding || slot.authorizedStep != promptSlot.step ||
+            slot.activePrompt !== promptSlot || slot.configJobs.isNotEmpty()
+        ) {
+            return "ACP attachment or lease invalid before wire send."
+        }
+        if (!promptSlot.step.matchesPurpose(promptSlot.binding.call.pin)) {
+            return "ACP write step purpose mismatch before wire send."
+        }
+        if (promptSlot.isCompact) {
+            if (!owner.currentNativeCompact()) {
+                return "ACP session no longer advertises native /compact."
+            }
+        } else {
+            if (owner.isAgyEmptyCatalog()) {
+                return "AGY model catalog invalid before wire send."
+            }
+            if (prefixSnapshot == null || owner.pendingPrefixSnapshot() !== prefixSnapshot) {
+                return "ACP daemon prefix changed before wire send."
+            }
+        }
+        return null
     }
 
     private suspend fun pushSingleTerminalEvent(
@@ -1883,6 +2265,7 @@ internal class ClientAgentAcpHost(
         val id = owner.binding.bridgeId
         opening.remove(id)?.cancel()
         if (!owner.ready.isCompleted) lifecycles[id]?.cancel()
+        bridges[id]?.takeIf { it.owner === owner }?.local?.clearAllWritePermits()
         bridges[id]?.takeIf { it.owner === owner }?.stopSignal?.complete(
             BridgeStopSignal.ProtocolFailure("Local ACP attachment retired"),
         )
@@ -2246,7 +2629,8 @@ internal class ClientAgentAcpHost(
                 slot.activePrompt
             }
             val slotJobs = localAcquires.values.flatMap { slot ->
-                listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values
+                slot.admission.seal(slot.call)
+                listOfNotNull(slot.job, slot.activePrompt?.job) + slot.configJobs.values.map { it.job }
             }
             localAcquires.clear()
             Triple(takeBridges(), takeOpenings() + slotJobs + probeJobs, closers)

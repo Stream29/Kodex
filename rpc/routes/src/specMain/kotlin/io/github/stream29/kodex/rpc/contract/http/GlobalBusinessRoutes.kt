@@ -6,13 +6,14 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceSubscribeRequest
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -318,13 +319,10 @@ public object GlobalBusinessRoutes {
         g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", PersonalCatalog,
             errors = arrayOf(INVALID_REQUEST))
         .post(UnifiedTasksQuery.serializer(), UnifiedTasksSnapshot.serializer(), QX)
-    public val unifiedSessionCatalogNonce: BusinessHttpRoute<Unit, Unit, Long> =
-        g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", PersonalCatalog)
-        .watch(noUrl, Long.serializer())
-    // Route ID G146 reserved for W76 scoped catalog invalidations (G144=#9050, G145=#9058).
-    public val sessionCatalogInvalidations: BusinessHttpRoute<Unit, Unit, CatalogInvalidation> =
-        g("G146", GlobalBusiness::sessionCatalogInvalidations, "/session-catalog/invalidations", PersonalCatalog)
-        .watch(noUrl, CatalogInvalidation.serializer())
+    public val workspaceStateChanges: BusinessHttpRoute<Unit, WorkspaceSubscribeRequest, WorkspaceFrame> =
+        g("G168", GlobalBusiness::workspaceStateChanges, "/session-catalog/state/changes", PersonalCatalog,
+            errors = arrayOf(INVALID_REQUEST))
+        .post(WorkspaceSubscribeRequest.serializer(), WorkspaceFrame.serializer(), S, response = BusinessHttpResponse.Snapshot)
 
     public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, SubagentsQuery, SubagentsSnapshot> =
         g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Subagents,
@@ -490,7 +488,8 @@ public object GlobalBusinessRoutes {
         followEnvironmentTerminalOutput, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, updateSchedule,
         turnErrors,
-        readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, sessionCatalogInvalidations, listSubagents,
+        readCatalog, readTabs, listTaskSessions, listSubagents,
+        workspaceStateChanges,
         listEnvironmentEntries, openEnvironmentFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
         refreshEnvironmentShells,

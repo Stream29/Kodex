@@ -2,15 +2,22 @@ package io.github.stream29.kodex.app.backend.persistence.schema
 
 import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
+import io.github.stream29.kodex.agentstorage.postgres.logicalAppSchemaName
+import io.github.stream29.kodex.agentstorage.postgres.logicalReadOnlySchemaName
 import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.scheduler.postgres.scheduledJobsDdl
 import java.sql.Connection
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.runBlocking
 
-private const val SubagentDirectory: String = "subagent_directory"
-private const val SchemaInitLockNamespace: String = "kodex.schema.init"
+private data class TrustedSchemaTarget(
+    val databaseOid: Long,
+    val databaseName: String,
+    val namespaceOid: Long,
+    val schemaName: String,
+    val schemaVersionOid: Long?,
+)
 
 private val CloudPrivateTables: Set<String> = setOf(
     "tenants",
@@ -37,7 +44,13 @@ private val CloudPrivateTables: Set<String> = setOf(
     "cloud_passkey_challenges",
 )
 
-internal val ManagedPrivateTables: Set<String> = CorePrivateTables + CloudPrivateTables + SubagentDirectory
+private val ProjectionPrivateTables: Set<String> = setOf(
+    "projection_lane",
+    "projection_change",
+)
+
+internal val ManagedPrivateTables: Set<String> =
+    CorePrivateTables + CloudPrivateTables + ProjectionPrivateTables
 
 private val PublicReadOnlyRelations: Set<String> = SchemaReaderPrivileges.PublicReadOnlyRelations
 
@@ -51,22 +64,109 @@ private val RetiredTables: Set<String> = setOf(
     "cloud_admin_user",
     "cloud_settings",
     "cloud_web_push_subscriptions",
-)
+) + SchemaCodeContract.RETIRED_PROJECTION_RELATIONS
 
-private val AllRetiredRelations: Set<String> = RetiredTables + RetiredLegacyAcpRelations
+internal val AllRetiredRelations: Set<String> = RetiredTables + RetiredLegacyAcpRelations
 
 private val CoreRelations: Set<String> = ManagedPrivateTables + setOf("schema_version") + PublicReadOnlyRelations
 
-private data class TrustedSchemaTarget(
-    val databaseOid: Long,
-    val databaseName: String,
-    val namespaceOid: Long,
-    val schemaName: String,
-    val schemaVersionOid: Long?,
+private val LegacyAndSpecialRelationNames: Set<String> = setOf(
+    "sessions",
+    "session_id_seq",
+    "sessions_session_id_seq",
+    "media_storage_site",
+    "media_migration_batches",
+    "media_mig_origin_backup",
 )
 
-private fun resource(name: String): String =
-    checkNotNull(PostgresSchemaCatalog::class.java.getResource("/$name.sql")).readText()
+private val HistoricalRetiredIndexNames: Set<String> = setOf(
+    "idx_agents_tenant",
+    "idx_agents_roots_active_frontier",
+    "idx_agents_roots_completion",
+    "idx_agents_unclosed_turn",
+    "idx_agents_turn_open",
+    "idx_agents_owner_unarchived_updated",
+    "idx_agents_roots_owner_env_cwd",
+    "idx_subagent_waiting",
+    "idx_subagent_history",
+    "idx_schedules_session_id",
+    "idx_schedules_trigger_at",
+    "idx_sessions_acp_client_cwd_updated",
+    "idx_sessions_archived_updated",
+    "idx_sessions_builtin_env_cwd_updated",
+    "idx_sessions_client_config",
+    "idx_sessions_env_cwd_unarchived_updated",
+    "idx_sessions_env_cwd_updated",
+    "idx_sessions_unarchived_updated",
+    "idx_dynamic_events_gc",
+    "idx_event_awaits_ask_creator_pending",
+    "idx_event_awaits_attached_until",
+    "idx_event_awaits_managed_agent_unconsumed",
+    "idx_event_awaits_managed_pending",
+    "idx_event_awaits_managed_resolved_unconsumed",
+    "idx_event_awaits_retain_until",
+    "idx_event_interests_owner",
+    "idx_event_interests_wait_event",
+    "idx_terminal_preparing",
+    "idx_wakeup_event",
+    "idx_pg_wakeup_outbox_deliver_after",
+    "tenants_deleting_at_idx",
+    "users_active_tenant_user_idx",
+    "users_single_active_owner_idx",
+    "idx_email_challenges_expires_at",
+    "idx_email_send_limits_window_start",
+)
+
+private val HistoricalRetiredFunctionNames: Set<String> = setOf(
+    "migrate_agent_settings",
+    "kodex_v7_escape_nul",
+    "kodex_v7_unescape_nul",
+    "kodex_v8_escape_nul",
+    "kodex_v9_frontier_kind",
+    "kodex_v9_has_pending_ask",
+    "kodex_v9_is_completion_clear_pending",
+    "kodex_v10_ceil_pg_micros",
+    "kodex_v10_decode_v8_terminal_seq",
+    "kodex_v10_escape_nul",
+    "kodex_v10_normalize_pg_micros",
+    "kodex_v10_unescape_nul",
+    "kodex_v10_validate_zone",
+    "kodex_v19_clean_plan_args",
+    "kodex_v19_has_residue",
+    "kodex_v19_transform_commit",
+    "kodex_v19_transform_legacy_plan_update",
+    "kodex_v19_transform_pending_item",
+    "kodex_v19_transform_plan_update",
+    "kodex_v19_transform_progress_note",
+    "kodex_v19_transform_retained_item",
+    "kodex_v20_parse_turn_list",
+    "kodex_v33_pair_hash_row",
+)
+
+private val VacuumCheckedRelations: Set<String> =
+    CoreRelations +
+        AllRetiredRelations +
+        managedSequenceContracts.map(SequenceContract::name) +
+        LegacyAndSpecialRelationNames
+
+private val VacuumCheckedIndexes: Set<String> = buildSet {
+    for (table in managedTableContracts) {
+        for (index in table.indexes) {
+            val named = index.binding as? IndexBinding.ByName
+            if (named != null) add(named.name)
+        }
+        addAll(table.retiredIndexes)
+    }
+    addAll(HistoricalRetiredIndexNames)
+}
+
+private val VacuumCheckedFunctions: Set<String> = buildSet {
+    SchemaCodeContract.REQUIRED_FUNCTIONS.mapTo(this) { it.name }
+    addAll(SchemaCodeContract.RETIRED_FUNCTION_NAMES)
+    addAll(HistoricalRetiredFunctionNames)
+}
+
+private val VacuumCheckedTypes: Set<String> = VacuumCheckedRelations
 
 private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
     scheduledJobsDdl.map { statement ->
@@ -77,31 +177,34 @@ private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
     }
 
 /**
- * Composes PG33 final-state fresh-schema DDL in acyclic module-owned dependency order:
- * 1. `schema_version` singleton row + trusted target-first `search_path` + backend identity
- *    (`/kodex-fresh-identity.sql`: `tenants`, `users`, fixed-identity triggers, two pure
- *    `IMMUTABLE` payload validators);
+ * Composes DBXYZ/PG53/R5 final-state fresh-schema DDL in acyclic module-owned dependency order:
+ * 1. Three-part `schema_version` table + single `(D, false)` row ([schemaVersionFreshDdl]) +
+ *    trusted target-first `search_path` + backend identity (`/kodex-fresh-identity.sql`:
+ *    `tenants`, `users`, fixed-identity triggers, two pure `IMMUTABLE` payload validators);
  * 2. Core tables (`/kodex-fresh-core-tables.sql`, owned by `:agent-core-storage-postgres`);
  * 3. Scheduler final-state DDL (`scheduledJobsDdl`, owned by `:scheduler-postgres`);
  * 4. Cloud tables (`/kodex-fresh-cloud-tables.sql`, owned by `:backend-persistence`);
- * 5. Core functions, views, catalog projection, RLS, and core triggers including
- *    `agents_require_owner` (`/kodex-fresh-core-code.sql`, owned by `:agent-core-storage-postgres`);
+ * 5. Core functions, views, RLS, and core triggers including `agents_require_owner`
+ *    (`/kodex-fresh-core-code.sql`, owned by `:agent-core-storage-postgres`);
  * 6. Cloud functions, RLS policies, and remaining cross-table triggers
  *    (`/kodex-fresh-cloud-code.sql`, owned by `:backend-persistence`);
- * 7. `PUBLIC` privilege revocations across all managed tables, views, and sequences.
+ * 7. Bounded projection journal tables (`projection_lane`, `projection_change`) and
+ *    `SECURITY DEFINER` initialization triggers (`tenants_init_projection_lane`,
+ *    `users_init_projection_lanes`) (`/kodex-fresh-projection.sql`, owned by `:backend-persistence`);
+ * 8. `PUBLIC` privilege revocations across all managed tables, views, and sequences.
  */
 internal fun coreDdlForSchema(
     schema: String,
+    targetVersion: KodexSchemaVersion = KodexPersistenceVersionSpec.current().schemaVersion,
     loader: FreshSchemaDdlLoader = DefaultFreshSchemaDdlLoader,
 ): List<String> {
     val s = quotePostgresIdentifier(schema)
-    val privateTableList = (ManagedPrivateTables - SubagentDirectory + "schema_version")
+    val privateTableList = (ManagedPrivateTables + "schema_version")
         .joinToString { "$s.${quotePostgresIdentifier(it)}" }
     val publicReadOnlyTableList = PublicReadOnlyRelations
         .joinToString { "$s.${quotePostgresIdentifier(it)}" }
     return buildList {
-        add("CREATE TABLE $s.schema_version (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL)")
-        add("INSERT INTO $s.schema_version (version) VALUES ($PostgresSchemaVersion)")
+        addAll(schemaVersionFreshDdl(schema, targetVersion))
         add("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
         add(loader.identitySql())
         add(loader.coreTablesSql())
@@ -109,17 +212,12 @@ internal fun coreDdlForSchema(
         add(loader.cloudTablesSql())
         add(loader.coreCodeSql())
         add(loader.cloudCodeSql())
+        add(loader.projectionSql())
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE $publicReadOnlyTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
     }
 }
-
-/** Predecessor PostgreSQL schema version (v32 email verification) requiring offline v32 -> v33 migration before startup. */
-internal const val PredecessorSchemaVersion: Int = 32
-
-/** Target PostgreSQL schema version for the Cloud JVM Backend store (v29 -> v30 -> v31 -> v32 -> v33 binding generation & manual compact receipts). */
-public const val PostgresSchemaVersion: Int = 33
 
 /** Lock wait timeout (< statement budget < socket timeout < Job 600s deadline) for migrate only. */
 public const val MigrateLockTimeoutSeconds: Int = 30
@@ -131,11 +229,9 @@ public const val MigrateStatementBudgetSeconds: Int = 420
 public const val MigrateSocketTimeoutSeconds: Int = 480
 
 /**
- * Verifies an existing v33 schema in strict [SchemaValidationMode.EXACT] mode without writing
- * (rejects empty schemas). Holds the DBXYZ two-`int4` session advisory lock across both segments
- * to exclude concurrent maintenance while releasing the short `ACCESS EXCLUSIVE` lock on
- * `schema_version` before opening a separate `REPEATABLE READ READ ONLY` snapshot for catalog
- * backfill parity scans.
+ * Verifies an existing PostgreSQL schema against this artifact's sparse required schema version
+ * `D` (`maintenance = false`) in strict [SchemaValidationMode.EXACT] mode without writing
+ * (rejects empty schemas and all unmatched objects including `INVALID` indexes).
  */
 public fun verifyKodexPostgresSchema(
     database: PostgresDatabase,
@@ -151,16 +247,16 @@ public fun verifyKodexPostgresSchema(
 }
 
 /**
- * Initializes a fresh empty schema directly to v33 using the module-owned final-state fresh DDL,
- * or verifies an existing v33 schema idempotently in strict [SchemaValidationMode.EXACT] mode
- * (zero writes; rejects all unmatched objects including `INVALID` indexes).
+ * Initializes a truly empty PostgreSQL schema directly to the artifact's sparse required schema
+ * version `D` (`maintenance = false`) using module-owned final-state fresh DDL, or verifies an
+ * existing `D` schema idempotently in strict [SchemaValidationMode.EXACT] mode (verify-only, zero
+ * writes; rejects all unmatched objects including `INVALID` indexes) under DBXYZ R4 §3 and RMF38.
  *
- * When [verifyOnly] is `true`, empty schemas are also rejected and verification executes in two
- * serialized segments under the DBXYZ two-`int4` advisory lock
- * `(pg_catalog.hashtext('kodex.schema.init'), namespaceOid::oid::int4)`:
- * 1. Short `ACCESS EXCLUSIVE` lock on `schema_version` for Exact structure + ACL verification;
- * 2. After releasing AX, a separate `REPEATABLE READ READ ONLY` snapshot (locking `schema_version`
- *    `ACCESS SHARE` before taking its snapshot) for catalog backfill parity scans.
+ * Both paths verify a trusted namespace first, run bounded `READ COMMITTED`, acquire the
+ * `kodex.schema.init` transaction advisory lock before locking `schema_version`, and re-read
+ * catalog state after locking. When [verifyOnly] is `true`, fresh initialization is strictly
+ * disabled even on a truly empty schema. Refuses automatic upgrades of `legacy33` or any older,
+ * newer, maintenance-mode, or structurally drifted schema.
  */
 public fun migrateKodexPostgresSchema(
     database: PostgresDatabase,
@@ -169,62 +265,56 @@ public fun migrateKodexPostgresSchema(
     verifyOnly: Boolean = false,
 ) {
     val (resolvedAppRole, resolvedRoRole, requestedRoles) = validateMigrateRoles(appRole, readOnlyRole)
-    if (verifyOnly) {
-        runOnlineVerifyOnlyExact(
-            database = database,
-            resolvedAppRole = resolvedAppRole,
-            resolvedRoRole = resolvedRoRole,
-            requestedRoles = requestedRoles,
-        )
-        return
-    }
+    val versionSpec = KodexPersistenceVersionSpec.current()
 
     val budgetDeadline = TimeSource.Monotonic.markNow() + MigrateStatementBudgetSeconds.seconds
-    database.transaction {
+    database.physicalTransaction(isolation = PostgresTransactionIsolation.ReadCommitted) {
         val jdbc = connection.connection as Connection
         jdbc.createStatement().use { stmt ->
-            stmt.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             stmt.execute("SET LOCAL lock_timeout = '${MigrateLockTimeoutSeconds}s'")
         }
         applyRemainingBudget(jdbc, budgetDeadline)
 
-        val target = preResolveTrustedSchemaTarget(
-            connection = jdbc,
-            expectedDatabase = database.config.database,
-            targetSchema = database.config.schema,
-            requireSchemaVersion = false,
-        )
-        acquireSchemaInitXactLock(jdbc, target.namespaceOid)
+        var catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
+        check(jdbc.isTrustedSchemaNamespace(catalog.namespaceOid, catalog.schema)) {
+            "PostgreSQL schema '${catalog.schema}' (oid=${catalog.namespaceOid}) is not a trusted namespace."
+        }
+
+        // Acquire the fixed domain advisory lock on both migrate paths before checking vacuum state
+        // or locking schema_version, then re-read strictly bound to (namespaceOid, schema).
+        acquireSchemaInitAdvisoryLock(jdbc, catalog.namespaceOid)
         applyRemainingBudget(jdbc, budgetDeadline)
-        reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = false)
-
-        var catalog = PostgresSchemaCatalog.fromRelations(
-            readCatalogRelationsForNamespace(jdbc, target.namespaceOid, target.schemaName),
-        )
+        check(jdbc.isTrustedSchemaNamespace(catalog.namespaceOid, catalog.schema)) {
+            "PostgreSQL schema '${catalog.schema}' (oid=${catalog.namespaceOid}) failed post-lock trust verification."
+        }
+        catalog = PostgresSchemaCatalog.fromRelations(catalog.rereadRelations(jdbc))
         catalog.rejectLegacySessions()
-        val s = quotePostgresIdentifier(catalog.schema)
-        val existing = managedExistingRelations(catalog)
 
-        if (existing.isEmpty()) {
-            // Reject any leftover objects in the target schema before installing fresh DDL.
-            rejectLeftoverSchemaObjectsBeforeFreshInit(jdbc, target.namespaceOid, target.schemaName)
-            val ddl = coreDdlForSchema(catalog.schema)
+        val vacuumConflicts = findManagedVacuumConflicts(jdbc, catalog)
+        if (vacuumConflicts.isEmpty()) {
+            check(!verifyOnly) {
+                "Cannot verify empty PostgreSQL schema '${catalog.schema}' under --verify-only: " +
+                    "schema_version is missing and --verify-only never initializes a fresh schema " +
+                    "(expected=${versionSpec.schemaVersion.canonical}, app=${versionSpec.applicationVersion.canonical})."
+            }
+            // Fresh initialization composes module-owned final-state DDL (including bounded
+            // projection journal tables and initialization triggers) + (D, false) without legacy
+            // GUC role grants; the unified ACL matrix below applies all fresh revokes and grants.
+            val ddl = coreDdlForSchema(catalog.schema, targetVersion = versionSpec.schemaVersion)
             catalog.withTrustedSearchPath(jdbc) {
                 jdbc.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
             }
             applyRemainingBudget(jdbc, budgetDeadline)
-            installSubagentDirectory(jdbc, catalog)
-            applyRemainingBudget(jdbc, budgetDeadline)
 
-            // Rebuild full structural and ACL projections after DDL and optional directory installation.
+            // Rebuild the full structural projection after all DDL installation.
             catalog = catalog.rereadAfterLockOrInstall(jdbc)
             val preGrantAcl = catalog.rereadAclProjection(
                 connection = jdbc,
                 requestedRoles = requestedRoles,
                 includeDefaultReaderIfPresent = true,
             )
-            // Apply unified fresh-schema revokes and grants under pg_catalog, pg_temp and re-read
-            // BOTH structural and ACL projections immediately before Exact verification.
+            // Apply unified fresh-schema revokes and grants under pg_catalog, pg_temp and immediately
+            // re-read BOTH structural and ACL projections before Exact verification (kanban L15, L43).
             val applyResult = SchemaAclFreshInitializer.applyFreshBootstrapAndReread(
                 connection = jdbc,
                 projection = preGrantAcl,
@@ -234,86 +324,123 @@ public fun migrateKodexPostgresSchema(
             applyRemainingBudget(jdbc, budgetDeadline)
 
             val postGrantCatalog = catalog.rereadAfterLockOrInstall(jdbc)
-            requireCoreSchema(
+            val freshWriterRole = resolvedAppRole ?: applyResult.updatedProjection.currentUserName
+            requireRuntimeSchemaVersionWithCatalog(
+                connection = jdbc,
+                projection = postGrantCatalog.requireProjection(),
+                expectedDatabase = database.config.database,
+                spec = versionSpec,
+                aclProjection = applyResult.updatedProjection,
+                verifyAcl = true,
+                writerRoleName = freshWriterRole,
+                customReadOnlyRole = resolvedRoRole,
+            )
+            verifySchemaVersionPrivileges(applyResult.updatedProjection, resolvedAppRole, resolvedRoRole)
+            requireCoreSchemaBody(
                 connection = jdbc,
                 catalog = postGrantCatalog,
                 mode = SchemaValidationMode.EXACT,
                 aclProjection = applyResult.updatedProjection,
                 customReadOnlyRole = resolvedRoRole,
             )
+            verifyNoTransitionLeftoversInFinalSchema(jdbc, postGrantCatalog.schema, postGrantCatalog.namespaceOid)
             verifyMigrationPrivileges(applyResult.updatedProjection, resolvedAppRole, resolvedRoRole)
-            return@transaction
+            database.pinExpectedSchemaVersion(
+                versionSpec.schemaVersion.major,
+                versionSpec.schemaVersion.minor,
+                versionSpec.schemaVersion.patch,
+            )
+            return@physicalTransaction
         }
 
-        check(catalog.hasRelation("schema_version")) {
-            "Cannot migrate PostgreSQL schema '${catalog.schema}': schema_version is missing (found $existing)."
+        val versionRelation = catalog.relation("schema_version")
+        check(versionRelation != null) {
+            "Cannot migrate or verify PostgreSQL schema '${catalog.schema}': schema_version is missing, " +
+                "but conflicting Kodex objects exist ($vacuumConflicts; " +
+                "expected=${versionSpec.schemaVersion.canonical}, app=${versionSpec.applicationVersion.canonical})."
         }
+        check(versionRelation.kind == "r" && versionRelation.persistence == "p") {
+            "Cannot lock '${catalog.schema}.schema_version': expected an ordinary permanent table " +
+                "(found kind='${versionRelation.kind}', persistence='${versionRelation.persistence}')."
+        }
+        val s = quotePostgresIdentifier(catalog.schema)
         jdbc.createStatement().use { stmt -> stmt.execute("LOCK TABLE $s.schema_version IN ACCESS EXCLUSIVE MODE") }
         applyRemainingBudget(jdbc, budgetDeadline)
-        reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = target.schemaVersionOid != null)
 
-        val version = readSchemaVersionNumber(jdbc, catalog)
-        when (version) {
-            PostgresSchemaVersion -> {
-                // Verify-only re-entry: no DDL, GRANT, REVOKE or UPDATE.
-                val postLockCatalog = catalog.rereadAfterLockOrInstall(jdbc)
-                postLockCatalog.rejectLegacySessions()
-                val postLockAcl = postLockCatalog.rereadAclProjection(
-                    connection = jdbc,
-                    requestedRoles = requestedRoles,
-                    includeDefaultReaderIfPresent = true,
-                )
-                requireCoreSchema(
-                    connection = jdbc,
-                    catalog = postLockCatalog,
-                    mode = SchemaValidationMode.EXACT,
-                    aclProjection = postLockAcl,
-                    customReadOnlyRole = resolvedRoRole,
-                )
-                verifyCatalogBackfillParity(jdbc, postLockCatalog)
-                verifyMigrationPrivileges(postLockAcl, resolvedAppRole, resolvedRoRole)
-            }
-            PredecessorSchemaVersion -> error(
-                "Automatic upgrade from PostgreSQL schema v$PredecessorSchemaVersion to v$PostgresSchemaVersion on " +
-                    "'${catalog.schema}' is not supported. Run scripts/maintenance/v$PredecessorSchemaVersion-to-v$PostgresSchemaVersion.sql " +
-                    "(provider binding_generation & manual compact receipts) before verifying v$PostgresSchemaVersion.",
+        // Verify-only re-entry: zero DDL, GRANT, REVOKE, or UPDATE.
+        // Re-read structural and ACL snapshots strictly after acquiring the exclusive table lock.
+        val postLockCatalog = catalog.rereadAfterLockOrInstall(jdbc)
+        postLockCatalog.rejectLegacySessions()
+        val postLockAcl = postLockCatalog.rereadAclProjection(
+            connection = jdbc,
+            requestedRoles = requestedRoles,
+            includeDefaultReaderIfPresent = true,
+        )
+        val writerRole = resolvedAppRole ?: postLockAcl.currentUserName
+        when (
+            val versionOutcome = verifyOfflineMigrateTargetSchemaVersionWithCatalog(
+                connection = jdbc,
+                projection = postLockCatalog.requireProjection(),
+                expectedDatabase = database.config.database,
+                spec = versionSpec,
+                aclProjection = postLockAcl,
+                verifyAcl = true,
+                writerRoleName = writerRole,
+                customReadOnlyRole = resolvedRoRole,
             )
-            else -> error(
-                "Unsupported PostgreSQL schema version v$version on '${catalog.schema}'. " +
-                    "Automatic upgrade is disabled; expected v$PostgresSchemaVersion. For older schemas, apply the " +
-                    "offline migrations sequentially through v29 -> v30 (UUID identity) -> v31 (revert clock) -> " +
-                    "v$PredecessorSchemaVersion (email verification) -> v$PostgresSchemaVersion " +
-                    "(binding generation & manual compact receipts) before verifying v$PostgresSchemaVersion.",
-            )
+        ) {
+            is SchemaVersionGateResult.Matched -> Unit
+            is SchemaVersionGateResult.Rejected -> error(versionOutcome.formatMessage())
         }
+        verifySchemaVersionPrivileges(postLockAcl, resolvedAppRole, resolvedRoRole)
+        requireCoreSchemaBody(
+            connection = jdbc,
+            catalog = postLockCatalog,
+            mode = SchemaValidationMode.EXACT,
+            aclProjection = postLockAcl,
+            customReadOnlyRole = resolvedRoRole,
+        )
+        verifyNoTransitionLeftoversInFinalSchema(jdbc, postLockCatalog.schema, postLockCatalog.namespaceOid)
+        verifyMigrationPrivileges(postLockAcl, resolvedAppRole, resolvedRoRole)
+        database.pinExpectedSchemaVersion(
+            versionSpec.schemaVersion.major,
+            versionSpec.schemaVersion.minor,
+            versionSpec.schemaVersion.patch,
+        )
     }
 }
 
 /**
- * Validates the existing core schema in [SchemaValidationMode.RUNTIME_SUBSET] mode without issuing
- * writes. Pre-resolves trusted database/schema identity, then opens a fresh `REPEATABLE READ READ ONLY`
- * transaction that locks `<schema>.schema_version IN ACCESS SHARE MODE` before acquiring its first
- * snapshot, and re-verifies identity, version=33 singleton, structure, and raw+effective privileges
- * within that single snapshot.
+ * Validates the existing PostgreSQL schema in strictly read-only mode after acquiring
+ * `ACCESS SHARE` on `<physical>.schema_version`: accepts ONLY exact signed [KodexRuntimeSchemaPhase.L0],
+ * [KodexRuntimeSchemaPhase.L1] (on the `legacy33 -> D` edge), or [KodexRuntimeSchemaPhase.F]
+ * (`D`, `maintenance = false`, zero `0.24.0` transition leftovers, validated under
+ * [SchemaValidationMode.RUNTIME_SUBSET] with extra-object ACL enforcement).
+ *
+ * Pre-resolves trusted database/schema identity in `READ COMMITTED READ ONLY`, then opens a fresh
+ * `REPEATABLE READ READ ONLY` physical transaction locking `<physical>.schema_version IN ACCESS SHARE MODE`
+ * before acquiring its first snapshot so identity, version/layout, structure, and raw+effective
+ * privileges are verified inside one consistent post-lock snapshot. Never degrades on error and
+ * never accepts pure `legacy33`, Expand `E`, `S0`, or drifted schemas.
  */
-public fun requireKodexPostgresSchema(database: PostgresDatabase) {
-    val target = database.transaction {
+public fun requireKodexPostgresSchemaPhase(database: PostgresDatabase): KodexRuntimeSchemaPhase {
+    val versionSpec = KodexPersistenceVersionSpec.current()
+    val target = database.physicalTransaction(isolation = PostgresTransactionIsolation.ReadCommittedReadOnly) {
         val jdbc = connection.connection as Connection
-        jdbc.createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY") }
         preResolveTrustedSchemaTarget(
             connection = jdbc,
             expectedDatabase = database.config.database,
             targetSchema = database.config.schema,
             requireSchemaVersion = true,
+            versionSpec = versionSpec,
         )
     }
-    val quotedSchema = quotePostgresIdentifier(target.schemaName)
-    database.transaction {
+    val physIdent = quotePostgresIdentifier(target.schemaName)
+    val phase = database.physicalTransaction(isolation = PostgresTransactionIsolation.RepeatableReadReadOnly) {
         val jdbc = connection.connection as Connection
+        // Acquire ACCESS SHARE before any SELECT so the RR snapshot begins strictly post-lock.
         jdbc.createStatement().use { stmt ->
-            stmt.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            // Acquire ACCESS SHARE before any SELECT so the RR snapshot begins strictly post-lock.
-            stmt.execute("LOCK TABLE $quotedSchema.schema_version IN ACCESS SHARE MODE")
+            stmt.execute("LOCK TABLE $physIdent.schema_version IN ACCESS SHARE MODE")
         }
         reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = true)
         val catalog = PostgresSchemaCatalog.afterLockOrInstallForNamespace(
@@ -321,29 +448,75 @@ public fun requireKodexPostgresSchema(database: PostgresDatabase) {
             namespaceOid = target.namespaceOid,
             schema = target.schemaName,
         )
+        catalog.rejectLegacySessions()
         val acl = catalog.rereadAclProjection(
             connection = jdbc,
             requestedRoles = emptySet(),
             includeDefaultReaderIfPresent = true,
         )
-        val acceptedExtras = requireCoreSchema(
-            connection = jdbc,
-            catalog = catalog,
-            mode = SchemaValidationMode.RUNTIME_SUBSET,
-            aclProjection = acl,
-            customReadOnlyRole = null,
-        )
-        verifyStartupPrivileges(acl, acceptedExtras)
+        when (observeSchemaVersionColumnLayout(jdbc, catalog.namespaceOid)) {
+            SchemaVersionColumnLayout.SemVerFiveColumn -> {
+                requireRuntimeSchemaVersionWithCatalog(
+                    connection = jdbc,
+                    projection = catalog.requireProjection(),
+                    expectedDatabase = database.config.database,
+                    spec = versionSpec,
+                    aclProjection = acl,
+                    verifyAcl = true,
+                    writerRoleName = acl.currentUserName,
+                    customReadOnlyRole = null,
+                )
+                verifySchemaVersionPrivileges(acl, resolvedAppRole = null, resolvedRoRole = null)
+                val acceptedExtras = requireCoreSchemaBody(
+                    connection = jdbc,
+                    catalog = catalog,
+                    mode = SchemaValidationMode.RUNTIME_SUBSET,
+                    aclProjection = acl,
+                    customReadOnlyRole = null,
+                )
+                verifyNoV24TransitionLeftoversInRuntimeSubset(jdbc, catalog.schema, catalog.namespaceOid)
+                verifyStartupPrivileges(acl, acceptedExtras)
+                KodexRuntimeSchemaPhase.F
+            }
+            SchemaVersionColumnLayout.LegacyTwoColumn -> {
+                verifyTransitionLSchema(
+                    connection = jdbc,
+                    catalog = catalog,
+                    acl = acl,
+                    expectedDatabase = database.config.database,
+                    spec = versionSpec,
+                    writerRoleName = acl.currentUserName,
+                    customReadOnlyRole = null,
+                )
+            }
+            SchemaVersionColumnLayout.Unknown -> error(
+                "PostgreSQL schema '${catalog.schema}' has an unrecognized schema_version column layout.",
+            )
+        }
     }
+    database.pinExpectedSchemaVersion(
+        versionSpec.schemaVersion.major,
+        versionSpec.schemaVersion.minor,
+        versionSpec.schemaVersion.patch,
+    )
+    return phase
+}
+
+/**
+ * Validates the existing PostgreSQL schema in strictly read-only mode, accepting exact post-lock
+ * `L0`, `L1`, or `F` state (§2 L16, §5 L41).
+ */
+public fun requireKodexPostgresSchema(database: PostgresDatabase) {
+    requireKodexPostgresSchemaPhase(database)
 }
 
 /**
  * Verifies effective (including inherited and `PUBLIC`) privileges for [roleName] in [database]'s
- * target schema strictly by namespace and relation OIDs under [SchemaValidationMode.RUNTIME_SUBSET]
- * without modifying PostgreSQL state. Pre-resolves trusted database/schema identity, then opens a
- * fresh `REPEATABLE READ READ ONLY` transaction locking `<schema>.schema_version IN ACCESS SHARE MODE`
- * before taking its snapshot, and re-verifies identity, version=33 singleton, structure, and
- * read-only + extra-object ACL boundaries.
+ * target schema strictly by namespace and relation OIDs without modifying PostgreSQL state.
+ * Supports both post-lock `L0`/`L1` (R8 `<schema>_v24_ro` + revoked physical bypass) and `F`
+ * (validated under [SchemaValidationMode.RUNTIME_SUBSET] with extra-object ACL boundaries inside a
+ * single post-lock `REPEATABLE READ READ ONLY` snapshot).
+ * Throws [IllegalStateException] if any privilege exceeds or falls short of the read-only SQL contract.
  */
 public fun verifyReadOnlySqlRole(
     database: PostgresDatabase,
@@ -352,23 +525,23 @@ public fun verifyReadOnlySqlRole(
     require(roleName.isNotBlank() && '\u0000' !in roleName) {
         "Read-only SQL role name must not be blank or contain NUL bytes."
     }
-    val target = database.transaction {
+    val versionSpec = KodexPersistenceVersionSpec.current()
+    val target = database.physicalTransaction(isolation = PostgresTransactionIsolation.ReadCommittedReadOnly) {
         val jdbc = connection.connection as Connection
-        jdbc.createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY") }
         preResolveTrustedSchemaTarget(
             connection = jdbc,
             expectedDatabase = database.config.database,
             targetSchema = database.config.schema,
             requireSchemaVersion = true,
+            versionSpec = versionSpec,
         )
     }
-    val quotedSchema = quotePostgresIdentifier(target.schemaName)
-    database.transaction {
+    val physIdent = quotePostgresIdentifier(target.schemaName)
+    database.physicalTransaction(isolation = PostgresTransactionIsolation.RepeatableReadReadOnly) {
         val jdbc = connection.connection as Connection
+        // Acquire ACCESS SHARE before any SELECT so the RR snapshot begins strictly post-lock.
         jdbc.createStatement().use { stmt ->
-            stmt.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            // Acquire ACCESS SHARE before any SELECT so the RR snapshot begins strictly post-lock.
-            stmt.execute("LOCK TABLE $quotedSchema.schema_version IN ACCESS SHARE MODE")
+            stmt.execute("LOCK TABLE $physIdent.schema_version IN ACCESS SHARE MODE")
         }
         reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = true)
         val catalog = PostgresSchemaCatalog.afterLockOrInstallForNamespace(
@@ -381,28 +554,59 @@ public fun verifyReadOnlySqlRole(
             requestedRoles = setOf(roleName),
             includeDefaultReaderIfPresent = true,
         )
-        val acceptedExtras = requireCoreSchema(
-            connection = jdbc,
-            catalog = catalog,
-            mode = SchemaValidationMode.RUNTIME_SUBSET,
-            aclProjection = acl,
-            customReadOnlyRole = roleName,
-        )
-        val report = SchemaReaderPrivileges.verify(acl, customReadOnlyRole = roleName)
-        val closureDifferences = SchemaWriterPrivileges.verifyAclClosure(
-            projection = acl,
-            writerRoleName = acl.currentUserName,
-            customReadOnlyRole = roleName,
-            readerClosureMode = ReaderClosureMode.STRICT_WHITELIST,
-        )
-        val extraAclDifferences = SchemaWriterPrivileges.verifyExtraObjectPrivileges(
-            projection = acl,
-            acceptedExtras = acceptedExtras,
-            writerRoleName = acl.currentUserName,
-            customReadOnlyRole = roleName,
-        )
-        check(report.isValid && closureDifferences.isEmpty() && extraAclDifferences.isEmpty()) {
-            formatReaderDifferences(catalog.schema, report, closureDifferences + extraAclDifferences)
+        when (observeSchemaVersionColumnLayout(jdbc, catalog.namespaceOid)) {
+            SchemaVersionColumnLayout.SemVerFiveColumn -> {
+                check(roleName != acl.currentUserName) {
+                    "Read-only SQL role '$roleName' must be distinct from runtime writer role '${acl.currentUserName}'."
+                }
+                requireRuntimeSchemaVersionWithCatalog(
+                    connection = jdbc,
+                    projection = catalog.requireProjection(),
+                    expectedDatabase = database.config.database,
+                    spec = versionSpec,
+                    aclProjection = acl,
+                    verifyAcl = true,
+                    writerRoleName = acl.currentUserName,
+                    customReadOnlyRole = roleName,
+                )
+                val acceptedExtras = requireCoreSchemaBody(
+                    connection = jdbc,
+                    catalog = catalog,
+                    mode = SchemaValidationMode.RUNTIME_SUBSET,
+                    aclProjection = acl,
+                    customReadOnlyRole = roleName,
+                )
+                verifyNoV24TransitionLeftoversInRuntimeSubset(jdbc, catalog.schema, catalog.namespaceOid)
+                val report = SchemaReaderPrivileges.verify(acl, customReadOnlyRole = roleName)
+                val closureDifferences = SchemaWriterPrivileges.verifyAclClosure(
+                    projection = acl,
+                    writerRoleName = acl.currentUserName,
+                    customReadOnlyRole = roleName,
+                    readerClosureMode = ReaderClosureMode.STRICT_WHITELIST,
+                )
+                val extraAclDifferences = SchemaWriterPrivileges.verifyExtraObjectPrivileges(
+                    projection = acl,
+                    acceptedExtras = acceptedExtras,
+                    writerRoleName = acl.currentUserName,
+                    customReadOnlyRole = roleName,
+                )
+                check(report.isValid && closureDifferences.isEmpty() && extraAclDifferences.isEmpty()) {
+                    formatReaderDifferences(catalog.schema, report, closureDifferences + extraAclDifferences)
+                }
+            }
+            SchemaVersionColumnLayout.LegacyTwoColumn -> {
+                verifyReadOnlySqlRoleInTransitionL(
+                    connection = jdbc,
+                    catalog = catalog,
+                    acl = acl,
+                    expectedDatabase = database.config.database,
+                    spec = versionSpec,
+                    roleName = roleName,
+                )
+            }
+            SchemaVersionColumnLayout.Unknown -> error(
+                "Read-only SQL privilege verification failed: unrecognized schema_version layout in '${catalog.schema}'.",
+            )
         }
     }
 }
@@ -434,144 +638,6 @@ private fun validateMigrateRoles(
     return Triple(resolvedAppRole, resolvedRoRole, requestedRoles)
 }
 
-private fun runOnlineVerifyOnlyExact(
-    database: PostgresDatabase,
-    resolvedAppRole: String?,
-    resolvedRoRole: String?,
-    requestedRoles: Set<String>,
-) {
-    val budgetDeadline = TimeSource.Monotonic.markNow() + MigrateStatementBudgetSeconds.seconds
-    runBlocking {
-        database.withCancelableConnection(
-            prepare = { jdbc ->
-                val originalAutoCommit = jdbc.autoCommit
-                var sessionLockNamespaceOid: Long? = null
-                var primaryError: Throwable? = null
-                try {
-                    jdbc.autoCommit = false
-
-                    // Pre-resolve trusted database/schema and reject empty schemas immediately.
-                    jdbc.createStatement().use { stmt ->
-                        stmt.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
-                        stmt.execute("SET LOCAL lock_timeout = '${MigrateLockTimeoutSeconds}s'")
-                    }
-                    applyRemainingBudget(jdbc, budgetDeadline)
-                    val target = preResolveTrustedSchemaTarget(
-                        connection = jdbc,
-                        expectedDatabase = database.config.database,
-                        targetSchema = database.config.schema,
-                        requireSchemaVersion = true,
-                    )
-                    jdbc.commit()
-
-                    val quotedSchema = quotePostgresIdentifier(target.schemaName)
-
-                    // Segment 1: acquire session-scoped two-int4 advisory lock (excluding concurrent
-                    // maintenance across both segments) + short AX lock on schema_version to verify
-                    // Exact structure and ACLs, then commit to release AX before the parity scan.
-                    jdbc.createStatement().use { stmt ->
-                        stmt.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                        stmt.execute("SET LOCAL lock_timeout = '${MigrateLockTimeoutSeconds}s'")
-                    }
-                    applyRemainingBudget(jdbc, budgetDeadline)
-                    acquireSchemaInitSessionLock(jdbc, target.namespaceOid)
-                    sessionLockNamespaceOid = target.namespaceOid
-                    applyRemainingBudget(jdbc, budgetDeadline)
-
-                    jdbc.createStatement().use { stmt ->
-                        stmt.execute("LOCK TABLE $quotedSchema.schema_version IN ACCESS EXCLUSIVE MODE")
-                    }
-                    applyRemainingBudget(jdbc, budgetDeadline)
-                    reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = true)
-
-                    val postLockCatalog = PostgresSchemaCatalog.afterLockOrInstallForNamespace(
-                        connection = jdbc,
-                        namespaceOid = target.namespaceOid,
-                        schema = target.schemaName,
-                    )
-                    postLockCatalog.rejectLegacySessions()
-                    val version = readSchemaVersionNumber(jdbc, postLockCatalog)
-                    check(version == PostgresSchemaVersion) {
-                        "Verify-only exact check requires PostgreSQL schema v$PostgresSchemaVersion on " +
-                            "'${postLockCatalog.schema}' (actual=v$version)."
-                    }
-                    val postLockAcl = postLockCatalog.rereadAclProjection(
-                        connection = jdbc,
-                        requestedRoles = requestedRoles,
-                        includeDefaultReaderIfPresent = true,
-                    )
-                    requireCoreSchema(
-                        connection = jdbc,
-                        catalog = postLockCatalog,
-                        mode = SchemaValidationMode.EXACT,
-                        aclProjection = postLockAcl,
-                        customReadOnlyRole = resolvedRoRole,
-                    )
-                    verifyMigrationPrivileges(postLockAcl, resolvedAppRole, resolvedRoRole)
-                    jdbc.commit()
-
-                    // Segment 2: release AX already completed; open a separate RR READ ONLY snapshot
-                    // (locking schema_version ACCESS SHARE before snapshot) while still holding the
-                    // session advisory lock to exclude parallel maintenance during the parity scan.
-                    jdbc.createStatement().use { stmt ->
-                        stmt.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                        stmt.execute("SET LOCAL lock_timeout = '${MigrateLockTimeoutSeconds}s'")
-                    }
-                    applyRemainingBudget(jdbc, budgetDeadline)
-                    jdbc.createStatement().use { stmt ->
-                        stmt.execute("LOCK TABLE $quotedSchema.schema_version IN ACCESS SHARE MODE")
-                    }
-                    reverifyTrustedSchemaTargetAfterLock(jdbc, target, requireSchemaVersion = true)
-                    requireSchemaVersionRow(jdbc, postLockCatalog)
-                    verifyCatalogBackfillParity(jdbc, postLockCatalog)
-                    jdbc.commit()
-                } catch (error: Throwable) {
-                    primaryError = error
-                    runCatching {
-                        if (!jdbc.isClosed && !jdbc.autoCommit) jdbc.rollback()
-                    }.onFailure { rollbackError ->
-                        if (rollbackError !== error) error.addSuppressed(rollbackError)
-                    }
-                    throw error
-                } finally {
-                    val lockedNs = sessionLockNamespaceOid
-                    if (lockedNs != null && !jdbc.isClosed) {
-                        try {
-                            releaseSchemaInitSessionLock(jdbc, lockedNs)
-                            if (!jdbc.autoCommit) jdbc.commit()
-                        } catch (unlockError: Throwable) {
-                            runCatching {
-                                if (!jdbc.isClosed && !jdbc.autoCommit) jdbc.rollback()
-                            }.onFailure { rbError ->
-                                if (rbError !== unlockError) unlockError.addSuppressed(rbError)
-                            }
-                            val primary = primaryError
-                            if (primary != null) {
-                                if (unlockError !== primary) primary.addSuppressed(unlockError)
-                            } else {
-                                throw unlockError
-                            }
-                        }
-                    }
-                    if (!jdbc.isClosed) {
-                        try {
-                            jdbc.autoCommit = originalAutoCommit
-                        } catch (restoreError: Throwable) {
-                            val primary = primaryError
-                            if (primary != null) {
-                                if (restoreError !== primary) primary.addSuppressed(restoreError)
-                            } else {
-                                throw restoreError
-                            }
-                        }
-                    }
-                }
-            },
-            afterPrepare = { _, _ -> Unit },
-        )
-    }
-}
-
 private fun applyRemainingBudget(jdbc: Connection, deadline: TimeSource.Monotonic.ValueTimeMark) {
     val remainingMs = (-deadline.elapsedNow()).inWholeMilliseconds
     check(remainingMs > 0L) {
@@ -587,6 +653,7 @@ private fun preResolveTrustedSchemaTarget(
     expectedDatabase: String,
     targetSchema: String?,
     requireSchemaVersion: Boolean,
+    versionSpec: KodexPersistenceVersionSpec,
 ): TrustedSchemaTarget {
     val requested = targetSchema?.takeIf(String::isNotBlank)
         ?: connection.schema?.takeIf(String::isNotBlank)
@@ -623,12 +690,12 @@ private fun preResolveTrustedSchemaTarget(
             }
         }
         check(connection.isTrustedSchemaNamespace(namespaceOid, schemaName)) {
-            "Untrusted PostgreSQL schema '$schemaName' (oid=$namespaceOid)."
+            "PostgreSQL schema '$schemaName' (oid=$namespaceOid) is not a trusted namespace."
         }
 
         val schemaVersionOid = connection.prepareStatement(
             """
-            SELECT oid, relkind::pg_catalog.text
+            SELECT oid, relkind::pg_catalog.text, relpersistence::pg_catalog.text
             FROM pg_catalog.pg_class
             WHERE relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
               AND relname OPERATOR(pg_catalog.=) 'schema_version'
@@ -641,8 +708,10 @@ private fun preResolveTrustedSchemaTarget(
                 } else {
                     val oid = rs.getLong(1)
                     val kind = rs.getString(2)
-                    check(kind == "r") {
-                        "PostgreSQL relation '$schemaName.schema_version' must be an ordinary table (actual relkind='$kind')."
+                    val persistence = rs.getString(3)
+                    check(kind == "r" && persistence == "p") {
+                        "PostgreSQL relation '$schemaName.schema_version' must be an ordinary permanent table " +
+                            "(actual relkind='$kind', relpersistence='$persistence')."
                     }
                     oid
                 }
@@ -650,7 +719,8 @@ private fun preResolveTrustedSchemaTarget(
         }
         if (requireSchemaVersion) {
             check(schemaVersionOid != null) {
-                "Expected PostgreSQL schema v$PostgresSchemaVersion. Table '$schemaName.schema_version' is missing."
+                "PostgreSQL schema '$schemaName' is missing ordinary permanent table 'schema_version' " +
+                    "(expected=${versionSpec.schemaVersion.canonical}, app=${versionSpec.applicationVersion.canonical})."
             }
         }
 
@@ -692,7 +762,8 @@ private fun reverifyTrustedSchemaTargetAfterLock(
                 FROM pg_catalog.pg_class
                 WHERE relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
                   AND relname OPERATOR(pg_catalog.=) 'schema_version'
-                  AND relkind OPERATOR(pg_catalog.=) 'r'
+                  AND relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
+                  AND relpersistence OPERATOR(pg_catalog.=) 'p'::pg_catalog."char"
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setLong(1, target.namespaceOid)
@@ -705,20 +776,42 @@ private fun reverifyTrustedSchemaTargetAfterLock(
     }
 }
 
-private fun rejectLeftoverSchemaObjectsBeforeFreshInit(
+/**
+ * Rejects leftover `0.24.0` rolling-transition artifacts (`<schema>_v24_app`, `<schema>_v24_ro`,
+ * `kodex_v24_*` relations/functions/triggers/constraints, and `kodex_expand_*` constraints) in
+ * finalized `F` state while allowing future RMF38 `RUNTIME_SUBSET` Rule #4 `kodex_expand_*`
+ * triggers/functions that already passed [evaluateManagedSchema] + [SchemaWriterPrivileges.verifyExtraObjectPrivileges].
+ */
+private fun verifyNoV24TransitionLeftoversInRuntimeSubset(
     connection: Connection,
+    physicalSchema: String,
     namespaceOid: Long,
-    schemaName: String,
 ) {
+    val appSchema = logicalAppSchemaName(physicalSchema)
+    val roSchema = logicalReadOnlySchemaName(physicalSchema)
     val leftovers = connection.withBuiltinSearchPath {
-        buildList {
+        buildList<String> {
             connection.prepareStatement(
                 """
-                SELECT relkind::pg_catalog.text, relname
-                FROM pg_catalog.pg_class
-                WHERE relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
-                  AND relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'c', 'i', 'I')
-                ORDER BY relkind, relname
+                SELECT n.nspname::pg_catalog.text
+                FROM pg_catalog.pg_namespace n
+                WHERE n.nspname IN (?, ?)
+                ORDER BY n.nspname
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.setString(1, appSchema)
+                stmt.setString(2, roSchema)
+                stmt.executeQuery().use { rs ->
+                    while (rs.next()) add("schema:${rs.getString(1)}")
+                }
+            }
+            connection.prepareStatement(
+                """
+                SELECT c.relkind::pg_catalog.text, c.relname::pg_catalog.text
+                FROM pg_catalog.pg_class c
+                WHERE c.relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+                  AND pg_catalog.starts_with(c.relname::pg_catalog.text, 'kodex_v24_')
+                ORDER BY c.relname
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setLong(1, namespaceOid)
@@ -728,10 +821,11 @@ private fun rejectLeftoverSchemaObjectsBeforeFreshInit(
             }
             connection.prepareStatement(
                 """
-                SELECT proname || '(' || pg_catalog.pg_get_function_identity_arguments(oid) || ')'
-                FROM pg_catalog.pg_proc
-                WHERE pronamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
-                ORDER BY proname, oid
+                SELECT p.proname::pg_catalog.text
+                FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+                  AND pg_catalog.starts_with(p.proname::pg_catalog.text, 'kodex_v24_')
+                ORDER BY p.proname
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setLong(1, namespaceOid)
@@ -741,180 +835,132 @@ private fun rejectLeftoverSchemaObjectsBeforeFreshInit(
             }
             connection.prepareStatement(
                 """
-                SELECT typtype::pg_catalog.text, typname
-                FROM pg_catalog.pg_type
-                WHERE typnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
-                ORDER BY typtype, typname, oid
+                SELECT c.relname::pg_catalog.text, t.tgname::pg_catalog.text
+                FROM pg_catalog.pg_trigger t
+                JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+                WHERE c.relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+                  AND NOT t.tgisinternal
+                  AND pg_catalog.starts_with(t.tgname::pg_catalog.text, 'kodex_v24_')
+                ORDER BY c.relname, t.tgname
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setLong(1, namespaceOid)
                 stmt.executeQuery().use { rs ->
-                    while (rs.next()) add("type(${rs.getString(1)}):${rs.getString(2)}")
+                    while (rs.next()) add("trigger:${rs.getString(1)}.${rs.getString(2)}")
                 }
             }
             connection.prepareStatement(
                 """
-                WITH target AS (SELECT ?::pg_catalog.oid AS oid)
-                SELECT 'operator'::pg_catalog.text AS kind, o.oprname::pg_catalog.text AS name
-                FROM pg_catalog.pg_operator o, target WHERE o.oprnamespace = target.oid
-                UNION ALL
-                SELECT 'collation', co.collname::pg_catalog.text
-                FROM pg_catalog.pg_collation co, target WHERE co.collnamespace = target.oid
-                UNION ALL
-                SELECT 'opclass', oc.opcname::pg_catalog.text
-                FROM pg_catalog.pg_opclass oc, target WHERE oc.opcnamespace = target.oid
-                UNION ALL
-                SELECT 'opfamily', ofm.opfname::pg_catalog.text
-                FROM pg_catalog.pg_opfamily ofm, target WHERE ofm.opfnamespace = target.oid
-                UNION ALL
-                SELECT 'conversion', cv.conname::pg_catalog.text
-                FROM pg_catalog.pg_conversion cv, target WHERE cv.connamespace = target.oid
-                UNION ALL
-                SELECT 'statistic_ext', st.stxname::pg_catalog.text
-                FROM pg_catalog.pg_statistic_ext st, target WHERE st.stxnamespace = target.oid
-                UNION ALL
-                SELECT 'ts_config', tc.cfgname::pg_catalog.text
-                FROM pg_catalog.pg_ts_config tc, target WHERE tc.cfgnamespace = target.oid
-                UNION ALL
-                SELECT 'ts_dict', td.dictname::pg_catalog.text
-                FROM pg_catalog.pg_ts_dict td, target WHERE td.dictnamespace = target.oid
-                UNION ALL
-                SELECT 'ts_parser', tp.prsname::pg_catalog.text
-                FROM pg_catalog.pg_ts_parser tp, target WHERE tp.prsnamespace = target.oid
-                UNION ALL
-                SELECT 'ts_template', tt.tmplname::pg_catalog.text
-                FROM pg_catalog.pg_ts_template tt, target WHERE tt.tmplnamespace = target.oid
-                ORDER BY kind, name
+                SELECT c.relname::pg_catalog.text, k.conname::pg_catalog.text
+                FROM pg_catalog.pg_constraint k
+                JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+                WHERE c.relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+                  AND (pg_catalog.starts_with(k.conname::pg_catalog.text, 'kodex_v24_')
+                       OR pg_catalog.starts_with(k.conname::pg_catalog.text, 'kodex_expand_'))
+                ORDER BY c.relname, k.conname
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.setLong(1, namespaceOid)
                 stmt.executeQuery().use { rs ->
-                    while (rs.next()) add("${rs.getString(1)}:${rs.getString(2)}")
+                    while (rs.next()) add("constraint:${rs.getString(1)}.${rs.getString(2)}")
                 }
             }
         }
     }
     check(leftovers.isEmpty()) {
-        val preview = leftovers.take(20).joinToString(", ")
-        val suffix = if (leftovers.size > 20) ", ... (+${leftovers.size - 20} more)" else ""
-        "Cannot initialize fresh PostgreSQL schema '$schemaName': target schema contains leftover objects ($preview$suffix)."
+        "Final PostgreSQL schema '$physicalSchema' contains leftover rolling-migration objects: $leftovers."
     }
 }
 
-private fun managedExistingRelations(catalog: PostgresSchemaCatalog): List<String> =
-    (CoreRelations + RetiredTables).filter(catalog::hasRelation)
-
-private fun acquireSchemaInitXactLock(connection: Connection, namespaceOid: Long) {
-    connection.prepareStatement(
-        "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(?), ?::pg_catalog.oid::pg_catalog.int4)",
-    ).use { stmt ->
-        stmt.setString(1, SchemaInitLockNamespace)
-        stmt.setLong(2, namespaceOid)
-        stmt.execute()
-    }
-}
-
-private fun acquireSchemaInitSessionLock(connection: Connection, namespaceOid: Long) {
-    connection.prepareStatement(
-        "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtext(?), ?::pg_catalog.oid::pg_catalog.int4)",
-    ).use { stmt ->
-        stmt.setString(1, SchemaInitLockNamespace)
-        stmt.setLong(2, namespaceOid)
-        stmt.execute()
-    }
-}
-
-private fun releaseSchemaInitSessionLock(connection: Connection, namespaceOid: Long) {
-    connection.prepareStatement(
-        "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtext(?), ?::pg_catalog.oid::pg_catalog.int4)",
-    ).use { stmt ->
-        stmt.setString(1, SchemaInitLockNamespace)
-        stmt.setLong(2, namespaceOid)
-        stmt.executeQuery().use { rs ->
-            check(rs.next() && rs.getBoolean(1)) {
-                "Expected active session advisory lock for PostgreSQL namespace OID $namespaceOid on unlock."
-            }
+/**
+ * Inspects the target namespace strictly by OID for any object colliding with the union of current
+ * and historical managed, retired, legacy sessions/ACP, scheduler, directory, and special Kodex
+ * objects (relations, views, sequences, indexes, function overloads, and non-relation types).
+ * Unrelated third-party objects in the same schema are never flagged.
+ */
+private fun findManagedVacuumConflicts(
+    connection: Connection,
+    catalog: PostgresSchemaCatalog,
+): List<String> = buildList {
+    val seenRelations = HashSet<String>()
+    for (name in VacuumCheckedRelations.sorted()) {
+        val relation = catalog.catalogRelations.relations[name]
+        if (relation != null && seenRelations.add(name)) {
+            add("relation(${relation.kind}):$name")
         }
     }
-}
-
-private fun readSchemaVersionNumber(connection: Connection, catalog: PostgresSchemaCatalog): Int {
-    check(catalog.relation("schema_version")?.kind == "r") {
-        "PostgreSQL schema '${catalog.schema}' is missing table 'schema_version'."
-    }
-    val s = quotePostgresIdentifier(catalog.schema)
-    return catalog.withBuiltinSearchPath(connection) {
-        connection.createStatement().use { stmt ->
-            stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
-                check(rs.next() && rs.getBoolean(1)) {
-                    "Expected a single singleton=true row in '$s.schema_version'."
-                }
-                val version = rs.getInt(2)
-                check(!rs.next()) { "Expected a single row in '$s.schema_version'." }
-                version
-            }
+    for (name in VacuumCheckedRelations.sorted()) {
+        if (name !in seenRelations && name in catalog.catalogRelations.sequences) {
+            add("sequence:$name")
         }
     }
-}
 
-private fun requireSchemaVersionRow(connection: Connection, catalog: PostgresSchemaCatalog) {
-    check(catalog.relation("schema_version")?.kind == "r") {
-        "Expected PostgreSQL schema v$PostgresSchemaVersion. Table '${catalog.schema}.schema_version' is missing."
-    }
-    val s = quotePostgresIdentifier(catalog.schema)
     catalog.withBuiltinSearchPath(connection) {
-        connection.createStatement().use { stmt ->
-            stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
-                check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == PostgresSchemaVersion && !rs.next()) {
-                    "Expected PostgreSQL schema v$PostgresSchemaVersion. Apply the offline migrations sequentially " +
-                        "through v29 -> v30 (UUID identity) -> v31 (revert clock) -> " +
-                        "v$PredecessorSchemaVersion (email verification) -> v$PostgresSchemaVersion " +
-                        "(binding generation & manual compact receipts) before startup."
-                }
-            }
-        }
-    }
-}
-
-// Keep the validation gate read-only. Only fresh migration installs the optional owner-managed index;
-// a split-role deployment can install it as owner separately and grant SELECT only to the backend writer.
-private fun installSubagentDirectory(connection: Connection, catalog: PostgresSchemaCatalog) {
-    if (connection.autoCommit || connection.isReadOnly ||
-        connection.transactionIsolation != Connection.TRANSACTION_READ_COMMITTED
-    ) return
-    val s = quotePostgresIdentifier(catalog.schema)
-    val owner = catalog.withBuiltinSearchPath(connection) {
         connection.prepareStatement(
             """
-            SELECT pg_catalog.has_schema_privilege(?::pg_catalog.oid, 'CREATE')
-               AND pg_catalog.has_language_privilege('plpgsql', 'USAGE')
-               AND count(*) = 2
-               AND bool_and(pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE'))
-            FROM pg_catalog.pg_class c
-            WHERE c.relnamespace = ?::pg_catalog.oid
-              AND c.relname IN ('agents', 'agent_commits')
-              AND c.relkind = 'r'
+            SELECT c.relname::pg_catalog.text
+            FROM pg_catalog.pg_class AS c
+            WHERE c.relnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+              AND c.relkind IN ('i'::pg_catalog."char", 'I'::pg_catalog."char")
+            ORDER BY c.relname::pg_catalog.text
             """.trimIndent(),
-        ).use { statement ->
-            statement.setLong(1, catalog.namespaceOid)
-            statement.setLong(2, catalog.namespaceOid)
-            statement.executeQuery().use { it.next() && it.getBoolean(1) }
+        ).use { stmt ->
+            stmt.setLong(1, catalog.namespaceOid)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val indexName = rs.getString(1)
+                    if (indexName in VacuumCheckedIndexes) {
+                        add("index:$indexName")
+                    }
+                }
+            }
         }
-    }
-    if (!owner) return
-    connection.createStatement().use { statement ->
-        statement.execute("LOCK TABLE $s.agents, $s.agent_commits IN SHARE ROW EXCLUSIVE MODE")
-    }
-    // Another starting migration may have installed the directory while we waited.
-    if (PostgresSchemaCatalog.fromRelations(catalog.rereadRelations(connection)).hasRelation(SubagentDirectory)) return
-    catalog.withTrustedSearchPath(connection) {
-        connection.createStatement().use { statement ->
-            statement.execute(resource("subagent-directory"))
+
+        connection.prepareStatement(
+            """
+            SELECT p.proname::pg_catalog.text,
+                   pg_catalog.pg_get_function_identity_arguments(p.oid)::pg_catalog.text
+            FROM pg_catalog.pg_proc AS p
+            WHERE p.pronamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+            ORDER BY p.proname::pg_catalog.text, p.oid
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, catalog.namespaceOid)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val functionName = rs.getString(1)
+                    if (functionName in VacuumCheckedFunctions) {
+                        val identityArgs = rs.getString(2).orEmpty()
+                        add("function:$functionName($identityArgs)")
+                    }
+                }
+            }
+        }
+
+        connection.prepareStatement(
+            """
+            SELECT t.typname::pg_catalog.text, t.typtype::pg_catalog.text
+            FROM pg_catalog.pg_type AS t
+            WHERE t.typnamespace OPERATOR(pg_catalog.=) ?::pg_catalog.oid
+              AND t.typrelid OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND t.typelem OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+            ORDER BY t.typname::pg_catalog.text
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, catalog.namespaceOid)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val typeName = rs.getString(1)
+                    if (typeName in VacuumCheckedTypes) {
+                        add("type(${rs.getString(2)}):$typeName")
+                    }
+                }
+            }
         }
     }
 }
 
-private fun requireCoreSchema(
+private fun requireCoreSchemaBody(
     connection: Connection,
     catalog: PostgresSchemaCatalog,
     mode: SchemaValidationMode,
@@ -922,17 +968,16 @@ private fun requireCoreSchema(
     customReadOnlyRole: String?,
 ): AcceptedRuntimeSubsetExtras {
     catalog.rejectLegacySessions()
-    requireSchemaVersionRow(connection, catalog)
-
-    // Continue enforcing cloud-v29-isolation.sql (9-policy closure and 3 historical function hashes)
-    // strictly inside the trusted target-first search_path with try/finally restore.
-    catalog.withTrustedSearchPath(connection) {
-        connection.createStatement().use { stmt ->
-            stmt.execute(resource("cloud-v29-isolation"))
-        }
+    check(connection.isTrustedSchemaNamespace(catalog.namespaceOid, catalog.schema)) {
+        "PostgreSQL schema '${catalog.schema}' (oid=${catalog.namespaceOid}) is not a trusted namespace."
     }
 
-    // Unified required-contract check first; only remaining unmatched objects are evaluated by mode.
+    // Both cloud-v29-verify.sql and frozen cloud-v29-isolation.sql are retired from runtime startup
+    // execution under RL33 §8 (because agent_history_position(integer, bigint) now excludes all
+    // CompactionPoint rows): trusted namespace, all 35 managed tables, 2 views, closed 9-policy
+    // RLS closure, all 13 managed functions, and the ACL matrix are enforced declaratively via
+    // isTrustedSchemaNamespace + evaluateManagedSchema + SchemaWriterPrivileges.
+    // Do not filter or suppress Pending* expectations; every unresolved or drifted item must fail explicitly.
     val evaluation = evaluateManagedSchema(
         projection = catalog.requireProjection(),
         retiredRelations = AllRetiredRelations,
@@ -969,6 +1014,22 @@ private fun requireSingletonDataRows(connection: Connection, catalog: PostgresSc
             }
         }
     }
+}
+
+private fun verifySchemaVersionPrivileges(
+    acl: SchemaAclProjection,
+    resolvedAppRole: String?,
+    resolvedRoRole: String?,
+) {
+    val writerRole = resolvedAppRole ?: acl.currentUserName
+    val migrationRole = acl.currentUserName.takeIf { resolvedAppRole != null && it != resolvedAppRole }
+    val versionAclReport = SchemaWriterPrivileges.verifySchemaVersionPrivileges(
+        projection = acl,
+        writerRoleName = writerRole,
+        customReadOnlyRole = resolvedRoRole,
+        migrationRoleName = migrationRole,
+    )
+    check(versionAclReport.isValid) { versionAclReport.formatSummary(acl.schema.schemaName) }
 }
 
 private fun verifyStartupPrivileges(
@@ -1008,41 +1069,6 @@ private fun verifyMigrationPrivileges(
         readerClosureMode = ReaderClosureMode.STRICT_WHITELIST,
     )
     check(fullReport.isValid) { formatAclMatrixDifferences(acl.schema.schemaName, fullReport) }
-}
-
-private fun verifyCatalogBackfillParity(jdbc: Connection, catalog: PostgresSchemaCatalog) {
-    val s = quotePostgresIdentifier(catalog.schema)
-    catalog.withBuiltinSearchPath(jdbc) {
-        jdbc.createStatement().use { stmt ->
-            val mismatch = stmt.executeQuery(
-                """
-                SELECT count(*) FROM $s.agents a
-                WHERE (a.parent_agent_id IS NULL AND a.catalog_frontier IS DISTINCT FROM $s.agent_history_frontier(a.agent_id))
-                   OR (a.parent_agent_id IS NOT NULL AND a.catalog_frontier IS NOT NULL)
-                """.trimIndent(),
-            ).use { rs -> rs.next(); rs.getLong(1) }
-            check(mismatch == 0L) { "Catalog frontier mismatch detected on '$s.agents' (count=$mismatch)." }
-            val badUsers = stmt.executeQuery(
-                """
-                SELECT count(*) FROM $s.users u
-                WHERE (
-                    SELECT count(*) FROM $s.catalog_owner_revision r
-                    WHERE r.tenant_id = u.tenant_id AND r.owner_user_id = u.user_id
-                ) <> 32
-                """.trimIndent(),
-            ).use { rs -> rs.next(); rs.getLong(1) }
-            check(badUsers == 0L) { "Users missing 32 catalog_owner_revision slots on '$s' (count=$badUsers)." }
-            val orphanSlots = stmt.executeQuery(
-                """
-                SELECT count(*) FROM $s.catalog_owner_revision r
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM $s.users u WHERE u.tenant_id = r.tenant_id AND u.user_id = r.owner_user_id
-                )
-                """.trimIndent(),
-            ).use { rs -> rs.next(); rs.getLong(1) }
-            check(orphanSlots == 0L) { "Orphan catalog_owner_revision rows detected on '$s' (count=$orphanSlots)." }
-        }
-    }
 }
 
 private fun formatDifference(diff: SchemaDifference): String =

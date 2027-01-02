@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.env.protocol
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
 import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
 import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
 import kotlin.io.encoding.Base64
@@ -289,8 +290,10 @@ public sealed interface AcpLocalStageOutcome {
     public data class Staged(
         override val stageId: String,
         public val lineBytes: Int,
+        public val step: AcpWriteStep,
     ) : AcpLocalStageOutcome {
         init {
+            require(step.kind != AcpWriteKind.Configure)
             require(stageId.isNotBlank()) { "stageId must not be blank." }
             require(lineBytes in 1..AcpStreamMaxLineBytes) {
                 "lineBytes=$lineBytes must be within 1..$AcpStreamMaxLineBytes."
@@ -367,24 +370,24 @@ public enum class AcpLocalCancelStatus {
     Stale,
 }
 
-/** Validates the small wire authorization metadata sent only after PG commits [AcpPromptCommit]. */
+/** The last writer compares the original stage, connection, step and bytes before consuming it. */
 @Serializable
 public data class AcpLocalPromptAuthorization(
     public val binding: AcpCallBinding,
     public val stageId: String,
-    public val commit: AcpPromptCommit,
-    public val writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-    public val isCompact: Boolean = false,
+    public val step: AcpWriteStep,
+    public val writeTimeoutMs: Long,
 ) {
     init {
         require(stageId.isNotBlank()) { "stageId must not be blank." }
+        require(step.kind != AcpWriteKind.Configure && step.matchesPurpose(binding.call.pin))
         require(writeTimeoutMs in 1L..MaxAcpLocalOperationTimeoutMillis) {
             "writeTimeoutMs=$writeTimeoutMs must be within 1..$MaxAcpLocalOperationTimeoutMillis."
         }
     }
 
     override fun toString(): String =
-        "AcpLocalPromptAuthorization(binding=$binding, stageId=$stageId, commitIndex=${commit.commitIndex}, isCompact=$isCompact)"
+        "AcpLocalPromptAuthorization(binding=$binding, stageId=$stageId, step=${step.index}, kind=${step.kind})"
 }
 
 /** Result of one independent, short-lived, credential-free Daemon ACP config probe. */

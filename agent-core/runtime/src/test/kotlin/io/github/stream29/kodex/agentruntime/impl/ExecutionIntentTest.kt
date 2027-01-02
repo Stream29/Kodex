@@ -36,6 +36,31 @@ import kotlinx.serialization.json.Json
 private val acp = LlmConfig.Acp("client", mapOf("keep" to "x", "change" to "old", "remove" to "y"))
 private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.fresh(acp))
 
+private suspend fun KodexAgentSettings.admitWithStatus(
+    intent: ExecutionConfigurationIntent,
+    resolveResponses: suspend (Recorded<LlmConfig.Responses, FixedLegacyResponses>) -> LlmConfig.Responses? = { recorded ->
+        when (recorded) {
+            is Recorded.Current -> recorded.value
+            is Recorded.Legacy -> null
+        }
+    },
+    resolveGemini: suspend (LlmConfig.Gemini) -> LlmConfig.Gemini? = { it },
+    acpDefaultModel: suspend (clientId: String, environmentId: String) -> String? = { _, _ -> null },
+): Pair<KodexAgentSettings, Boolean> {
+    val admission = ExecutionAdmission(
+        resolveResponses = resolveResponses,
+        resolveGemini = resolveGemini,
+        acpDefaultModel = acpDefaultModel,
+        guardDirectory = { _, target -> target to {} },
+    )
+    val admitted = admission.resolve(this, intent)
+    return try {
+        admitted.settings to admitted.unchanged
+    } finally {
+        admitted.releaseGuard?.invoke()
+    }
+}
+
 private suspend fun KodexAgentSettings.admit(
     intent: ExecutionConfigurationIntent,
     resolveResponses: suspend (Recorded<LlmConfig.Responses, FixedLegacyResponses>) -> LlmConfig.Responses? = { recorded ->
@@ -46,20 +71,12 @@ private suspend fun KodexAgentSettings.admit(
     },
     resolveGemini: suspend (LlmConfig.Gemini) -> LlmConfig.Gemini? = { it },
     acpDefaultModel: suspend (clientId: String, environmentId: String) -> String? = { _, _ -> null },
-): KodexAgentSettings {
-    val admission = ExecutionAdmission(
-        resolveResponses = resolveResponses,
-        resolveGemini = resolveGemini,
-        acpDefaultModel = acpDefaultModel,
-        guardDirectory = { _, target -> target to {} },
-    )
-    val admitted = admission.resolve(this, intent)
-    return try {
-        admitted.settings
-    } finally {
-        admitted.releaseGuard?.invoke()
-    }
-}
+): KodexAgentSettings = admitWithStatus(
+    intent = intent,
+    resolveResponses = resolveResponses,
+    resolveGemini = resolveGemini,
+    acpDefaultModel = acpDefaultModel,
+).first
 
 val executionIntentTest by testSuite {
     test("full-config targets enforce provider availability, preserve preferences only on same binding, and keep privateInvalidThrough") {
@@ -71,7 +88,7 @@ val executionIntentTest by testSuite {
                 providerConfig = Recorded.Current(codexBase),
                 reasoningSummary = ReasoningSummary.Concise,
                 include = setOf(ResponseInclude.ReasoningEncryptedContent),
-                parallelToolCalls = true,
+                parallelToolCalls = false,
                 promptCacheKey = "cache-1",
                 installationId = "inst-1",
                 sessionId = "sess-1",
@@ -85,14 +102,18 @@ val executionIntentTest by testSuite {
         assertEquals(Recorded.Current(tunedConfig), tunedRunner.providerConfig)
         assertEquals(ReasoningSummary.Concise, tunedRunner.reasoningSummary)
         assertEquals(setOf(ResponseInclude.ReasoningEncryptedContent), tunedRunner.include)
-        assertTrue(tunedRunner.parallelToolCalls)
+        assertFalse(tunedRunner.parallelToolCalls)
         assertEquals("cache-1", tunedRunner.promptCacheKey)
         assertNull(tunedRunner.installationId)
         assertNull(tunedRunner.sessionId)
 
         val sameCwdTuned = withPrefs.admit(Target(config = tunedConfig)).runner as AgentRunnerSettings.Responses
+        assertFalse(sameCwdTuned.parallelToolCalls)
         assertEquals("inst-1", sameCwdTuned.installationId)
         assertEquals("sess-1", sameCwdTuned.sessionId)
+
+        val workspaceOnly = withPrefs.admit(Workspace(ExecutionWorkspace("child"))).runner as AgentRunnerSettings.Responses
+        assertFalse(workspaceOnly.parallelToolCalls)
 
         val deepSeekConfig = LlmConfig.DeepSeek("deepseek", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
         val switched = withPrefs.admit(Target(config = deepSeekConfig))
@@ -100,7 +121,7 @@ val executionIntentTest by testSuite {
         val switchedRunner = switched.runner as AgentRunnerSettings.Responses
         assertEquals(Recorded.Current(deepSeekConfig), switchedRunner.providerConfig)
         assertEquals(emptySet(), switchedRunner.include)
-        assertFalse(switchedRunner.parallelToolCalls)
+        assertTrue(switchedRunner.parallelToolCalls)
         assertNull(switchedRunner.promptCacheKey)
         assertNull(switchedRunner.installationId)
         assertNull(switchedRunner.sessionId)
@@ -112,16 +133,35 @@ val executionIntentTest by testSuite {
             withPrefs.admit(Target(config = deepSeekConfig), resolveResponses = { null })
         }.code)
 
-        val updatedPrefs = withPrefs.admit(
+        val defaultCodex = testSettings.copy(
+            privateInvalidThrough = bound,
+            runner = AgentRunnerSettings.Responses(
+                providerConfig = Recorded.Current(codexBase),
+                promptCacheKey = "cache-1",
+            ),
+        )
+        assertTrue((defaultCodex.runner as AgentRunnerSettings.Responses).parallelToolCalls)
+        val (keepTrue, keepTrueUnchanged) = defaultCodex.admitWithStatus(ResponsesPreferences(parallelToolCalls = null))
+        assertTrue(keepTrueUnchanged)
+        assertTrue((keepTrue.runner as AgentRunnerSettings.Responses).parallelToolCalls)
+        val (disabled, disabledUnchanged) = defaultCodex.admitWithStatus(
             ResponsesPreferences(parallelToolCalls = false, promptCacheKey = PromptCacheKeyChange.Clear),
         )
-        assertEquals(bound, updatedPrefs.privateInvalidThrough)
-        val updatedRunner = updatedPrefs.runner as AgentRunnerSettings.Responses
-        assertFalse(updatedRunner.parallelToolCalls)
-        assertNull(updatedRunner.promptCacheKey)
-        assertEquals(Recorded.Current(codexBase), updatedRunner.providerConfig)
+        assertFalse(disabledUnchanged)
+        assertEquals(bound, disabled.privateInvalidThrough)
+        val disabledRunner = disabled.runner as AgentRunnerSettings.Responses
+        assertFalse(disabledRunner.parallelToolCalls)
+        assertNull(disabledRunner.promptCacheKey)
+        assertEquals(Recorded.Current(codexBase), disabledRunner.providerConfig)
+        val (keepFalse, keepFalseUnchanged) = disabled.admitWithStatus(ResponsesPreferences(parallelToolCalls = null))
+        assertTrue(keepFalseUnchanged)
+        assertFalse((keepFalse.runner as AgentRunnerSettings.Responses).parallelToolCalls)
+        val (reenabled, reenabledUnchanged) = disabled.admitWithStatus(ResponsesPreferences(parallelToolCalls = true))
+        assertFalse(reenabledUnchanged)
+        assertTrue((reenabled.runner as AgentRunnerSettings.Responses).parallelToolCalls)
+        assertEquals(bound, reenabled.privateInvalidThrough)
         assertEquals("INVALID_PAYLOAD", assertFailsWith<RejectedControl> {
-            acpSettings.admit(ResponsesPreferences(parallelToolCalls = true))
+            acpSettings.admit(ResponsesPreferences(parallelToolCalls = false))
         }.code)
     }
 
@@ -130,22 +170,24 @@ val executionIntentTest by testSuite {
         val legacySettings = testSettings.copy(
             runner = AgentRunnerSettings.Responses(Recorded.Legacy(legacy)),
         )
+        assertTrue((legacySettings.runner as AgentRunnerSettings.Responses).parallelToolCalls)
         val resolved = LlmConfig.Codex("legacy-p", OpenAiModelId("legacy-m"), ReasoningEffort.High, ServiceTier.Fast)
-        val updated = legacySettings.admit(
-            ResponsesPreferences(parallelToolCalls = true),
+        val (updated, unchanged) = legacySettings.admitWithStatus(
+            ResponsesPreferences(parallelToolCalls = false),
             resolveResponses = { recorded ->
                 assertEquals(Recorded.Legacy(legacy), recorded)
                 resolved
             },
         )
+        assertFalse(unchanged)
         val runner = updated.runner as AgentRunnerSettings.Responses
         assertEquals(Recorded.Current(resolved), runner.providerConfig)
-        assertTrue(runner.parallelToolCalls)
+        assertFalse(runner.parallelToolCalls)
 
         val wrongTier = resolved.copy(tier = null)
         assertEquals(SwitchLlmRejection.Unsupported.name, assertFailsWith<RejectedControl> {
             legacySettings.admit(
-                ResponsesPreferences(parallelToolCalls = true),
+                ResponsesPreferences(parallelToolCalls = false),
                 resolveResponses = { wrongTier },
             )
         }.code)

@@ -5,10 +5,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailStreamState
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailStreamStep
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailWireInput
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateStreamState
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateStreamStep
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateTargetBinding
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateWireInput
+import io.github.stream29.kodex.app.sessioncatalog.contract.reduceAgentDetailWireInput
+import io.github.stream29.kodex.app.sessioncatalog.contract.reduceAgentStateWireInput
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -94,14 +102,71 @@ private class HttpAgentBusinessAdapter(
         return result
     }
 
-    override fun observeHead(agentId: AgentId): Flow<TimelineHead> =
-        client.snapshots(R.headChanges, P.Agent(agentId), Unit)
+    override fun observeControlsSnapshot(agentId: AgentId): Flow<AgentDetailFrame> = flow {
+        var state: AgentDetailStreamState = AgentDetailStreamState.AwaitingFirstFrame(observationRoundToken = 0L)
+        client.snapshots(R.controlsSnapshot, P.Agent(agentId), Unit).collect { frame ->
+            state = when (val step = reduceAgentDetailWireInput(state, AgentDetailWireInput.Frame(frame))) {
+                is AgentDetailStreamStep.ReadyEstablished -> step.state
+                is AgentDetailStreamStep.Updated -> step.state
+                is AgentDetailStreamStep.KeepaliveIgnored -> step.state
+                is AgentDetailStreamStep.Closed -> step.state
+                is AgentDetailStreamStep.Rejected -> throw BusinessCallException(
+                    BusinessCallFailure.Unconfirmed,
+                    R.controlsSnapshot.id,
+                    "A52 detail stream frame rejected: ${step.reason}",
+                )
+            }
+            emit(frame)
+        }
+        when (val end = reduceAgentDetailWireInput(state, AgentDetailWireInput.EndOfStream)) {
+            is AgentDetailStreamStep.Closed -> Unit
+            is AgentDetailStreamStep.Rejected -> throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed,
+                R.controlsSnapshot.id,
+                "A52 detail stream ended illegally: ${end.reason}",
+            )
+            else -> throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed,
+                R.controlsSnapshot.id,
+                "Unexpected A52 detail stream end step: $end",
+            )
+        }
+    }
 
-    override fun observeTurnState(agentId: AgentId): Flow<TurnState> =
-        client.snapshots(R.turnState, P.Agent(agentId), Unit)
-
-    override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> =
-        client.snapshots(R.controlsSnapshot, P.Agent(agentId), Unit)
+    override fun observeAgentState(agentId: AgentId): Flow<AgentStateFrame> = flow {
+        var state: AgentStateStreamState = AgentStateStreamState.AwaitingSnapshot(
+            binding = AgentStateTargetBinding(targetAgentId = agentId),
+        )
+        client.snapshots(R.agentState, P.Agent(agentId), Unit).collect { frame ->
+            state = when (val step = reduceAgentStateWireInput(state, AgentStateWireInput.Frame(frame))) {
+                is AgentStateStreamStep.ReadyEstablished -> step.state
+                is AgentStateStreamStep.Updated -> step.state
+                is AgentStateStreamStep.ChildrenInvalidated -> step.state
+                is AgentStateStreamStep.Deleted -> step.state
+                is AgentStateStreamStep.KeepaliveIgnored -> step.state
+                is AgentStateStreamStep.Closed -> step.state
+                is AgentStateStreamStep.Rejected -> throw BusinessCallException(
+                    BusinessCallFailure.Unconfirmed,
+                    R.agentState.id,
+                    "A72 stream frame rejected: ${step.reason}",
+                )
+            }
+            emit(frame)
+        }
+        when (val end = reduceAgentStateWireInput(state, AgentStateWireInput.EndOfStream)) {
+            is AgentStateStreamStep.Closed -> Unit
+            is AgentStateStreamStep.Rejected -> throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed,
+                R.agentState.id,
+                "A72 stream ended illegally: ${end.reason}",
+            )
+            else -> throw BusinessCallException(
+                BusinessCallFailure.Unconfirmed,
+                R.agentState.id,
+                "Unexpected A72 stream end step: $end",
+            )
+        }
+    }
 
     override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         client.snapshots(R.streamingContent, P.Agent(agentId), cursor)

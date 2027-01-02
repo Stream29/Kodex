@@ -104,6 +104,7 @@ for ((target, label) in cliTargets) {
     assembleCliDistribution.configure { argumentProviders.add(targetArguments) }
 }
 
+@CacheableTask
 abstract class GenerateCloudVersionTask : DefaultTask() {
     @get:Input
     abstract val applicationVersion: Property<String>
@@ -113,9 +114,19 @@ abstract class GenerateCloudVersionTask : DefaultTask() {
 
     @TaskAction
     fun writeVersion() {
+        val version = applicationVersion.get()
+        require(version.isNotEmpty() && version.all { it in '\u0021'..'\u007E' }) {
+            "Application version must be a single non-empty printable ASCII token without whitespace or line breaks: '$version'"
+        }
         val rootDir = outputDirectory.get().asFile
-        rootDir.mkdirs()
-        File(rootDir, "kodex-cloud-version.txt").writeText(applicationVersion.get() + "\n")
+        if (rootDir.exists()) {
+            rootDir.listFiles()?.forEach { entry ->
+                check(entry.deleteRecursively()) { "Failed to clean stale version output entry: ${entry.absolutePath}" }
+            }
+        } else {
+            check(rootDir.mkdirs() || rootDir.isDirectory) { "Failed to create version output directory: ${rootDir.absolutePath}" }
+        }
+        File(rootDir, "kodex-cloud-version.txt").writeBytes("$version\n".toByteArray(Charsets.UTF_8))
     }
 }
 
@@ -260,6 +271,9 @@ private class CleanPackagedStaticAssetsAction(
 }
 
 tasks.named<ProcessResources>("processResources") {
+    filesMatching(listOf("kodex-cloud-version.txt", "kodex-postgres-version.txt")) {
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
     doFirst(
         CleanPackagedStaticAssetsAction(
             listOf(
@@ -363,6 +377,9 @@ private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVer
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     filesMatching("META-INF/services/**") {
         duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    }
+    filesMatching(listOf("kodex-cloud-version.txt", "kodex-postgres-version.txt")) {
+        duplicatesStrategy = DuplicatesStrategy.FAIL
     }
     mergeServiceFiles()
     exclude(

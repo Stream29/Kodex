@@ -1,28 +1,28 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
 /**
- * Hand-written expected contract for PostgreSQL code objects managed at schema v32
- * (`Kodex@08adf926642000f63d3fae1442405caf01fac275`).
+ * Hand-written expected contract for PostgreSQL code objects (R5 §2.1 / M4 hard-cut, decoupled from
+ * concrete schema version coordinates per DBXYZ §3 / §6).
  *
  * Scope:
- * - Functions, historical normalized `prosrc` SHA-256 allowlists, and `search_path` config rules.
- * - Triggers (user triggers, optional `subagent_directory` triggers, and FK internal trigger state).
- * - Read-only views (ordered columns, non-updatability, `reloptions`, and definition checks).
- * - Table RLS/FORCE RLS flags, inheritance prohibition, and the closed 9-policy set.
+ * - Functions, historical/extended normalized `prosrc` SHA-256 allowlists, and `search_path` config rules.
+ * - Triggers (user triggers, retired legacy catalog/subagent triggers, and FK internal trigger state).
+ * - Read-only views (ordered columns, non-updatability, `reloptions`, and positive/negative definition checks).
+ * - Table RLS/FORCE RLS flags, inheritance prohibition, retired projection relations, and the closed 9-policy set.
  * - Controlled deparsing `search_path` scope declarations (non-ACL).
  *
  * Explicit exclusions:
  * - Does not declare or duplicate `CatalogProjection`.
  * - Does not declare ACLs, role privileges, `PUBLIC` / `ro_role` / `app_role` grants, or `aclexplode` rules.
- * - Expectations are hand-written from the finalized kanban contract and existing verification criteria,
+ * - Expectations are hand-written from the finalized kanban contracts and delivered fresh-DDL specs,
  *   never parsed or generated from SQL/DDL files.
  * - Pending PG17 runtime observations are represented explicitly rather than guessed or weakened.
  *
  * Source references:
- * - Kanban: `kanban/active/2026-12-28-postgres-schema-validation-and-evolution-model.md` (L18-L35, L62)
- * - Existing criteria: `PostgresSchema.kt`, `PostgresSchemaCatalog.kt`, `cloud-v29-isolation.sql`,
- *   `cloud-v29-verify.sql` (retired from startup once absorbed)
- * - Design ruling: `public-9835-201.txt` (ACL gaps paused separately; non-ACL contracts unaffected)
+ * - PG54 Stage 1: `kanban/done/2026-12-28-postgres-schema-validation-and-evolution-model.md` (L18-L35, L62)
+ * - R5 §2.1 / M4: `kanban/active/2026-12-31-state-driven-agent-projection-and-push-dataflow.md`
+ * - DBXYZ §3 / §6: `kanban/active/2026-12-31-bind-db-schema-version-to-app-semver.md`
+ * - Delivered specs: `#11669:490` (`kodex-fresh-core-code.sql`), `#11591:2887` (`kodex-fresh-projection.sql`)
  */
 internal object SchemaCodeContract {
 
@@ -167,9 +167,7 @@ internal object SchemaCodeContract {
         val ownerExpectation: FunctionOwnerExpectation,
         val proconfigExpectation: ProconfigExpectation,
         val bodyHashPolicy: FunctionBodyHashPolicy,
-        /** True only for optional `subagent_directory` functions. */
         val optional: Boolean = false,
-        val introducedInVersion: Int,
         val sourceNote: String,
     )
 
@@ -287,7 +285,6 @@ internal object SchemaCodeContract {
         val functionName: String,
         val functionIdentityArguments: String,
         val optional: Boolean = false,
-        val introducedInVersion: Int,
         val sourceNote: String,
     ) {
         init {
@@ -383,8 +380,13 @@ internal object SchemaCodeContract {
         val requiredReloptions: Set<String>,
         val definitionExpectation: ViewDefinitionExpectation,
         val deparseScope: DeparseSearchPathScope,
-        val introducedInVersion: Int,
         val sourceNote: String,
+    )
+
+    /** Identifies a retired user trigger that must be absent from the managed schema. */
+    internal data class RetiredTriggerRef(
+        val table: String,
+        val name: String,
     )
 
     /** Table-level RLS, persistence, and inheritance expectations (excluding ACL). */
@@ -530,16 +532,54 @@ internal object SchemaCodeContract {
     )
 
     /**
-     * Required managed functions (15):
+     * Retired legacy projection relations hard-cut under R5 M4 (must be absent from the schema).
+     */
+    internal val RETIRED_PROJECTION_RELATIONS: Set<String> = setOf(
+        "catalog_owner_revision",
+        "subagent_directory",
+    )
+
+    /**
+     * Retired legacy projection function names hard-cut under R5 M4 (all overloads must be absent).
+     */
+    internal val RETIRED_FUNCTION_NAMES: Set<String> = setOf(
+        "bump_catalog_owner_revision",
+        "init_catalog_owner_revision",
+        "record_agent_catalog_change",
+        "record_agent_catalog_delete",
+        "subagent_head",
+        "subagent_membership_changed",
+        "subagent_history_changed",
+    )
+
+    /**
+     * Retired legacy projection triggers hard-cut under R5 M4 (3 catalog revision + 8 subagent_directory).
+     */
+    internal val RETIRED_TRIGGERS: List<RetiredTriggerRef> = listOf(
+        RetiredTriggerRef("users", "users_init_catalog_owner_revision"),
+        RetiredTriggerRef("agents", "agents_catalog_revision_changed"),
+        RetiredTriggerRef("agents", "agents_catalog_revision_deleted"),
+        RetiredTriggerRef("agents", "subagent_added"),
+        RetiredTriggerRef("agents", "subagent_removed"),
+        RetiredTriggerRef("agents", "subagent_moved"),
+        RetiredTriggerRef("agent_commits", "subagent_appended"),
+        RetiredTriggerRef("agent_commits", "subagent_reverted"),
+        RetiredTriggerRef("agent_commits", "subagent_rewritten"),
+        RetiredTriggerRef("agent_commits", "subagent_reassigned"),
+        RetiredTriggerRef("agent_commits", "subagent_history_cleared"),
+    )
+
+    /**
+     * Required managed functions (13):
      * - 3 v18 historical read-only functions (from `cloud-v29-isolation.sql:74-99`)
      * - 4 v29 Agent SQL / validation functions (absorbed from `cloud-v29-verify.sql:58-82`)
-     * - 4 v27 `SECURITY DEFINER` catalog trigger functions (tightened from `PostgresSchema.kt:2241-2252`)
-     * - 1 v22/RS16 provider label trigger function (unpinned body hash per RS16)
-     * - 1 v22/v30 fixed-identity trigger function (tightened from `PostgresSchema.kt:1110-1125`)
-     * - 1 v22 agent ownership trigger function (newly bound; previously unchecked)
-     * - 1 v12 schedule root trigger function (newly bound; dual `proconfig`, unpinned body hash)
+     * - 2 R5 §2.1 `SECURITY DEFINER` projection lane initialization trigger functions (`#11591:2887`)
+     * - 1 RS16 provider label trigger function (unpinned body hash per RS16)
+     * - 1 fixed-identity trigger function (`reject_identity_change`)
+     * - 1 extended agent ownership/identity trigger function (`require_agent_owner`, `#11669:490`)
+     * - 1 schedule root trigger function (`require_schedule_root_agent`, dual `proconfig`, unpinned body hash)
      *
-     * Total required functions: 3 + 4 + 4 + 1 + 1 + 1 + 1 = 15.
+     * Total required functions: 3 + 4 + 2 + 1 + 1 + 1 + 1 = 13.
      */
     internal val REQUIRED_FUNCTIONS: List<FunctionContract> = listOf(
         // --- v18 historical functions (cloud-v29-isolation.sql:74-99) ---
@@ -571,14 +611,9 @@ internal object SchemaCodeContract {
                 allowed = listOf(SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp),
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
-                allowedHexDigests = setOf(
-                    "ead3eaf0cc7fd7bdf53dca1ae7f6667f5da0d72021dc66480c9a68b04d3c26b0",
-                    "41a89af549531f6576dc68387bad3f130fe282e2ba3ab1ce6342869804fad52b",
-                ),
-                note = "Dual hash keeps v0.15.0 upgraded installations compatible (cloud-v29-isolation.sql:71-72, 81-82).",
+                allowedHexDigests = setOf("ceb0a66b3930f34e714f4823b283502e743c158c09c74f2d8cf3e86f8af28bd4"),
             ),
-            introducedInVersion = 18,
-            sourceNote = "cloud-v29-isolation.sql:74-99",
+            sourceNote = "RL33 §8/§9 kodex-fresh-core-code.sql & switch.sql (PG17 pinned SHA-256); replaces pre-RL33 cloud-v29-isolation.sql:74-99",
         ),
         FunctionContract(
             name = "agent_history_frontier",
@@ -608,7 +643,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("681f51427054900dfb59ae687c01b066608e4cbc04065994d65fdd375c2b593c"),
             ),
-            introducedInVersion = 18,
             sourceNote = "cloud-v29-isolation.sql:74-99",
         ),
         FunctionContract(
@@ -639,7 +673,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("1501a866aedcb0471fbcd36a43340b8339f50d52dbe358e118dcb381475540e4"),
             ),
-            introducedInVersion = 18,
             sourceNote = "cloud-v29-isolation.sql:74-99",
         ),
 
@@ -666,7 +699,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("2b77d6c40e149fea0cf8b19826fdbb44db7195978489cf47612f04121ddcf12d"),
             ),
-            introducedInVersion = 29,
             sourceNote = "cloud-v29-verify.sql:58-82 (retired from startup once absorbed)",
         ),
         FunctionContract(
@@ -691,7 +723,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("2d690ef804767fb3d6f6aa40fb15b840354ea1c5f681e2bd41778a5363a2a7aa"),
             ),
-            introducedInVersion = 29,
             sourceNote = "cloud-v29-verify.sql:58-82 (retired from startup once absorbed)",
         ),
         FunctionContract(
@@ -716,7 +747,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("ca0694c81ce0b32881b6dc914ee9bc13daa8af0d78fac4cd1bf8e5ecf3e63251"),
             ),
-            introducedInVersion = 29,
             sourceNote = "cloud-v29-verify.sql:58-82 (retired from startup once absorbed)",
         ),
         FunctionContract(
@@ -741,48 +771,12 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
                 allowedHexDigests = setOf("3d0f24d6df65f60015848fcbf3787f188db3bea443e90c0c444493fc8327f4b4"),
             ),
-            introducedInVersion = 29,
             sourceNote = "cloud-v29-verify.sql:58-82 (retired from startup once absorbed)",
         ),
 
-        // --- v27 private SECURITY DEFINER catalog trigger functions (PostgresSchema.kt:2241-2252) ---
+        // --- R5 §2.1 private SECURITY DEFINER projection lane initialization trigger functions (#11591:2887) ---
         FunctionContract(
-            name = "bump_catalog_owner_revision",
-            identityArguments = "p_tenant_id text, p_owner_user_id text",
-            fullArguments = "p_tenant_id text, p_owner_user_id text",
-            resultSignature = "void",
-            returnType = "void",
-            returnsSet = false,
-            language = "plpgsql",
-            kind = 'f',
-            volatility = 'v',
-            parallel = 'u',
-            securityDefiner = true,
-            leakproof = false,
-            strict = false,
-            requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "catalog_owner_revision",
-                provenanceNote =
-                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
-                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
-                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
-            ),
-            proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
-                allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
-                note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
-            ),
-            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
-                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
-                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
-                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
-                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
-            ),
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
-        ),
-        FunctionContract(
-            name = "init_catalog_owner_revision",
+            name = "init_tenant_projection_lane",
             identityArguments = "",
             fullArguments = "",
             resultSignature = "trigger",
@@ -797,27 +791,26 @@ internal object SchemaCodeContract {
             strict = false,
             requireNullSqlBody = true,
             ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "catalog_owner_revision",
+                coCreatedReferenceRelation = "projection_lane",
                 provenanceNote =
-                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                    "#3788:37013: R5 SECURITY DEFINER projection lane initializer; co-created projection_lane " +
                         "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
                         "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
-                note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
+                note = "kodex-fresh-projection.sql:134 pins SET search_path = pg_catalog, <quoted_schema>, pg_temp.",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
                 "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
                     "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
                     "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
-                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
+                    "SECURITY DEFINER, exact target search_path, trigger binding, per-object owner, and ACL).",
             ),
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
+            sourceNote = "R5 §2.1 (#11591:2887 kodex-fresh-projection.sql:131-155)",
         ),
         FunctionContract(
-            name = "record_agent_catalog_change",
+            name = "init_user_projection_lanes",
             identityArguments = "",
             fullArguments = "",
             resultSignature = "trigger",
@@ -832,62 +825,26 @@ internal object SchemaCodeContract {
             strict = false,
             requireNullSqlBody = true,
             ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "catalog_owner_revision",
+                coCreatedReferenceRelation = "projection_lane",
                 provenanceNote =
-                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
+                    "#3788:37013: R5 SECURITY DEFINER projection lane initializer; co-created projection_lane " +
                         "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
                         "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
             ),
             proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
                 allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
-                note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
+                note = "kodex-fresh-projection.sql:161 pins SET search_path = pg_catalog, <quoted_schema>, pg_temp.",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
                 "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
                     "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
                     "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
-                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
+                    "SECURITY DEFINER, exact target search_path, trigger binding, per-object owner, and ACL).",
             ),
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
-        ),
-        FunctionContract(
-            name = "record_agent_catalog_delete",
-            identityArguments = "",
-            fullArguments = "",
-            resultSignature = "trigger",
-            returnType = "trigger",
-            returnsSet = false,
-            language = "plpgsql",
-            kind = 'f',
-            volatility = 'v',
-            parallel = 'u',
-            securityDefiner = true,
-            leakproof = false,
-            strict = false,
-            requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "catalog_owner_revision",
-                provenanceNote =
-                    "#3788:37013: v27 SECURITY DEFINER catalog revision function; co-created catalog_owner_revision " +
-                        "is provenance diagnostic only (not a startup equality); access, invocation, and grants " +
-                        "checked separately via per-object pg_has_role(roleOid, proowner, 'USAGE').",
-            ),
-            proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
-                allowed = listOf(SearchPathConfigSpec.PgCatalogThenTargetSchemaThenTemp),
-                note = "Tightened from proconfig @> containment (PostgresSchema.kt:2249) to exact single-entry equality.",
-            ),
-            bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
-                "PG54-SIX-27 (#3788:37014:1): body interpolates target schema identifier (%1\$I); " +
-                    "normalized prosrc SHA projection is retained while hash is unpinned by contract " +
-                    "(verified via exact signature uniqueness, language/return/attributes, prosqlbody IS NULL, " +
-                    "SECURITY DEFINER, exact target search_path, trigger bindings, per-object owner, and ACL).",
-            ),
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2241-2252 (tightened from name-only count & proconfig @>)",
+            sourceNote = "R5 §2.1 (#11591:2887 kodex-fresh-projection.sql:158-182)",
         ),
 
-        // --- v22 / RS16 / v30 / v12 trigger functions ---
+        // --- RS16 / identity / ownership / schedule trigger functions ---
         FunctionContract(
             name = "require_provider_label",
             identityArguments = "",
@@ -916,7 +873,6 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
                 "RS16 (checklist/storage-evolution.md:5, kanban L32): same-version migrations do not replace require_provider_label() body.",
             ),
-            introducedInVersion = 22,
             sourceNote = "PostgresSchema.kt:1575-1592 + checklist/storage-evolution.md:5 (RS16)",
         ),
         FunctionContract(
@@ -954,7 +910,6 @@ internal object SchemaCodeContract {
                     "Observed identical on PG17 single_public and custom_schema (facts_*.json); " +
                         "schema-independent body in cloud-v22.sql:19-22 (sole commit 99634e1fc, never altered in v22-v32 scripts).",
             ),
-            introducedInVersion = 22,
             sourceNote = "PostgresSchema.kt:1110-1125 (tightened)",
         ),
         FunctionContract(
@@ -983,17 +938,17 @@ internal object SchemaCodeContract {
                 allowed = listOf(SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp),
                 pendingPg17Confirmation = false,
                 note =
-                    "Confirmed on PG17 single_public and custom_schema (facts_*.json); both fresh init " +
-                        "(PostgresSchema.kt:174) and v21-to-v22.sql:14 set <schema>, pg_catalog, pg_temp (sole commit 99634e1fc).",
+                    "SET search_path FROM CURRENT under trusted <quoted_schema>, pg_catalog, pg_temp " +
+                        "(kodex-fresh-core-code.sql:134; matches PG17 single_public and custom_schema behavior).",
             ),
             bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
-                allowedHexDigests = setOf("a2acd40016a893a33cc8cb0f526f88fe5b2f39dc72389ac197f8ac1c0ef715b1"),
+                allowedHexDigests = setOf("26f1077a25d76d8dbe79a9402f253a03fa2facf8193d3a59c43add6fc1c72cf0"),
                 note =
-                    "Observed identical on PG17 single_public and custom_schema (facts_*.json); " +
-                        "schema-independent body in agent-ownership-v22.sql:8-29 (sole commit 99634e1fc, never altered in v22-v32 scripts).",
+                    "R5 §2.1 extended immutable 5-column AgentIdentity body (#11669:490 kodex-fresh-core-code.sql:134-179; " +
+                        "schema-independent PL/pgSQL prosrc; retired PG33 hash a2acd400... intentionally excluded; " +
+                        "upgrade.sql must install the exact same prosrc body).",
             ),
-            introducedInVersion = 22,
-            sourceNote = "PostgresSchema.kt:605-607 (newly bound trigger function)",
+            sourceNote = "R5 §1.2 / §2.1 (#11669:490 kodex-fresh-core-code.sql:134-179)",
         ),
         FunctionContract(
             name = "require_schedule_root_agent",
@@ -1031,151 +986,11 @@ internal object SchemaCodeContract {
             bodyHashPolicy = FunctionBodyHashPolicy.UnpinnedByContract(
                 "Kanban L31: compatible with unqualified 'FROM agents' (v12 upgrade) and qualified '\$s.agents' (fresh).",
             ),
-            introducedInVersion = 12,
             sourceNote = "Kanban L31; PostgresSchema.kt:270-280 vs v12-session-directory.sql:67-74",
         ),
     )
 
-    /**
-     * Optional `subagent_directory` functions (present only when relation `subagent_directory` exists).
-     * Previously unchecked at runtime; `EXECUTE` revocation belongs to ACL contract, not this file.
-     */
-    internal val OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS: List<FunctionContract> = listOf(
-        FunctionContract(
-            name = "subagent_head",
-            identityArguments = "target integer",
-            fullArguments = "target integer",
-            resultSignature = "TABLE(activity_at timestamp with time zone, awaiting boolean)",
-            returnType = "record",
-            returnsSet = true,
-            language = "sql",
-            kind = 'f',
-            volatility = 's',
-            parallel = 'u',
-            securityDefiner = false,
-            leakproof = false,
-            strict = false,
-            requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "subagent_directory",
-                provenanceNote =
-                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
-                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
-                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
-                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
-            ),
-            proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
-                allowed = listOf(
-                    SearchPathConfigSpec.TargetSchemaThenTemp,
-                    SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
-                ),
-                pendingPg17Confirmation = false,
-                note =
-                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
-                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
-                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
-            ),
-            bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
-                allowedHexDigests = setOf("7ee0d4a20d8e3b958745b6c1c4209c3c070b599e829438a9e4310043275c0da9"),
-                note =
-                    "Observed identical on PG17 single_public and custom_schema (facts_*.json); " +
-                        "schema-independent body in subagent-directory.sql:14-24 (sole commit c0100bbdd, never altered in later scripts).",
-            ),
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:14-24 (installed conditionally; previously unverified)",
-        ),
-        FunctionContract(
-            name = "subagent_membership_changed",
-            identityArguments = "",
-            fullArguments = "",
-            resultSignature = "trigger",
-            returnType = "trigger",
-            returnsSet = false,
-            language = "plpgsql",
-            kind = 'f',
-            volatility = 'v',
-            parallel = 'u',
-            securityDefiner = true,
-            leakproof = false,
-            strict = false,
-            requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "subagent_directory",
-                provenanceNote =
-                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
-                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
-                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
-                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
-            ),
-            proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
-                allowed = listOf(
-                    SearchPathConfigSpec.TargetSchemaThenTemp,
-                    SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
-                ),
-                pendingPg17Confirmation = false,
-                note =
-                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
-                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
-                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
-            ),
-            bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
-                allowedHexDigests = setOf("48456d915dc99e5a404de165704f0bb8b11344fc9b85272db19985198ce3c088"),
-                note =
-                    "Observed identical on PG17 single_public and custom_schema (facts_*.json); " +
-                        "schema-independent body in subagent-directory.sql:40-62 (sole commit c0100bbdd, never altered in later scripts).",
-            ),
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:40-62 (installed conditionally; previously unverified)",
-        ),
-        FunctionContract(
-            name = "subagent_history_changed",
-            identityArguments = "",
-            fullArguments = "",
-            resultSignature = "trigger",
-            returnType = "trigger",
-            returnsSet = false,
-            language = "plpgsql",
-            kind = 'f',
-            volatility = 'v',
-            parallel = 'u',
-            securityDefiner = true,
-            leakproof = false,
-            strict = false,
-            requireNullSqlBody = true,
-            ownerExpectation = FunctionOwnerExpectation.PerObjectAclOwner(
-                coCreatedReferenceRelation = "subagent_directory",
-                provenanceNote =
-                    "#3788:37013: optional subagent_directory function; co-created subagent_directory (not " +
-                        "users/agents/agent_commits; memberddl proves directory installer may differ and install-time " +
-                        "membership need not persist) is provenance diagnostic only, not a startup equality; " +
-                        "per-object ownership checked via pg_has_role(roleOid, proowner, 'USAGE').",
-            ),
-            proconfigExpectation = ProconfigExpectation.ExactSingleSearchPathOneOf(
-                allowed = listOf(
-                    SearchPathConfigSpec.TargetSchemaThenTemp,
-                    SearchPathConfigSpec.TargetSchemaThenPgCatalogThenTemp,
-                ),
-                pendingPg17Confirmation = false,
-                note =
-                    "Confirmed on PG17 (#3477:15151 pg17-observed fresh.json & memberddl.json): " +
-                        "installSubagentDirectory (PostgresSchema.kt:507, subagent-directory.sql:1-2) produces " +
-                        "search_path=<pgFormattedSchema>, pg_temp; also accepts trusted-path <pgFormattedSchema>, pg_catalog, pg_temp.",
-            ),
-            bodyHashPolicy = FunctionBodyHashPolicy.ExactOneOf(
-                allowedHexDigests = setOf("0dce4bad42843670ad51d138d8d5fee3cb8ceaff7e318ae78d6c86d7a11f614f"),
-                note =
-                    "Observed identical on PG17 single_public and custom_schema (facts_*.json); " +
-                        "schema-independent body in subagent-directory.sql:74-94 (sole commit c0100bbdd, never altered in later scripts).",
-            ),
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:74-94 (installed conditionally; previously unverified)",
-        ),
-    )
-
-    /** Required managed user triggers (8). */
+    /** Required managed user triggers (7). */
     internal val REQUIRED_TRIGGERS: List<TriggerContract> = listOf(
         TriggerContract(
             table = "agents",
@@ -1188,14 +1003,13 @@ internal object SchemaCodeContract {
             timing = TriggerTiming.BEFORE,
             level = TriggerLevel.ROW,
             events = setOf(TriggerEvent.INSERT, TriggerEvent.UPDATE),
-            columnsSortedC = listOf("owner_user_id", "parent_agent_id", "tenant_id"),
+            columnsSortedC = listOf("agent_id", "owner_user_id", "parent_agent_id", "root_agent_id", "tenant_id"),
             whenClause = TriggerWhenClauseExpectation.None,
             oldTable = null,
             newTable = null,
             functionName = "require_agent_owner",
             functionIdentityArguments = "",
-            introducedInVersion = 22,
-            sourceNote = "PostgresSchema.kt:602-616 (tightened to full metadata & function binding)",
+            sourceNote = "R5 §1.2 / §2.1 (#11669:490 kodex-fresh-core-code.sql:181-182; expanded from 3 to 5 identity columns)",
         ),
         TriggerContract(
             table = "cloud_providers",
@@ -1214,7 +1028,6 @@ internal object SchemaCodeContract {
             newTable = null,
             functionName = "require_provider_label",
             functionIdentityArguments = "",
-            introducedInVersion = 22,
             sourceNote = "PostgresSchema.kt:602-616, 1574-1592",
         ),
         TriggerContract(
@@ -1241,7 +1054,6 @@ internal object SchemaCodeContract {
             newTable = null,
             functionName = "reject_identity_change",
             functionIdentityArguments = "",
-            introducedInVersion = 22,
             sourceNote = "PostgresSchema.kt:602-616, 1102-1134; pg17-observed (#3477:15151)",
         ),
         TriggerContract(
@@ -1270,12 +1082,11 @@ internal object SchemaCodeContract {
             newTable = null,
             functionName = "reject_identity_change",
             functionIdentityArguments = "",
-            introducedInVersion = 22,
             sourceNote = "PostgresSchema.kt:602-616, 1102-1134; pg17-observed (#3477:15151)",
         ),
         TriggerContract(
-            table = "users",
-            name = "users_init_catalog_owner_revision",
+            table = "tenants",
+            name = "tenants_init_projection_lane",
             isInternal = false,
             isConstraintTrigger = false,
             deferrable = false,
@@ -1288,61 +1099,28 @@ internal object SchemaCodeContract {
             whenClause = TriggerWhenClauseExpectation.None,
             oldTable = null,
             newTable = null,
-            functionName = "init_catalog_owner_revision",
+            functionName = "init_tenant_projection_lane",
             functionIdentityArguments = "",
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2217-2221 (tightened)",
+            sourceNote = "R5 §2.1 (#11591:2887 kodex-fresh-projection.sql:190-193)",
         ),
         TriggerContract(
-            table = "agents",
-            name = "agents_catalog_revision_changed",
-            isInternal = false,
-            isConstraintTrigger = true,
-            deferrable = true,
-            initDeferred = true,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.ROW,
-            events = setOf(TriggerEvent.INSERT, TriggerEvent.UPDATE),
-            columnsSortedC = listOf(
-                "archived_at",
-                "catalog_frontier",
-                "created_at",
-                "cwd_environment",
-                "cwd_path",
-                "name",
-                "provider_config",
-                "revert_clock",
-                "session_type",
-                "updated_at",
-            ),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = null,
-            newTable = null,
-            functionName = "record_agent_catalog_change",
-            functionIdentityArguments = "",
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2222-2232, 2256-2259 (tightened)",
-        ),
-        TriggerContract(
-            table = "agents",
-            name = "agents_catalog_revision_deleted",
+            table = "users",
+            name = "users_init_projection_lanes",
             isInternal = false,
             isConstraintTrigger = false,
             deferrable = false,
             initDeferred = false,
             enabledModes = STANDARD_ENABLED_MODES,
             timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.DELETE),
+            level = TriggerLevel.ROW,
+            events = setOf(TriggerEvent.INSERT),
             columnsSortedC = emptyList(),
             whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = "removed",
+            oldTable = null,
             newTable = null,
-            functionName = "record_agent_catalog_delete",
+            functionName = "init_user_projection_lanes",
             functionIdentityArguments = "",
-            introducedInVersion = 27,
-            sourceNote = "PostgresSchema.kt:2233-2240 (tightened to exact tgtype=8 & tgnewtable IS NULL)",
+            sourceNote = "R5 §2.1 (#11591:2887 kodex-fresh-projection.sql:195-198)",
         ),
         TriggerContract(
             table = "schedules",
@@ -1361,191 +1139,7 @@ internal object SchemaCodeContract {
             newTable = null,
             functionName = "require_schedule_root_agent",
             functionIdentityArguments = "",
-            introducedInVersion = 12,
             sourceNote = "Previously unchecked at runtime; checked by v29-to-v30.sql:676, 2112",
-        ),
-    )
-
-    /**
-     * Optional `subagent_directory` triggers (8), active only when relation `subagent_directory` exists.
-     * Note: kanban L41 explicitly specifies the 3 functions for ACL revocation; inclusion of these 8
-     * triggers in strict startup verification should be confirmed against existing upgraded installations.
-     */
-    internal val OPTIONAL_SUBAGENT_DIRECTORY_TRIGGERS: List<TriggerContract> = listOf(
-        TriggerContract(
-            table = "agents",
-            name = "subagent_added",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.INSERT),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = null,
-            newTable = "added",
-            functionName = "subagent_membership_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:64-65 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agents",
-            name = "subagent_removed",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.DELETE),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = "removed",
-            newTable = null,
-            functionName = "subagent_membership_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:66-67 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agents",
-            name = "subagent_moved",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.ROW,
-            events = setOf(TriggerEvent.UPDATE),
-            columnsSortedC = listOf("parent_agent_id"),
-            whenClause = TriggerWhenClauseExpectation.ExactTriggerDef(
-                deparsedWhenExpression = "(old.parent_agent_id IS DISTINCT FROM new.parent_agent_id)",
-                definitionColumnsInOrder = listOf("parent_agent_id"),
-                deparseScope = DeparseSearchPathScope.PG_CATALOG_THEN_TEMP,
-                note =
-                    "Confirmed verbatim pg_get_triggerdef(oid, false) under pg_catalog, pg_temp on PG17 " +
-                        "(#3477:15151 pg17-observed fresh.json & memberddl.json); sole origin subagent-directory.sql:68-70.",
-            ),
-            oldTable = null,
-            newTable = null,
-            functionName = "subagent_membership_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:68-70; pg17-observed (#3477:15151)",
-        ),
-        TriggerContract(
-            table = "agent_commits",
-            name = "subagent_appended",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.INSERT),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = null,
-            newTable = "changed",
-            functionName = "subagent_history_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:96-97 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agent_commits",
-            name = "subagent_reverted",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.DELETE),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = "changed",
-            newTable = null,
-            functionName = "subagent_history_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:98-99 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agent_commits",
-            name = "subagent_rewritten",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.UPDATE),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = null,
-            newTable = "changed",
-            functionName = "subagent_history_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:100-101 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agent_commits",
-            name = "subagent_reassigned",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.UPDATE),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = "changed",
-            newTable = null,
-            functionName = "subagent_history_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:102-103 (previously unverified at runtime)",
-        ),
-        TriggerContract(
-            table = "agent_commits",
-            name = "subagent_history_cleared",
-            isInternal = false,
-            isConstraintTrigger = false,
-            deferrable = false,
-            initDeferred = false,
-            enabledModes = STANDARD_ENABLED_MODES,
-            timing = TriggerTiming.AFTER,
-            level = TriggerLevel.STATEMENT,
-            events = setOf(TriggerEvent.TRUNCATE),
-            columnsSortedC = emptyList(),
-            whenClause = TriggerWhenClauseExpectation.None,
-            oldTable = null,
-            newTable = null,
-            functionName = "subagent_history_changed",
-            functionIdentityArguments = "",
-            optional = true,
-            introducedInVersion = 20,
-            sourceNote = "subagent-directory.sql:104-105 (previously unverified at runtime)",
         ),
     )
 
@@ -1574,18 +1168,25 @@ internal object SchemaCodeContract {
             ),
             requiredReloptions = setOf("security_invoker=true", "security_barrier=true"),
             definitionExpectation = ViewDefinitionExpectation.PostgresLikePredicates(
-                requiredLikePatterns = listOf("%catalog_frontier%"),
-                forbiddenLikePatterns = listOf("%agent_history_frontier%"),
+                requiredLikePatterns = listOf(
+                    "%durable\\_phase%",
+                    "%completed\\_failure%",
+                    "%completed\\_cancelled%",
+                ),
+                forbiddenLikePatterns = listOf(
+                    "%catalog\\_frontier%",
+                    "%agent\\_history\\_frontier%",
+                ),
                 note =
-                    "PG54-SIX-27 (#3788:37014:1): preserves f5706ac2a PostgresSchema.kt:2487-2492 exact SQL " +
-                        "LIKE '%catalog_frontier%' / NOT LIKE '%agent_history_frontier%' (where '_' matches " +
-                        "any single character, never weakened to literal contains), alongside controlled target " +
-                        "search_path non-empty viewdef projection, ordered 13 columns/types, v/p, no inheritance, " +
-                        "non-updatability, security_invoker/barrier, and ACL.",
+                    "R5 M4 (#11669:490 kodex-fresh-core-code.sql:184-190): requires durable_phase folding both " +
+                        "completed_failure and completed_cancelled into frontier_is_error, and forbids retired " +
+                        "catalog_frontier and agent_history_frontier (using escaped '\\_' for literal underscores " +
+                        "under exact SQL LIKE semantics), alongside controlled target search_path non-empty " +
+                        "viewdef projection, ordered 13 columns/types, v/p, no inheritance, non-updatability, " +
+                        "security_invoker/barrier, and ACL.",
             ),
             deparseScope = DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP,
-            introducedInVersion = 12,
-            sourceNote = "PostgresSchema.kt:590-596, 2211-2216; cloud-v29-isolation.sql:29-33",
+            sourceNote = "R5 M4 (#11669:490 kodex-fresh-core-code.sql:184-190); cloud-v29-isolation.sql:29-33",
         ),
         ViewContract(
             name = "agent_timeline_preview_view",
@@ -1609,15 +1210,16 @@ internal object SchemaCodeContract {
                     "inheritance, non-updatability, security_invoker/barrier, and ACL).",
             ),
             deparseScope = DeparseSearchPathScope.TARGET_SCHEMA_THEN_PG_CATALOG_THEN_TEMP,
-            introducedInVersion = 18,
             sourceNote = "PostgresSchema.kt:597-601; cloud-v29-isolation.sql:29-33",
         ),
     )
 
     /**
-     * Table-level RLS/FORCE RLS, persistence, and inheritance expectations for all 34 managed tables
-     * (33 required + 1 optional `subagent_directory`). Combined with [REQUIRED_VIEWS] (2), partitions
-     * all 36 `CoreRelations`.
+     * Table-level RLS/FORCE RLS, persistence, and inheritance expectations for all 35 required
+     * managed tables (legacy `catalog_owner_revision` and optional `subagent_directory` retired
+     * under R5 M4 and replaced by `projection_lane` and `projection_change`; RL33 adds private
+     * `agent_acp_session_cursors`). Combined with [REQUIRED_VIEWS] (2), partitions all 37 managed
+     * relations.
      */
     internal val TABLE_SECURITY_CONTRACTS: List<TableSecurityContract> = listOf(
         // --- 4 ENABLE + FORCE RLS tables (cloud-v29-isolation.sql:22-28) ---
@@ -1645,7 +1247,7 @@ internal object SchemaCodeContract {
             sourceNote = "cloud-v29-isolation.sql:22-28",
         ),
 
-        // --- 4 individually checked non-RLS private tables (v29, v32 & v33) ---
+        // --- 4 individually checked non-RLS private tables ---
         nonRlsTable(
             "agent_frozen_outcomes",
             enforcedByLegacyBaseline = true,
@@ -1654,7 +1256,12 @@ internal object SchemaCodeContract {
         nonRlsTable(
             "agent_compact_receipts",
             enforcedByLegacyBaseline = true,
-            sourceNote = "PostgresSchema.kt (v33)",
+            sourceNote = "PostgresSchema.kt (manual compact receipts)",
+        ),
+        nonRlsTable(
+            "agent_acp_session_cursors",
+            enforcedByLegacyBaseline = false,
+            sourceNote = "RL33 §7/§8 private per-agent ACP session cursor table (K)",
         ),
         nonRlsTable(
             "email_challenges",
@@ -1667,8 +1274,19 @@ internal object SchemaCodeContract {
             sourceNote = "PostgresSchema.kt:1170-1186",
         ),
 
-        // --- 20 remaining managed private ordinary tables (extended uniformly under Stage 1) ---
-        nonRlsTable("catalog_owner_revision", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
+        // --- 2 R5 §2.1 bounded projection journal private ordinary tables (#11591:2887) ---
+        nonRlsTable(
+            "projection_lane",
+            enforcedByLegacyBaseline = false,
+            sourceNote = "R5 §2.1 / M4 (#11591:2887 kodex-fresh-projection.sql:70-104)",
+        ),
+        nonRlsTable(
+            "projection_change",
+            enforcedByLegacyBaseline = false,
+            sourceNote = "R5 §2.1 / M4 (#11591:2887 kodex-fresh-projection.sql:109-122)",
+        ),
+
+        // --- 19 remaining managed private ordinary tables (extended uniformly under Stage 1) ---
         nonRlsTable("scheduled_jobs", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
         nonRlsTable("pending_events", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
         nonRlsTable("pg_wakeup_outbox", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
@@ -1696,14 +1314,6 @@ internal object SchemaCodeContract {
         nonRlsTable("cloud_oauth_attempts", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
         nonRlsTable("cloud_device_auth", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
         nonRlsTable("cloud_passkey_challenges", enforcedByLegacyBaseline = false, sourceNote = "Stage 1 unified projection"),
-
-        // --- 1 optional private ordinary table ---
-        nonRlsTable(
-            "subagent_directory",
-            optional = true,
-            enforcedByLegacyBaseline = false,
-            sourceNote = "subagent-directory.sql:3-9 (optional read index)",
-        ),
     )
 
     private const val TENANT_FILTER_EXPR: String =

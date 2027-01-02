@@ -88,7 +88,7 @@ public class AcpRpcException(
     public val rpcMessage: String = message
 }
 
-public class AcpPromptNotAttemptedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+public open class AcpPromptNotAttemptedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
 /** Checks only the peer's top-level rejection, never a nested failure or missing child resource. */
 public expect fun AcpRpcException.isExternalMissingError(): Boolean

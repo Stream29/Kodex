@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.serialization.SerialName
@@ -38,7 +37,7 @@ public fun canTransitionTurnState(expected: TurnState.Active, next: TurnState.Ac
     if (expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling) {
         return expected.phase == TurnPhase.Cancelling(TurnStopReason.Cancelled) &&
             expected.turnClock == null && next.turnClock != null && next.turnClock.value > 0L &&
-            expected.geminiDrainFrontier == null && expected.workBoundary == null &&
+            expected.workBoundary == null &&
             next == expected.copy(turnClock = next.turnClock)
     }
     if (expected.turnClock != null && expected.turnClock != next.turnClock) return false
@@ -67,8 +66,6 @@ public sealed interface TurnState {
         /** Proposed before beginTurn and inherited on cancellation takeover. A proposal alone does not prove issuance. */
         public val turnClock: TurnClock? = null,
         public val phase: TurnPhase = TurnPhase.Running,
-        /** Unbound lease only. Survives exact ACK so recovery need not infer its cause from the remaining queue. */
-        public val geminiDrainFrontier: MainTrackFrontier? = null,
         /** Private work boundary (E, I, optional J), omitted from A51 and persisted in the turn store. */
         @Transient
         public val workBoundary: TurnWorkBoundary? = null,

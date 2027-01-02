@@ -278,6 +278,32 @@ internal fun parseTerminalMeta(
 ): TerminalRecord? = parseTerminalRegistration(m)?.toRecord(m, resolveEnvironmentName)
 
 /**
+ * Side-effect-free read-only verdict for a terminal `(ref, dispatchTicket)` pair against
+ * Redis provenance and the 24h freeze tombstone key.
+ *
+ * Unlike [TerminalTicketFreezeOutcome], absent/expired 24h tombstones and legacy unfrozen
+ * `reserved` entries report [MissingEvidence] without writing Redis or extending any TTL.
+ */
+public enum class TerminalTicketReadOutcome {
+    /** Matching ticket is frozen under the active 24h tombstone (or legacy `frozen` provenance); blocks future dispatch only. */
+    Frozen,
+    /** Matching ticket currently owns active `dispatching` provenance. */
+    Dispatching,
+    /** Matching ticket reached `terminated` provenance pending outbox ACK into Postgres. */
+    TerminatedPendingAck,
+    /** A different non-empty dispatch ticket owns the freeze tombstone or provenance for this ref. */
+    ForeignTicket,
+    /** No active matching freeze tombstone or finalized provenance exists (absent, 24h-expired, or legacy unfrozen `reserved`). */
+    MissingEvidence,
+}
+
+/**
+ * Preserved stable Redis root for environment terminal metadata, leases, provenance, 24h frozen
+ * ticket tombstones, and outbox continuity across Turn execution-root cutovers (§4).
+ */
+public const val DefaultEnvTerminalKeyPrefix: String = "kodex:turn:env-terminal:v30"
+
+/**
  * Redis-backed store for environment terminal metadata lifecycles, 60s rolling leases,
  * 1m post-exit/kill retention, O(n) ZSET indexes, Pub/Sub lifecycle wakeups, and pull-on-demand
  * output forwarding via [outputPullPort]. No terminal output bytes are stored in Redis.
@@ -527,6 +553,7 @@ public class RedisEnvironmentTerminalStore(
         ref: ScriptRunRef,
         dispatchTicket: String,
     ): TerminalTicketFreezeOutcome {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
         val rc = conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_FREEZE_PREPARING_TICKET,
             ScriptOutputType.INTEGER,
@@ -555,6 +582,40 @@ public class RedisEnvironmentTerminalStore(
                 TerminalTicketFreezeOutcome.TerminatedPendingAck
             }
             else -> throw IllegalStateException("Unexpected Redis ticket freeze outcome ($rc) for ${ref.value}.")
+        }
+    }
+
+    /**
+     * Pure read-only inspection of [dispatchTicket] for [ref] on the same Redis provenance hash
+     * and 24h freeze tombstone key used by [freezePreparingTicket].
+     *
+     * Never writes Redis, never creates or extends the 24h freeze TTL, never deletes legacy
+     * provenance, and never triggers background outbox draining.
+     */
+    public suspend fun inspectDispatchTicket(
+        ref: ScriptRunRef,
+        dispatchTicket: String,
+    ): TerminalTicketReadOutcome {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
+        val rc = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_INSPECT_DISPATCH_TICKET,
+            ScriptOutputType.INTEGER,
+            arrayOf(
+                provenanceKey(),
+                frozenTicketKey(ref),
+            ),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                dispatchTicket.encodeToByteArray(),
+            ),
+        )
+        return when (rc) {
+            0L -> TerminalTicketReadOutcome.ForeignTicket
+            1L -> TerminalTicketReadOutcome.Frozen
+            2L -> TerminalTicketReadOutcome.Dispatching
+            3L -> TerminalTicketReadOutcome.TerminatedPendingAck
+            4L -> TerminalTicketReadOutcome.MissingEvidence
+            else -> throw IllegalStateException("Unexpected Redis ticket inspection outcome ($rc) for ${ref.value}.")
         }
     }
 
@@ -2538,6 +2599,37 @@ public class RedisEnvironmentTerminalStore(
                 publishChanges(ARGV[5], envId)
             end
             return 1
+            """.trimIndent(),
+        )
+
+        private val LUA_INSPECT_DISPATCH_TICKET = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + """
+            if ARGV[1] == '' or ARGV[2] == '' then return -1 end
+            local frozen = redis.call('GET', KEYS[2])
+            local rawProv = redis.call('HGET', KEYS[1], ARGV[1])
+            if frozen ~= false and frozen ~= nil then
+                if rawProv then return -1 end
+                if frozen == '' then return -1 end
+                if frozen == ARGV[2] then return 1 end
+                return 0
+            end
+            if not rawProv then return 4 end
+            local p = decodeProvenance(rawProv)
+            if not p or type(p.dispatchTicket) ~= 'string' or p.dispatchTicket == '' or type(p.ticketState) ~= 'string' then
+                return -1
+            end
+            if p.ticketState ~= 'frozen'
+                and p.ticketState ~= 'dispatching'
+                and p.ticketState ~= 'terminated'
+                and p.ticketState ~= 'reserved' then
+                return -1
+            end
+            if p.dispatchTicket ~= ARGV[2] then return 0 end
+            if p.ticketState == 'frozen' then return 1 end
+            if p.ticketState == 'dispatching' then return 2 end
+            if p.ticketState == 'terminated' then return 3 end
+            if p.ticketState == 'reserved' then return 4 end
+            return -1
             """.trimIndent(),
         )
 

@@ -304,7 +304,6 @@ internal class ContextSourcesSnapshotStore(
     private val snapshotsByOwner = LinkedHashMap<ContextSourcesSnapshotOwnerKey, StoredSnapshot>()
     private val activeSnapshotIds = HashSet<ContextSourcesSnapshotId>()
     private var totalSanitizedBytes: Long = 0L
-    private var presealed: Boolean = false
     private var closed: Boolean = false
     private var cleanupStarted: Boolean = false
     private val cleanupScope: CoroutineScope = parentScope.supervisorChildScope(
@@ -345,13 +344,13 @@ internal class ContextSourcesSnapshotStore(
      * contend on CPU work.
      */
     fun put(draft: ContextSourcesSnapshotDraft): ContextSourcesSnapshotPutResult {
-        if (isClosedOrPresealed()) return ContextSourcesSnapshotPutResult.Closed
+        if (isClosed()) return ContextSourcesSnapshotPutResult.Closed
 
         val prepared = prepareSnapshot(draft)
         val ownerKey = draft.binding.ownerKey
 
         return synchronized(lock) {
-            if (closed || presealed) return@synchronized ContextSourcesSnapshotPutResult.Closed
+            if (closed) return@synchronized ContextSourcesSnapshotPutResult.Closed
 
             val now = clock.now()
             val createdMark = timeSource.markNow()
@@ -569,26 +568,6 @@ internal class ContextSourcesSnapshotStore(
         )
     }
 
-    /**
-     * Pre-seals the context-sources cache by evicting all cached snapshots and rejecting further puts
-     * without permanently closing the store so an authorized reversible revoke can reopen it.
-     */
-    fun preseal() {
-        synchronized(lock) {
-            presealed = true
-            snapshotsByOwner.clear()
-            activeSnapshotIds.clear()
-            totalSanitizedBytes = 0L
-        }
-    }
-
-    /** Re-opens the context-sources cache after an authorized reversible pre-seal revoke. */
-    fun reopenPreseal() {
-        synchronized(lock) {
-            if (!closed) presealed = false
-        }
-    }
-
     /** Immediately releases all retained snapshots and cancels/joins the periodic cleanup loop. */
     override suspend fun close() {
         clearAndMarkClosed()
@@ -596,7 +575,6 @@ internal class ContextSourcesSnapshotStore(
     }
 
     private fun isClosed(): Boolean = synchronized(lock) { closed }
-    private fun isClosedOrPresealed(): Boolean = synchronized(lock) { closed || presealed }
 
     private fun clearAndMarkClosed() {
         synchronized(lock) {

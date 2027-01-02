@@ -18,7 +18,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import javax.net.ssl.SSLException
 
-/** PostgreSQL custom SQLSTATE emitted by `expand.sql` fences for outdated application versions. */
+/** PostgreSQL custom SQLSTATE emitted by `expand.sql` / `switch.sql` fences for outdated application versions. */
 public const val StorageHandoffSqlState: String = "KD426"
 
 private fun newIdentityVisitedSet(): MutableSet<Throwable> =

@@ -57,6 +57,18 @@ public class PostgresDatabase internal constructor(
     private class Binding(val offer: (CommitHints) -> Unit)
     private val receiver = AtomicReference<Binding?>()
     private val storageHandoffListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val pinnedExpectedSchemaVersion = AtomicReference<Triple<Int, Int, Int>?>(null)
+
+    /**
+     * Pins the artifact's expected final three-part schema version `D` (e.g. `0.24.0`) for
+     * per-transaction R8 `L`/`F` verification after startup schema validation succeeds.
+     */
+    public fun pinExpectedSchemaVersion(major: Int, minor: Int, patch: Int) {
+        require(major >= 0 && minor >= 0 && patch >= 0) {
+            "Expected schema version must be non-negative: $major.$minor.$patch"
+        }
+        pinnedExpectedSchemaVersion.set(Triple(major, minor, patch))
+    }
 
     /** Registers a non-blocking, idempotent listener invoked when the primary pool observes `KD426`. */
     public fun registerStorageHandoffListener(listener: () -> Unit): AutoCloseable {
@@ -94,11 +106,22 @@ public class PostgresDatabase internal constructor(
         return result
     }
 
+    /**
+     * For raw-JDBC commit paths (such as interactive control admission) strictly after `jdbc.commit()`.
+     * Populates a fresh [CommitHints] batch and enqueues it non-blockingly to the bound receiver;
+     * never performs I/O or alters the committed business result on hint failure.
+     */
+    public fun offerCommitHintsAfterCommit(populate: CommitHints.() -> Unit) {
+        val bound = receiver.get() ?: return
+        runCatching {
+            val batch = CommitHints().apply(populate)
+            bound.offer(batch)
+        }
+    }
+
     /** For raw-JDBC commit paths (such as interactive control admission) strictly after `jdbc.commit()`. */
     public fun offerCatalogHintAfterCommit(key: String?) {
-        val bound = receiver.get() ?: return
-        val batch = CommitHints().apply { addCatalogKey(key) }
-        runCatching { bound.offer(batch) }
+        offerCommitHintsAfterCommit { addCatalogKey(key) }
     }
 
     /** Maps a PostgreSQL/JDBC failure using this database's configured secret redaction list. */
@@ -108,6 +131,8 @@ public class PostgresDatabase internal constructor(
         get() = readOnlyDataSource != null
 
     private val txCancelKey: Key<JdbcCancelLease> = Key()
+    private val txTagHandleKey: Key<LogicalStatementTagHandle> = Key()
+    private val txLogicalPhaseKey: Key<PostgresLogicalPhase> = Key()
 
     private val exposedDataSource: DataSource = object : DataSource by appDataSource {
         override fun getConnection(): Connection = borrowForExposed()
@@ -123,20 +148,64 @@ public class PostgresDatabase internal constructor(
 
     private fun borrowForExposed(): Connection {
         val tx = TransactionManager.currentOrNull()
-        val lease = if (tx != null && tx.db === exposedDatabase) tx.getUserData(txCancelKey) else null
-        return if (lease != null) lease.acquireConnection() else appDataSource.connection
+        val ownTx = tx != null && tx.db === exposedDatabase
+        val lease = if (ownTx) tx.getUserData(txCancelKey) else null
+        if (lease != null) {
+            return lease.acquireConnection()
+        }
+        val raw = appDataSource.connection
+        val tagHandle = if (ownTx) tx.getUserData(txTagHandleKey) else null
+        return if (tagHandle != null) LogicalTaggedConnection(raw, tagHandle) else raw
     }
 
-    public suspend fun isReady(): Boolean = suspendTransaction { exec("SELECT 1") { it.next() } == true }
+    private fun JdbcTransaction.prepareTransactionSurface(
+        isolation: PostgresTransactionIsolation,
+        logicalHistorySurface: Boolean,
+    ) {
+        if (!logicalHistorySurface) {
+            if (isolation.sqlClause != null) {
+                val jdbc = connection.connection as Connection
+                jdbc.createStatement().use { it.execute(isolation.sqlClause) }
+            }
+            return
+        }
+        if (getUserData(txLogicalPhaseKey) != null) return
+        val jdbc = connection.connection as Connection
+        val phase = jdbc.enterPrimaryLogicalTransactionSurface(
+            physicalSchema = schema,
+            isolation = isolation,
+            expectedFinalVersion = pinnedExpectedSchemaVersion.get(),
+        )
+        putUserData(txLogicalPhaseKey, phase)
+    }
+
+    public suspend fun isReady(): Boolean = physicalSuspendTransaction { exec("SELECT 1") { it.next() } == true }
 
     /**
-     * Runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction] bound to [exposedDatabase],
-     * mapping PostgreSQL/JDBC failures to [PostgresFailure] with secret redaction.
+     * Runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction] bound to [exposedDatabase].
+     *
+     * When [logicalHistorySurface] is `true` (default), sets [isolation], locks
+     * `<physical>.schema_version` in `ACCESS SHARE MODE` before the first snapshot, resolves signed
+     * `L`/`F`, applies `SET LOCAL search_path`, and separates `L`/`F` prepared-statement cache keys.
      */
-    public fun <T> transaction(block: JdbcTransaction.() -> T): T {
+    public fun <T> transaction(
+        isolation: PostgresTransactionIsolation = PostgresTransactionIsolation.Default,
+        logicalHistorySurface: Boolean = true,
+        block: JdbcTransaction.() -> T,
+    ): T {
         val attempt = try {
             inTopLevelTransaction(db = exposedDatabase) {
-                attempt(block)
+                val tx = this
+                val tagHandle = LogicalStatementTagHandle(physicalSchema = schema)
+                tx.putUserData(txTagHandleKey, tagHandle)
+                try {
+                    tx.prepareTransactionSurface(isolation, logicalHistorySurface)
+                    attempt(block)
+                } finally {
+                    tagHandle.phase = PostgresLogicalPhase.PurePhysical
+                    tx.removeUserData(txLogicalPhaseKey)
+                    tx.removeUserData(txTagHandleKey)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -159,11 +228,17 @@ public class PostgresDatabase internal constructor(
     }
 
     /**
+     * Runs [block] in a pure-physical top-level transaction without switching `search_path` or
+     * acquiring the R8 logical surface lock (for startup, migrate, capacity, and shared-settings paths).
+     */
+    public fun <T> physicalTransaction(
+        isolation: PostgresTransactionIsolation = PostgresTransactionIsolation.Default,
+        block: JdbcTransaction.() -> T,
+    ): T = transaction(isolation = isolation, logicalHistorySurface = false, block = block)
+
+    /**
      * Suspends onto [ioDispatcher] (Java 25 Virtual Threads) and runs [block] inside a top-level
      * ACID PostgreSQL [JdbcTransaction].
-     *
-     * [block] is non-suspending so a checked-out HikariCP JDBC connection can never be held open
-     * across an external coroutine suspension point.
      */
     override suspend fun <T> suspendTransaction(block: JdbcTransaction.() -> T): T =
         suspendTransaction(ioDispatcher, block)
@@ -174,18 +249,82 @@ public class PostgresDatabase internal constructor(
     override suspend fun <T> suspendTransaction(
         dispatcher: CoroutineDispatcher,
         block: JdbcTransaction.() -> T,
-    ): T = suspendTransactionWithAfterCommit(dispatcher, block) {}
+    ): T = suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        isolation = PostgresTransactionIsolation.Default,
+        logicalHistorySurface = true,
+        block = block,
+        afterCommit = {},
+    )
+
+    override suspend fun <T> suspendTransactionWithIsolation(
+        dispatcher: CoroutineDispatcher,
+        isolationSql: String?,
+        block: JdbcTransaction.() -> T,
+    ): T = suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        isolation = PostgresTransactionIsolation.fromSqlClause(isolationSql),
+        logicalHistorySurface = true,
+        block = block,
+        afterCommit = {},
+    )
+
+    /**
+     * Suspends onto [dispatcher] and runs [block] with an explicit pre-lock [isolation] preamble.
+     */
+    public suspend fun <T> suspendTransaction(
+        isolation: PostgresTransactionIsolation,
+        dispatcher: CoroutineDispatcher = ioDispatcher,
+        logicalHistorySurface: Boolean = true,
+        block: JdbcTransaction.() -> T,
+    ): T = suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        isolation = isolation,
+        logicalHistorySurface = logicalHistorySurface,
+        block = block,
+        afterCommit = {},
+    )
+
+    /**
+     * Suspends onto [dispatcher] and runs [block] in a pure-physical transaction without switching
+     * `search_path` (startup, health, capacity, shared-settings, or pure-physical admin paths).
+     */
+    public suspend fun <T> physicalSuspendTransaction(
+        dispatcher: CoroutineDispatcher = ioDispatcher,
+        isolation: PostgresTransactionIsolation = PostgresTransactionIsolation.Default,
+        block: JdbcTransaction.() -> T,
+    ): T = suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        isolation = isolation,
+        logicalHistorySurface = false,
+        block = block,
+        afterCommit = {},
+    )
 
     /**
      * Runs [block] in a top-level transaction, then calls [afterCommit] on [dispatcher] before
-     * returning to the caller. Exposed 1.6.1 commits and finishes connection cleanup before
-     * [inTopLevelTransaction] returns normally. The current [Job] may already be cancelled.
-     *
-     * [afterCommit] runs outside the transaction and JDBC error handling. Its exceptions propagate
-     * without database error mapping, rollback or retry.
+     * returning to the caller.
      */
     public suspend fun <T> suspendTransactionWithAfterCommit(
         dispatcher: CoroutineDispatcher,
+        block: JdbcTransaction.() -> T,
+        afterCommit: suspend (T) -> Unit,
+    ): T = suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        isolation = PostgresTransactionIsolation.Default,
+        logicalHistorySurface = true,
+        block = block,
+        afterCommit = afterCommit,
+    )
+
+    /**
+     * Runs [block] in a top-level transaction with explicit pre-lock [isolation] and R8
+     * [logicalHistorySurface] control, then calls [afterCommit] on [dispatcher].
+     */
+    public suspend fun <T> suspendTransactionWithAfterCommit(
+        dispatcher: CoroutineDispatcher,
+        isolation: PostgresTransactionIsolation,
+        logicalHistorySurface: Boolean = true,
         block: JdbcTransaction.() -> T,
         afterCommit: suspend (T) -> Unit,
     ): T {
@@ -197,22 +336,29 @@ public class PostgresDatabase internal constructor(
             notifyStorageHandoff()
         }
         return withContext(dispatcher) {
+            val tagHandle = LogicalStatementTagHandle(physicalSchema = schema)
             val lease = JdbcCancelLease(
                 dataSource = appDataSource,
                 job = currentCoroutineContext()[Job],
                 requestToken = requestToken,
                 txKind = "tx",
                 onStorageHandoff = onHandoff,
+                tagHandle = tagHandle,
             )
             val attempt = try {
                 inTopLevelTransaction(db = exposedDatabase) {
                     val tx = this
                     tx.putUserData(txCancelKey, lease)
+                    tx.putUserData(txTagHandleKey, tagHandle)
                     val value = try {
+                        tx.prepareTransactionSurface(isolation, logicalHistorySurface)
                         attempt(block)
                     } catch (error: Throwable) {
                         throw lease.finishWithFailure(error)
                     } finally {
+                        tagHandle.phase = PostgresLogicalPhase.PurePhysical
+                        tx.removeUserData(txLogicalPhaseKey)
+                        tx.removeUserData(txTagHandleKey)
                         tx.removeUserData(txCancelKey)
                     }
                     lease.sealForCommit()
@@ -242,6 +388,42 @@ public class PostgresDatabase internal constructor(
         dispatcher: CoroutineDispatcher = ioDispatcher,
         prepare: (Connection) -> P,
         afterPrepare: suspend (Connection, P) -> R,
+    ): R = withCancelableConnectionInternal(
+        dispatcher = dispatcher,
+        isolation = null,
+        logicalHistorySurface = false,
+        prepare = prepare,
+        afterPrepare = afterPrepare,
+    )
+
+    /**
+     * Runs a short explicit logical-surface transaction on a cancelable primary-pool connection
+     * (`autoCommit = false`, pre-lock [isolation], `LOCK TABLE <physical>.schema_version IN ACCESS
+     * SHARE MODE`, signed `L`/`F` `SET LOCAL search_path`, L/F statement cache tag, and explicit
+     * `commit()` on normal completion of [afterPrepare] when not already committed/rolled back).
+     */
+    public suspend fun <P, R> withCancelableLogicalTransaction(
+        dispatcher: CoroutineDispatcher = ioDispatcher,
+        isolation: PostgresTransactionIsolation = PostgresTransactionIsolation.ReadCommitted,
+        autoCommitAfterPrepare: Boolean = true,
+        prepare: (Connection) -> P,
+        afterPrepare: suspend (Connection, P) -> R,
+    ): R = withCancelableConnectionInternal(
+        dispatcher = dispatcher,
+        isolation = isolation,
+        logicalHistorySurface = true,
+        autoCommitAfterPrepare = autoCommitAfterPrepare,
+        prepare = prepare,
+        afterPrepare = afterPrepare,
+    )
+
+    private suspend fun <P, R> withCancelableConnectionInternal(
+        dispatcher: CoroutineDispatcher,
+        isolation: PostgresTransactionIsolation?,
+        logicalHistorySurface: Boolean,
+        autoCommitAfterPrepare: Boolean = false,
+        prepare: (Connection) -> P,
+        afterPrepare: suspend (Connection, P) -> R,
     ): R {
         currentCoroutineContext().ensureActive()
         val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
@@ -251,12 +433,14 @@ public class PostgresDatabase internal constructor(
             notifyStorageHandoff()
         }
         return withContext(dispatcher) {
+            val tagHandle = LogicalStatementTagHandle(physicalSchema = schema)
             val lease = JdbcCancelLease(
                 dataSource = appDataSource,
                 job = currentCoroutineContext()[Job],
                 requestToken = requestToken,
-                txKind = "direct",
+                txKind = if (logicalHistorySurface) "direct_tx" else "direct",
                 onStorageHandoff = onHandoff,
+                tagHandle = tagHandle,
             )
             var conn: Connection? = null
             var primaryError: Throwable? = null
@@ -266,16 +450,30 @@ public class PostgresDatabase internal constructor(
                     try {
                         val acquired = lease.acquireConnection()
                         conn = acquired
+                        if (logicalHistorySurface) {
+                            acquired.autoCommit = false
+                            acquired.enterPrimaryLogicalTransactionSurface(
+                                physicalSchema = schema,
+                                isolation = isolation ?: PostgresTransactionIsolation.ReadCommitted,
+                                expectedFinalVersion = pinnedExpectedSchemaVersion.get(),
+                            )
+                        }
                         prepared = prepare(acquired)
                     } catch (error: Throwable) {
                         throw lease.finishWithFailure(error)
                     }
                     lease.sealForCommit()
-                    afterPrepare(checkNotNull(conn), prepared)
+                    val activeConn = checkNotNull(conn)
+                    val value = afterPrepare(activeConn, prepared)
+                    if (logicalHistorySurface && autoCommitAfterPrepare && !activeConn.isClosed && !activeConn.autoCommit) {
+                        activeConn.commit()
+                    }
+                    value
                 } catch (error: Throwable) {
                     primaryError = error
                     throw error
                 } finally {
+                    tagHandle.phase = PostgresLogicalPhase.PurePhysical
                     val held = conn
                     if (held != null) {
                         val cleanupError = releaseDirectConnection(held, lease, primaryError)

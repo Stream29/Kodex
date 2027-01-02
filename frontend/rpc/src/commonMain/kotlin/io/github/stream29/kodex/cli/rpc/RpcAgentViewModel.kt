@@ -44,7 +44,10 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
 import io.github.stream29.kodex.app.runtimeconfiguration.withWorkspaceOnlineStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
+import io.github.stream29.kodex.frontend.rpc.projection.PersonalAcpOptionsState
+import io.github.stream29.kodex.frontend.rpc.projection.WorkspaceAgentRecord
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.LlmAdmission
 import io.github.stream29.kodex.app.settings.contract.LlmBlockReason
@@ -174,6 +177,9 @@ internal class RpcAgentViewModel(
     private val coreReady = coreSync.projectState { it == AgentCoreSyncState.Ready }
     override val llmRequestMeta: StateFlow<LlmRequestMeta?> = binding.llmRequestMeta
     override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = binding.acpConfigOptions
+    internal val acpOptionsState: StateFlow<PersonalAcpOptionsState> = binding.acpOptionsState
+    internal val detailFrame: StateFlow<AgentDetailFrame?> = binding.detailFrame
+    internal val unifiedAgentRecord: StateFlow<WorkspaceAgentRecord?> = binding.unifiedAgentRecord
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local, ::report)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     override val latestResponseTpsSample = binding.latestResponseTpsSample
@@ -301,7 +307,10 @@ internal class RpcAgentViewModel(
     }
 
     override fun resume() {
-        if (turnState.value != TurnState.NotActive || binding.controls.value.commands.any { it is TurnControl.Resume }) return
+        if (turnState.value != TurnState.NotActive ||
+            binding.isInternallyBusy ||
+            binding.controls.value.commands.any { it is TurnControl.Resume }
+        ) return
         operate { binding.resume() }
     }
     override fun cancel() {
@@ -413,7 +422,7 @@ internal class RpcAgentViewModel(
         owner.ensureActive()
         binding.ensureActive()
         binding.commandEpoch()
-        check(turnState.value == TurnState.NotActive) { "The Agent is running." }
+        check(turnState.value == TurnState.NotActive && !binding.isInternallyBusy) { "The Agent is running." }
         check(canEditHistory(coreSync.value, turnState.value, state.value.value)) {
             "The Agent is waiting for an event."
         }

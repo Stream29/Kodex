@@ -3,10 +3,10 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDiagnosticContext
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
-import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
 import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -28,18 +28,54 @@ import kotlinx.coroutines.isActive
 private val admissionLogger = KotlinLogging.logger {}
 private const val SlowAdmissionThresholdMs: Long = 500L
 
+/**
+ * Translates a pre-execution §3.5 [CloudTurnRecoveryBlockedException] at the API control boundary
+ * into a fail-closed `UNAVAILABLE` / `NotApplied` [BusinessRejected], preserving the original cause.
+ */
+internal fun CloudTurnRecoveryBlockedException.toApiControlUnavailableRejection(): BusinessRejected =
+    BusinessRejected(
+        code = BusinessErrorCode.UNAVAILABLE,
+        effect = BusinessEffect.NotApplied,
+        message = "Cloud turn recovery is in progress.",
+        cause = this,
+    )
+
+/**
+ * Enforces process lifecycle admission followed by the single shared §3.5 [CloudTurnRecoveryGate]
+ * for [channel]. Preserves original drain/shutdown semantics without introducing another state source.
+ */
+internal fun ensureChannelAdmission(
+    ensureLifecycleAdmission: () -> Unit,
+    recoveryGate: CloudTurnRecoveryGate,
+    channel: CloudAdmissionChannel,
+): LiveObservationGeneration {
+    ensureLifecycleAdmission()
+    return recoveryGate.requireAdmissionOpen(channel)
+}
+
+/** Enforces process lifecycle admission followed by §3.5 API control admission on [recoveryGate]. */
+internal fun ensureApiControlAdmission(
+    ensureLifecycleAdmission: () -> Unit,
+    recoveryGate: CloudTurnRecoveryGate,
+): LiveObservationGeneration = try {
+    ensureChannelAdmission(ensureLifecycleAdmission, recoveryGate, CloudAdmissionChannel.ApiControl)
+} catch (blocked: CloudTurnRecoveryBlockedException) {
+    throw blocked.toApiControlUnavailableRejection()
+}
+
 /** Writes survive client disconnect; only cancellable reads follow the request lifetime. */
 internal class CloudAdmission(
     private val scope: CoroutineScope,
     private val checkAdmission: () -> Unit,
-    private val preseal: AdmissionPresealController? = null,
+    private val recoveryGate: CloudTurnRecoveryGate? = null,
+    private val recoveryChannel: CloudAdmissionChannel = CloudAdmissionChannel.ApiControl,
 ) {
     private val operations: CoroutineScope = scope.supervisorChildScope()
 
     fun ensureAdmission() {
         if (!scope.isActive) throw BackendStopping()
-        if (preseal?.isSealed == true) throw AdmissionPresealedException(operationNotStarted = false)
         checkAdmission()
+        recoveryGate?.requireAdmissionOpen(recoveryChannel)
     }
 
     inline fun <T> read(block: () -> T): T {
@@ -62,70 +98,42 @@ internal class CloudAdmission(
         val callerContext = currentCoroutineContext()
         callerContext.ensureActive()
         ensureOperationAdmission()
-        // Track detached host-managed writes for pre-seal join even if the HTTP caller disconnects.
-        val presealLease = preseal?.let { controller ->
-            controller.tryEnter(PresealInFlightKind.BackgroundDispatch)
-                ?: throw AdmissionPresealedException(operationNotStarted = true)
+        val principalContext = if (includeUser) {
+            val agentCaller = callerContext[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
+            userContextElement(currentUser()) + agentCaller
+        } else {
+            EmptyCoroutineContext
         }
+        val otelContext = Context.current()
+        val otelElement = if (otelContext !== Context.root()) otelContext.asContextElement() else EmptyCoroutineContext
+        val diagContext = callerContext[PostgresDiagnosticContext] ?: PostgresDiagnosticContext.create()
+
         val launchedAt = TimeSource.Monotonic.markNow()
         val dispatchWaitMs = AtomicLong(-1L)
         val operationMs = AtomicLong(-1L)
         val operationCompletedAt = AtomicReference<TimeMark?>(null)
         val operationOutcome = AtomicReference("not_started")
-        val diagContext = callerContext[PostgresDiagnosticContext] ?: PostgresDiagnosticContext.create()
 
-        val operation = try {
-            val principalContext = if (includeUser) {
-                val agentCaller = callerContext[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
-                userContextElement(currentUser()) + agentCaller
-            } else {
-                EmptyCoroutineContext
-            }
-            val otelContext = Context.current()
-            val otelElement = if (otelContext !== Context.root()) otelContext.asContextElement() else EmptyCoroutineContext
-            operations.async(
-                principalContext + otelElement + diagContext,
-                start = kotlinx.coroutines.CoroutineStart.LAZY,
-            ) {
-                val startedAt = TimeSource.Monotonic.markNow()
-                dispatchWaitMs.set(launchedAt.elapsedNow().inWholeMilliseconds)
-                try {
-                    ensureOperationAdmission(allowPresealedAlreadyAdmitted = presealLease != null)
-                    val value = block()
-                    operationOutcome.set("ok")
-                    value
-                } catch (cancelled: CancellationException) {
-                    operationOutcome.set("cancelled")
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    operationOutcome.set(failure::class.simpleName ?: "error")
-                    throw failure
-                } finally {
-                    operationMs.set(startedAt.elapsedNow().inWholeMilliseconds)
-                    operationCompletedAt.set(TimeSource.Monotonic.markNow())
-                }
-            }
-        } catch (launchFailure: Throwable) {
-            presealLease?.close()
-            throw launchFailure
-        }
-        // Release the lease strictly on Job completion so cancellation before first dispatch
-        // and any structured child coroutines are always covered without leaking or releasing early.
-        if (presealLease != null) {
+        val operation = operations.async(
+            principalContext + otelElement + diagContext,
+        ) {
+            val startedAt = TimeSource.Monotonic.markNow()
+            dispatchWaitMs.set(launchedAt.elapsedNow().inWholeMilliseconds)
             try {
-                operation.invokeOnCompletion { presealLease.close() }
-            } catch (hookFailure: Throwable) {
-                operation.cancel()
-                presealLease.close()
-                throw hookFailure
+                ensureOperationAdmission()
+                val value = block()
+                operationOutcome.set("ok")
+                value
+            } catch (cancelled: CancellationException) {
+                operationOutcome.set("cancelled")
+                throw cancelled
+            } catch (failure: Throwable) {
+                operationOutcome.set(failure::class.simpleName ?: "error")
+                throw failure
+            } finally {
+                operationMs.set(startedAt.elapsedNow().inWholeMilliseconds)
+                operationCompletedAt.set(TimeSource.Monotonic.markNow())
             }
-        }
-        try {
-            operation.start()
-        } catch (startFailure: Throwable) {
-            operation.cancel()
-            presealLease?.close()
-            throw startFailure
         }
         var awaitExit = "completed"
         var operationCancelRequested = false
@@ -197,16 +205,15 @@ internal class CloudAdmission(
         }
     }
 
-    private fun ensureOperationAdmission(allowPresealedAlreadyAdmitted: Boolean = false) {
+    private fun ensureOperationAdmission() {
         try {
-            if (!scope.isActive) throw BackendStopping()
-            if (!allowPresealedAlreadyAdmitted && preseal?.isSealed == true) {
-                throw AdmissionPresealedException(operationNotStarted = true)
-            }
-            checkAdmission()
+            ensureAdmission()
         } catch (failure: BackendStopping) {
             // The operation body has not begun. A later rejection inside it cannot make this claim.
             throw failure.beforeOperation()
+        } catch (failure: CloudTurnRecoveryBlockedException) {
+            // The operation body has not begun; fail closed with UNAVAILABLE / NotApplied.
+            throw failure.toApiControlUnavailableRejection()
         }
     }
 

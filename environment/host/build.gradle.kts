@@ -7,6 +7,7 @@ plugins {
 dependencies {
     api(project(":environment-protocol"))
     api(project(":auth-contract"))
+    implementation(project(":utils-coroutines"))
     implementation(project(":utils-diagnostics"))
     api(project(":agent-core-identity"))
     api(project(":utils-shell-client"))

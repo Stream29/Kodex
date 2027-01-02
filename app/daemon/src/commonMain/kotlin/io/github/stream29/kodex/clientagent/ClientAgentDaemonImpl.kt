@@ -1481,7 +1481,7 @@ private fun EnvironmentControlFrame.diagnosticContext(): String = when (this) {
     is EnvironmentControlFrame.AcpLocalPromptStageChunk -> "AcpLocalPromptStageChunk (agent=${call.agentId}, callId=${call.callId}, stageId=$stageId, chunkSeq=$chunkSeq)"
     is EnvironmentControlFrame.AcpLocalPromptStageAbort -> "AcpLocalPromptStageAbort (agent=${call.agentId}, callId=${call.callId}, stageId=$stageId)"
     is EnvironmentControlFrame.AcpLocalPromptStageResult -> "AcpLocalPromptStageResult (agent=${call.agentId}, callId=${call.callId}, stageId=${outcome.stageId})"
-    is EnvironmentControlFrame.AcpLocalPromptAuthorize -> "AcpLocalPromptAuthorize (agent=${authorization.binding.call.agentId}, callId=${authorization.binding.call.callId}, stageId=${authorization.stageId}, isCompact=${authorization.isCompact})"
+    is EnvironmentControlFrame.AcpLocalPromptAuthorize -> "AcpLocalPromptAuthorize (agent=${authorization.binding.call.agentId}, callId=${authorization.binding.call.callId}, stageId=${authorization.stageId}, step=${authorization.step.index}, kind=${authorization.step.kind})"
     is EnvironmentControlFrame.AcpLocalPromptCancel -> "AcpLocalPromptCancel (agent=${binding.call.agentId}, callId=${binding.call.callId}, cancelSeq=$cancelSeq, fenced=$cancelUnfencedConfirmed)"
     is EnvironmentControlFrame.AcpLocalPromptCancelAck -> "AcpLocalPromptCancelAck (agent=${call.agentId}, callId=${call.callId}, cancelSeq=$cancelSeq, status=$status)"
     is EnvironmentControlFrame.AcpLocalConfigWrite -> "AcpLocalConfigWrite (agent=${binding.call.agentId}, callId=${binding.call.callId}, opId=$opId, configId=$configId)"

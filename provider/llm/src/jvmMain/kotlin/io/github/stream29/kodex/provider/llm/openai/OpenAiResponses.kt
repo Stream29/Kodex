@@ -17,8 +17,6 @@ internal object OpenAiResponses : ResponsesPolicy {
     override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long) =
         estimateHistoryItemsTokens(ModelHistoryProjection(agentId, revertClock).project(prepared))
 
-    override fun canReplayPruned(candidate: CompactionPoint.Pruned, model: OpenAiModelId) = true
-
     override fun output(item: ResponseItem.HistoryItem, index: Int, tools: List<ToolSpec>) =
         if (item is ResponseItem.Reasoning) item.copy(encryptedContent = item.encryptedContent?.takeIf { it.isNotBlank() })
         else item

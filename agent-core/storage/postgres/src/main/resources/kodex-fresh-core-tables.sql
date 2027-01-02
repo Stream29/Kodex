@@ -1,8 +1,12 @@
--- Final-state PostgreSQL v33 fresh-schema core tables owned by :agent-core-storage-postgres.
+-- Final-state fresh-schema core tables owned by :agent-core-storage-postgres
+-- (R5 §2.1 / M4 + RL33 §7/§8 first-edge unified cutover; schema version decoupled per DBXYZ).
 -- Stage 2 of coreDdlForSchema (empty schemas only): caller owns the transaction and sets
 -- search_path to <quoted_target_schema>, pg_catalog, pg_temp after Stage 1 (backend identity:
 -- schema_version, tenants, users, identity triggers, agent_frozen_outcome_valid(jsonb),
 -- agent_pending_items_valid(jsonb, boolean)).
+-- Legacy catalog_owner_revision table, agents.catalog_frontier, and agents.turn_open are hard-cut
+-- here (replaced by R5 projection columns + RL33 agents.turn_status and agent_acp_session_cursors);
+-- private projection lanes (projection_lane, projection_change) are delivered in Stage 7.
 -- Contains zero drops, zero backfill DML, and zero role-specific grants.
 
 CREATE TABLE agents (
@@ -26,11 +30,34 @@ CREATE TABLE agents (
     terminal_session_clock BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_terminal_session_clock_check CHECK (terminal_session_clock >= 0),
     terminal_auth_floor BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_terminal_auth_floor_check CHECK (terminal_auth_floor >= 0 AND terminal_auth_floor <= terminal_session_clock),
     turn_clock BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_turn_clock_check CHECK (turn_clock >= 0),
-    turn_open BOOLEAN NOT NULL DEFAULT FALSE CONSTRAINT agents_turn_open_check CHECK (NOT turn_open OR turn_clock > 0),
+    turn_status TEXT NOT NULL DEFAULT 'parked' CONSTRAINT agents_turn_status_check CHECK (
+        turn_status IN ('parked', 'open', 'interrupted')
+        AND (turn_status = 'parked' OR turn_clock > 0)
+    ),
     cwd_environment TEXT NOT NULL CONSTRAINT agents_cwd_environment_check CHECK (cwd_environment ~ '[^[:space:]]'),
     cwd_path TEXT NOT NULL CONSTRAINT agents_cwd_path_check CHECK (cwd_path ~ '[^[:space:]]'),
     provider_config JSONB NOT NULL,
-    catalog_frontier TEXT,
+    durable_phase TEXT NOT NULL CONSTRAINT agents_durable_phase_check CHECK (
+        durable_phase IN (
+            'empty',
+            'user_message',
+            'assistant_commentary',
+            'completed_success',
+            'completed_failure',
+            'completed_cancelled',
+            'tool_pending',
+            'await_pending',
+            'tool_completed',
+            'resuming'
+        )
+    ),
+    has_pending_ask BOOLEAN NOT NULL,
+    root_agent_id INTEGER NOT NULL,
+    head_commit_index BIGINT NOT NULL CONSTRAINT agents_head_commit_index_check CHECK (head_commit_index >= 0),
+    durable_version BIGINT NOT NULL CONSTRAINT agents_durable_version_check CHECK (durable_version > 0),
+    child_count BIGINT NOT NULL CONSTRAINT agents_child_count_check CHECK (child_count >= 0),
+    activity_at TIMESTAMPTZ,
+    cancelling_handoff_pending BOOLEAN NOT NULL DEFAULT FALSE,
     FOREIGN KEY (owner_user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE,
     CONSTRAINT agents_provider_config_check CHECK ((
         CASE provider_config->>'type'
@@ -46,23 +73,12 @@ CREATE TABLE agents (
             ELSE FALSE
         END
     ) IS TRUE),
-    CONSTRAINT agents_catalog_frontier_check CHECK (
-        (
-            parent_agent_id IS NULL
-            AND catalog_frontier IS NOT NULL
-            AND catalog_frontier IN (
-                'tool_pending',
-                'await_pending',
-                'empty',
-                'error',
-                'completed_success',
-                'resuming',
-                'user_message',
-                'tool_completed',
-                'assistant_commentary'
-            )
+    CONSTRAINT agents_root_agent_id_check CHECK (
+        root_agent_id >= 0
+        AND (
+            (parent_agent_id IS NULL AND root_agent_id = agent_id)
+            OR (parent_agent_id IS NOT NULL AND root_agent_id <> agent_id)
         )
-        OR (parent_agent_id IS NOT NULL AND catalog_frontier IS NULL)
     )
 );
 
@@ -76,24 +92,28 @@ CREATE INDEX idx_agents_acp_client_config
 CREATE INDEX idx_agents_responses_provider
     ON agents ((provider_config->>'providerId'))
     WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL;
-CREATE INDEX idx_agents_turn_open ON agents (agent_id) WHERE turn_open;
-CREATE INDEX idx_agents_owner_unarchived_updated
-    ON agents (owner_user_id, updated_at DESC NULLS LAST, agent_id DESC)
-    WHERE parent_agent_id IS NULL AND archived_at IS NULL;
+CREATE INDEX idx_agents_turn_non_parked ON agents (agent_id) WHERE turn_status <> 'parked';
+CREATE INDEX idx_agents_cancelling_handoff ON agents (agent_id) WHERE cancelling_handoff_pending;
 CREATE INDEX idx_agents_tenant_owner_env
     ON agents (tenant_id, owner_user_id, cwd_environment);
-CREATE INDEX idx_agents_roots_owner_env_cwd
-    ON agents (tenant_id, owner_user_id, cwd_environment, cwd_path)
+CREATE INDEX idx_agents_roots_owner_updated
+    ON agents (tenant_id, owner_user_id, updated_at DESC NULLS LAST, agent_id DESC)
     WHERE parent_agent_id IS NULL;
-
-CREATE TABLE catalog_owner_revision (
-    tenant_id TEXT NOT NULL,
-    owner_user_id TEXT NOT NULL,
-    slot SMALLINT NOT NULL CONSTRAINT catalog_owner_revision_slot_check CHECK (slot BETWEEN 0 AND 31),
-    revision xid8 NOT NULL,
-    PRIMARY KEY (tenant_id, owner_user_id, slot),
-    FOREIGN KEY (owner_user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE
-);
+CREATE INDEX idx_agents_roots_owner_unarchived_updated
+    ON agents (tenant_id, owner_user_id, updated_at DESC NULLS LAST, agent_id DESC)
+    WHERE parent_agent_id IS NULL AND archived_at IS NULL;
+CREATE INDEX idx_agents_roots_owner_env_cwd_updated
+    ON agents (tenant_id, owner_user_id, cwd_environment, cwd_path, updated_at DESC NULLS LAST, agent_id DESC)
+    WHERE parent_agent_id IS NULL;
+CREATE INDEX idx_agents_roots_owner_env_cwd_unarchived_updated
+    ON agents (tenant_id, owner_user_id, cwd_environment, cwd_path, updated_at DESC NULLS LAST, agent_id DESC)
+    WHERE parent_agent_id IS NULL AND archived_at IS NULL;
+CREATE INDEX idx_agents_subagent_await
+    ON agents (parent_agent_id, agent_id)
+    WHERE parent_agent_id IS NOT NULL AND durable_phase = 'await_pending';
+CREATE INDEX idx_agents_subagent_history
+    ON agents (parent_agent_id, activity_at DESC NULLS LAST, agent_id DESC)
+    WHERE parent_agent_id IS NOT NULL AND durable_phase <> 'await_pending';
 
 CREATE TABLE agent_commits (
     id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -195,6 +215,25 @@ CREATE TABLE agent_compact_receipts (
     CONSTRAINT agent_compact_receipts_followup_check CHECK (
         execution_followup IN ('continued', 'parked', 'blocked')
     )
+);
+
+CREATE TABLE agent_acp_session_cursors (
+    agent_id INTEGER NOT NULL,
+    client_config_id TEXT NOT NULL,
+    cwd_environment TEXT NOT NULL,
+    cwd_path TEXT NOT NULL,
+    external_session_id TEXT NOT NULL,
+    through_commit_index BIGINT NOT NULL,
+    through_part_index INTEGER NOT NULL,
+    CONSTRAINT agent_acp_session_cursors_pkey PRIMARY KEY (agent_id),
+    CONSTRAINT agent_acp_session_cursors_agent_id_fkey
+        FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE,
+    CONSTRAINT agent_acp_session_cursors_agent_id_check CHECK (agent_id >= 0),
+    CONSTRAINT agent_acp_session_cursors_client_config_id_check CHECK (client_config_id ~ '[^[:space:]]'),
+    CONSTRAINT agent_acp_session_cursors_cwd_environment_check CHECK (cwd_environment ~ '[^[:space:]]'),
+    CONSTRAINT agent_acp_session_cursors_cwd_path_check CHECK (cwd_path ~ '[^[:space:]]'),
+    CONSTRAINT agent_acp_session_cursors_external_session_id_check CHECK (external_session_id ~ '[^[:space:]]'),
+    CONSTRAINT agent_acp_session_cursors_through_check CHECK (through_commit_index > 0 AND through_part_index >= 0)
 );
 
 CREATE TABLE pending_events (

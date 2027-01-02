@@ -1,12 +1,23 @@
 package io.github.stream29.kodex.provider.llm.openai
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TokenCountDiagnostics
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.ExecutionBoundary
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
-import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -63,17 +74,34 @@ internal data class ResponsesTurnBaseline(
 )
 
 /**
- * Uncommitted continuation candidate staged when `response.completed` is observed
- * and promoted to [ResponsesTurnBaseline] only after durable storage commit succeeds.
+ * WebSocket v2 continuation payload attached to a [ResponsesTurnCandidate].
+ * Promoted to [ResponsesTurnBaseline] only once the owning candidate is proved
+ * durably committed in the next [ModelWindow] on the same live connection generation.
  */
-internal data class ResponsesTurnCandidate(
-    val scopeIdentity: ResponsesTurnScopeIdentity,
+internal data class ResponsesWsBaselineCandidate(
     val connectionGeneration: Long,
-    val requestToken: Long,
-    val expectedFrontier: MainTrackFrontier,
     val fullRequest: ResponsesApiRequest,
     val responseId: String,
     val outputItems: List<ResponseItem>,
+)
+
+/**
+ * Uncommitted attempt candidate staged after a clean `response.completed`.
+ * Never used directly as a wire baseline or routing hint until the subsequent
+ * [ModelWindow] proves that its exact commit group was durably persisted.
+ */
+internal data class ResponsesTurnCandidate(
+    val scopeIdentity: ResponsesTurnScopeIdentity,
+    val requestToken: Long,
+    val expectedFrontier: MainTrackFrontier,
+    val expectedHead: HistoryPosition?,
+    val expectedCheckpoint: HistoryPosition?,
+    val logicalRequestId: String,
+    val responseId: String?,
+    val committedParts: List<AgentCommit>,
+    val expectedToolCallIds: List<String>,
+    val confirmedTurnState: String?,
+    val wsBaseline: ResponsesWsBaselineCandidate? = null,
 )
 
 /** Owned by one OpenAI provider for one turn. Only OAuth opens a transport. */
@@ -94,12 +122,20 @@ internal class ResponsesTurnSession(
         get() = synchronized(lock) { transportSession?.isWebSocketDisabledForTurn == true }
 
     /**
-     * Begins a single logical sampling attempt within this Turn.
+     * Begins a single logical sampling attempt at the durable [boundary] and [window].
      *
-     * A changed execution route, credential, Turn or window invalidates both the
-     * connection baseline and the confirmed routing state before the next request.
+     * Any scope, turn, window, credential, or catalog change invalidates prior state.
+     * Within the same scope, a previously staged [pendingCandidate] is promoted to
+     * [baseline] / [confirmedTurnState] iff [window] proves its exact commit group
+     * was durably persisted (and, for WS continuation, the same live connection
+     * generation is still open). An uncommitted candidate never substitutes for
+     * durable state and clears prior continuation state.
      */
-    fun beginRequest(scopeIdentity: ResponsesTurnScopeIdentity): Long {
+    fun beginRequest(
+        scopeIdentity: ResponsesTurnScopeIdentity,
+        boundary: ExecutionBoundary,
+        window: ModelWindow,
+    ): Long {
         val toReset: OpenAiResponsesTurnSession?
         val toClose: OpenAiResponsesTurnSession?
         val token: Long
@@ -108,31 +144,71 @@ internal class ResponsesTurnSession(
             val previous = lastScopeIdentity
             val catalogChanged = previous != null && previous.catalogIdentity != scopeIdentity.catalogIdentity
             val scopeChanged = previous != null && previous != scopeIdentity
-            if (catalogChanged) {
-                baseline = null
-                pendingCandidate = null
-                confirmedTurnState = null
-                toClose = transportSession
-                transportSession = null
-                toReset = null
-            } else if (scopeChanged) {
-                baseline = null
-                pendingCandidate = null
-                confirmedTurnState = null
-                toClose = null
-                toReset = transportSession
-            } else {
-                toClose = null
-                toReset = null
+            when {
+                catalogChanged -> {
+                    baseline = null
+                    pendingCandidate = null
+                    confirmedTurnState = null
+                    toClose = transportSession
+                    transportSession = null
+                    toReset = null
+                }
+                scopeChanged -> {
+                    baseline = null
+                    pendingCandidate = null
+                    confirmedTurnState = null
+                    toClose = null
+                    toReset = transportSession
+                }
+                else -> {
+                    toClose = null
+                    toReset = null
+                    reconcileStagedCandidateLocked(scopeIdentity, boundary, window)
+                }
             }
             lastScopeIdentity = scopeIdentity
             token = ++nextRequestToken
             activeRequestToken = token
-            pendingCandidate = null
         }
         toClose?.close()
         toReset?.resetConnection()
         return token
+    }
+
+    private fun reconcileStagedCandidateLocked(
+        scopeIdentity: ResponsesTurnScopeIdentity,
+        boundary: ExecutionBoundary,
+        window: ModelWindow,
+    ) {
+        val transport = transportSession
+        val liveGeneration = if (transport?.isConnectionOpen == true) transport.currentConnectionGeneration else null
+        val staged = pendingCandidate
+        pendingCandidate = null
+        if (staged != null) {
+            if (staged.scopeIdentity == scopeIdentity && staged.isDurablyCommittedIn(boundary, window)) {
+                confirmedTurnState = staged.confirmedTurnState
+                val ws = staged.wsBaseline
+                baseline = if (ws != null && liveGeneration == ws.connectionGeneration && ws.responseId.isNotBlank()) {
+                    ResponsesTurnBaseline(
+                        scopeIdentity = scopeIdentity,
+                        connectionGeneration = ws.connectionGeneration,
+                        lastRequest = ws.fullRequest,
+                        lastResponseId = ws.responseId,
+                        lastOutputItems = ws.outputItems,
+                    )
+                } else {
+                    null
+                }
+            } else {
+                baseline = null
+                confirmedTurnState = null
+            }
+            return
+        }
+        val current = baseline ?: return
+        if (current.scopeIdentity != scopeIdentity || liveGeneration != current.connectionGeneration) {
+            baseline = null
+        }
     }
 
     fun turnStateFor(requestToken: Long): String? = synchronized(lock) {
@@ -179,7 +255,8 @@ internal class ResponsesTurnSession(
      * Selects [OpenAiResponsesWireSelection.Incremental] iff the active WebSocket
      * connection generation, Turn scope identity, all non-input request properties,
      * and strict `I == P ++ O ++ D` (`D` non-empty) prefix equality all hold.
-     * Any mismatch clears the stale baseline and returns [OpenAiResponsesWireSelection.Full].
+     * Any mismatch or reconnection clears the stale baseline and returns
+     * [OpenAiResponsesWireSelection.Full].
      */
     fun selectWireRequest(
         requestToken: Long,
@@ -216,46 +293,29 @@ internal class ResponsesTurnSession(
         )
     }
 
-    /** Stages a candidate after `response.completed` without publishing it as baseline yet. */
+    /**
+     * Stages an uncommitted attempt candidate after a verified `response.completed`.
+     * Clears any older [baseline] so only a durably verified commit of this attempt can
+     * become the next continuation anchor.
+     */
     fun stageCandidate(candidate: ResponsesTurnCandidate): Boolean = synchronized(lock) {
-        val transport = transportSession
         if (closed || activeRequestToken != candidate.requestToken || lastScopeIdentity != candidate.scopeIdentity) {
             return@synchronized false
         }
-        if (candidate.responseId.isBlank() ||
-            transport == null ||
-            !transport.isConnectionOpen ||
-            transport.currentConnectionGeneration != candidate.connectionGeneration
-        ) {
-            pendingCandidate = null
-            baseline = null
-            return@synchronized false
+        val transport = transportSession
+        val validWs = candidate.wsBaseline?.takeIf { ws ->
+            ws.responseId.isNotBlank() &&
+                transport != null &&
+                transport.isConnectionOpen &&
+                transport.currentConnectionGeneration == ws.connectionGeneration
         }
-        pendingCandidate = candidate
+        baseline = null
+        pendingCandidate = candidate.copy(wsBaseline = validWs)
+        activeRequestToken = null
         true
     }
 
-    /**
-     * Publishes a previously staged [candidate] as the active [ResponsesTurnBaseline]
-     * only after durable storage commit succeeds on the same live connection generation.
-     */
-    fun confirmRequest(
-        requestToken: Long,
-        expected: MainTrackFrontier,
-        candidate: ResponsesTurnCandidate?,
-        turnState: String?,
-    ) = synchronized(lock) {
-        if (closed || activeRequestToken != requestToken) return@synchronized
-        confirmedTurnState = turnState
-        val transport = transportSession
-        baseline = candidate?.confirmedBaseline(pendingCandidate, expected, requestToken, lastScopeIdentity) {
-            if (transport?.isConnectionOpen == true) transport.currentConnectionGeneration else null
-        }
-        pendingCandidate = null
-        activeRequestToken = null
-    }
-
-    /** Clears transport state after a failed or aborted request. */
+    /** Clears transport continuation state after a failed, intercepted, or aborted attempt. */
     fun finishWithoutBaseline(requestToken: Long) {
         synchronized(lock) {
             if (activeRequestToken != requestToken) return
@@ -267,15 +327,18 @@ internal class ResponsesTurnSession(
     }
 
     /**
-     * Clears the in-memory continuation baseline while keeping a still-healthy
-     * WebSocket connection open (used before single full-request recovery after
-     * an explicit missing-continuation error).
+     * Clears in-memory continuation baseline and turn state while keeping a healthy
+     * WebSocket connection open (used after explicit `previous_response_id` rejection).
      */
-    fun clearBaseline() {
+    fun clearBaseline(requestToken: Long? = null) {
         synchronized(lock) {
+            if (requestToken != null && activeRequestToken != null && activeRequestToken != requestToken) return
             pendingCandidate = null
             baseline = null
             confirmedTurnState = null
+            if (requestToken != null && activeRequestToken == requestToken) {
+                activeRequestToken = null
+            }
         }
     }
 
@@ -305,12 +368,63 @@ internal class ResponsesTurnSession(
     }
 }
 
-internal inline fun ResponsesTurnCandidate.confirmedBaseline(
-    staged: ResponsesTurnCandidate?, expected: MainTrackFrontier, token: Long,
-    scope: ResponsesTurnScopeIdentity?, openGeneration: () -> Long?,
-): ResponsesTurnBaseline? = if (staged === this && expectedFrontier == expected &&
-    requestToken == token && scopeIdentity == scope && openGeneration() == connectionGeneration
-) ResponsesTurnBaseline(scopeIdentity, connectionGeneration, fullRequest, responseId, outputItems) else null
+/**
+ * Verifies solely from the durable [boundary] and [window] that this uncommitted
+ * attempt's exact commit group was durably persisted at `expectedHead.commitIndex + 1`.
+ */
+internal fun ResponsesTurnCandidate.isDurablyCommittedIn(
+    boundary: ExecutionBoundary,
+    window: ModelWindow,
+): Boolean {
+    if (boundary.frontier.revertClock != expectedFrontier.revertClock ||
+        boundary.frontier.turnClock != expectedFrontier.turnClock
+    ) {
+        return false
+    }
+    val head = boundary.head ?: return false
+    val prevHead = expectedHead ?: return false
+    if (prevHead.commitIndex == Long.MAX_VALUE) return false
+    val expectedCommitIndex = prevHead.commitIndex + 1L
+    if (head.commitIndex < expectedCommitIndex || boundary.frontier.mainTrackIndex < expectedCommitIndex) {
+        return false
+    }
+    if (window.checkpoint?.position != expectedCheckpoint) return false
+    val group = window.suffix.filter { it.commitIndex == expectedCommitIndex }
+    val expectedCount = committedParts.size + if (expectedToolCallIds.isNotEmpty()) 1 else 0
+    if (group.size != expectedCount) return false
+    if (group.any { it.commit is Completed.Failure || it.commit is IndexEvent.Steer.TurnAborted }) return false
+    var matchedReceipt = false
+    for (i in committedParts.indices) {
+        val row = group[i]
+        if (row.partIndex != i || row.commit != committedParts[i]) return false
+        val diagnostics = row.commit.receiptDiagnosticsOrNull()
+        if (diagnostics != null &&
+            diagnostics.responseId == responseId &&
+            diagnostics.responses?.logicalRequestId == logicalRequestId &&
+            diagnostics.responses?.outcome == "Success"
+        ) {
+            matchedReceipt = true
+        }
+    }
+    if (!matchedReceipt) return false
+    if (expectedToolCallIds.isNotEmpty()) {
+        val pendingRow = group[committedParts.size]
+        if (pendingRow.partIndex != committedParts.size) return false
+        val snapshot = pendingRow.commit as? Snapshot.PendingTools ?: return false
+        if (snapshot.items.size != expectedToolCallIds.size) return false
+        for (i in expectedToolCallIds.indices) {
+            val call = snapshot.items[i] as? PendingToolCall ?: return false
+            if (call.callId != expectedToolCallIds[i]) return false
+        }
+    }
+    return true
+}
+
+private fun AgentCommit.receiptDiagnosticsOrNull(): TokenCountDiagnostics? = when (this) {
+    is LlmRequestMeta.Response -> diagnostics
+    is StableResponsesObservation -> diagnostics
+    else -> null
+}
 
 /** Wire alignment alone does not prove that storage will replay every output item. */
 internal fun List<ResponseItem.HistoryItem>.canReplayWebSocketBaseline(): Boolean =

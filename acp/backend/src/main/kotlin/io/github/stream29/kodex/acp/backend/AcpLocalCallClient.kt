@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.acp.contract.AcpCallPin
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
-import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
 import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AcpCallBinding
@@ -30,14 +30,11 @@ public interface AcpLocalCallClient {
     public suspend fun acquire(target: AcpLocalTarget, mode: AcpLocalAcquireMode): AcpLocalAcquireOutcome
     public suspend fun stagePrompt(binding: AcpCallBinding, stageId: String, payloadBytes: ByteArray): AcpLocalStageOutcome
     public suspend fun abortStage(binding: AcpCallBinding, stageId: String)
-    public suspend fun recordCommitIntent(binding: AcpCallBinding, intent: AcpPromptCommitIntent): Boolean
-    public suspend fun recordCommitted(binding: AcpCallBinding, commit: AcpPromptCommit): Boolean
     public suspend fun authorizePrompt(
         binding: AcpCallBinding,
         stageId: String,
-        commit: AcpPromptCommit,
-        writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-        isCompact: Boolean = false,
+        step: AcpWriteStep,
+        writeTimeoutMs: Long,
     ): Boolean
 
     public suspend fun cancelPrompt(
@@ -52,7 +49,8 @@ public interface AcpLocalCallClient {
         opId: String,
         configId: String,
         value: String,
-        timeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
+        step: AcpWriteStep,
+        timeoutMs: Long,
     ): AcpLocalConfigOutcome
 
     /** Streams ordered chunks for one call. Same-replica uses memory; cross-replica uses a bounded Redis stream. */
@@ -70,7 +68,8 @@ public interface AcpLocalCallClient {
         cwd: String,
         launchHash: String,
         externalSessionId: String?,
-    ): Pair<AcpCallIdentity, AcpCallBinding>? = null
+        pin: AcpCallPin,
+    ): Pair<AcpCallIdentity, AcpCallBinding>?
     public suspend fun clearSettledCall(call: AcpCallIdentity): Boolean
     public suspend fun reconcileWatchdogSettled(agentId: AgentId, expiredTurnLeaseId: String?): Boolean = false
     public suspend fun publishConfigProjection(

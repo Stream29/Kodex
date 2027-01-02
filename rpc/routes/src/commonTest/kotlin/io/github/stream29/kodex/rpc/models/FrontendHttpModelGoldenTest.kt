@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.acp.contract.AcpOptionsRevision
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -12,16 +13,28 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.FixedLegacyResponses
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJsonElement
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.PromptCacheKeyChange
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentIdentity
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.ObservationCursor
+import io.github.stream29.kodex.app.sessioncatalog.contract.ProjectionOwner
+import io.github.stream29.kodex.app.sessioncatalog.contract.ProjectionResyncReason
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceSubscribeRequest
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.identity.ResourceOwner
@@ -38,7 +51,11 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.BusinessScope
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
@@ -50,6 +67,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -580,6 +598,10 @@ class FrontendHttpModelGoldenTest {
                 promptCacheKey = PromptCacheKeyChange.Clear,
             ) to
                 """{"type":"responses_preferences","reasoningSummary":null,"reasoningContext":null,"toolChoice":null,"parallelToolCalls":null,"include":["reasoning.encrypted_content"],"text":null,"promptCacheKey":{"type":"clear"}}""",
+            ExecutionConfigurationIntent.ResponsesPreferences(parallelToolCalls = false) to
+                """{"type":"responses_preferences","reasoningSummary":null,"reasoningContext":null,"toolChoice":null,"parallelToolCalls":false,"include":null,"text":null,"promptCacheKey":null}""",
+            ExecutionConfigurationIntent.ResponsesPreferences(parallelToolCalls = true) to
+                """{"type":"responses_preferences","reasoningSummary":null,"reasoningContext":null,"toolChoice":null,"parallelToolCalls":true,"include":null,"text":null,"promptCacheKey":null}""",
         )) {
             val request = TurnControlRequests.SwitchLlm("configure", revertClock, intent, resume = false)
             val wire = """{"commandId":"configure","targetRevertClock":"7","intent":$intentWire,"resume":false}"""
@@ -889,7 +911,50 @@ class FrontendHttpModelGoldenTest {
         val codexProvider = codexRunner.getValue("providerConfig").jsonObject
         assertEquals(JsonPrimitive("codex"), codexProvider["family"])
         assertFalse("autoCompactionTokenLimit" in codexSettings)
+        assertFalse("parallelToolCalls" in codexRunner)
+        assertEquals(JsonPrimitive(true), codexRunner["allowParallelToolCalls"])
         assertEquals(codexCore, BusinessJson.decode(serializer, codexWire))
+        for (allowParallel in listOf(true, false)) {
+            val configuredCore = codexCore.copy(
+                settings = codexCore.settings.copy(
+                    runner = (codexCore.settings.runner as AgentRunnerSettings.Responses).copy(
+                        parallelToolCalls = allowParallel,
+                    ),
+                ),
+            )
+            val snapshot: AgentSnapshotResult = AgentSnapshotResult.Core(
+                head = TimelineHead(RevertClock(0L), 1L),
+                core = configuredCore,
+            )
+            val snapWire = AgentBusinessRoutes.snapshot.encodeValue(snapshot)
+            val snapRoot = Json.parseToJsonElement(snapWire).jsonObject
+            val snapCore = snapRoot.getValue("core").jsonObject
+            val snapSettings = snapCore.getValue("settings").jsonObject
+            val snapRunner = snapSettings.getValue("runner").jsonObject
+            assertFalse("parallelToolCalls" in snapRunner)
+            assertEquals(JsonPrimitive(allowParallel), snapRunner["allowParallelToolCalls"])
+            val decodedSnap = AgentBusinessRoutes.snapshot.decodeValue(snapWire.encodeToByteArray())
+            assertEquals(snapshot, decodedSnap)
+            assertEquals(
+                allowParallel,
+                assertIs<AgentRunnerSettings.Responses>(decodedSnap.core.settings.runner).parallelToolCalls,
+            )
+
+            for (legacyRunner in listOf(
+                JsonObject((snapRunner - "allowParallelToolCalls") + ("parallelToolCalls" to JsonPrimitive(allowParallel))),
+                JsonObject(snapRunner + ("parallelToolCalls" to JsonPrimitive(!allowParallel))),
+            )) {
+                val badSettings = JsonObject(snapSettings + ("runner" to legacyRunner))
+                val badCore = JsonObject(snapCore + ("settings" to badSettings))
+                val badSnap = JsonObject(snapRoot + ("core" to badCore)).toString()
+                assertFailsWith<SerializationException> {
+                    AgentBusinessRoutes.snapshot.decodeValue(badSnap.encodeToByteArray())
+                }
+                assertFailsWith<SerializationException> {
+                    BusinessJson.decode(serializer, badCore.toString())
+                }
+            }
+        }
         for (invalidProvider in listOf(
             """{"family":"unknown","providerId":"p-codex","model":"gpt-5","effort":"high"}""",
             """{"family":"codex","providerId":"p-codex","model":"gpt-5","effort":"high","tier":"default"}""",
@@ -961,6 +1026,63 @@ class FrontendHttpModelGoldenTest {
 
         val withoutPendingIndex = JsonObject(root - "pendingSnapshotIndex").toString()
         assertEquals(core, BusinessJson.decode(serializer, withoutPendingIndex))
+    }
+
+    @Test
+    fun agentReadCommitsReencodesSettingsPayloadWithAllowParallelToolCalls() {
+        val createdAt = Instant.parse("2027-01-02T00:00:00Z")
+        val storedSamples = listOf(
+            Triple(
+                1L,
+                """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env-1","path":"/repo"},"runner":{"type":"responses","providerConfig":{"providerId":"p-legacy","model":"gpt-5"},"parallelToolCalls":false}}""",
+                true,
+            ),
+            Triple(
+                2L,
+                """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env-1","path":"/repo"},"runner":{"type":"responses","providerConfig":{"family":"codex","providerId":"p-codex","model":"gpt-5","effort":"medium"},"parallelToolCalls":true}}""",
+                true,
+            ),
+            Triple(
+                3L,
+                """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env-1","path":"/repo"},"runner":{"type":"responses","providerConfig":{"family":"codex","providerId":"p-codex","model":"gpt-5","effort":"medium"},"allowParallelToolCalls":false}}""",
+                false,
+            ),
+        )
+        val page = AgentCommitsPage(
+            head = TimelineHead(RevertClock(0L), 3L),
+            from = 1L,
+            to = 3L,
+            groups = storedSamples.map { (commitIndex, rawJson, _) ->
+                val commit = CommitType.SnapshotLlmSettings.decodePayloadJson(rawJson)
+                AgentCommitGroup(
+                    commitIndex = commitIndex,
+                    createdAt = createdAt,
+                    commits = listOf(
+                        AgentCommitPart(
+                            partIndex = 0,
+                            commitType = commit.commitType,
+                            payload = commit.encodePayloadJsonElement(),
+                        ),
+                    ),
+                )
+            },
+            hasMore = false,
+        )
+        val wire = AgentBusinessRoutes.readCommits.encodeValue(page)
+        val decoded = AgentBusinessRoutes.readCommits.decodeValue(wire.encodeToByteArray())
+        assertEquals(page, decoded)
+        val wireGroups = Json.parseToJsonElement(wire).jsonObject.getValue("groups").jsonArray
+        assertEquals(storedSamples.size, wireGroups.size)
+        storedSamples.forEachIndexed { idx, (_, _, expectedAllow) ->
+            val wireRunner = wireGroups[idx].jsonObject.getValue("commits").jsonArray.single().jsonObject
+                .getValue("payload").jsonObject.getValue("runner").jsonObject
+            assertFalse("parallelToolCalls" in wireRunner)
+            assertEquals(JsonPrimitive(expectedAllow), wireRunner["allowParallelToolCalls"])
+
+            val decodedRunner = decoded.groups[idx].commits.single().payload.jsonObject.getValue("runner").jsonObject
+            assertFalse("parallelToolCalls" in decodedRunner)
+            assertEquals(JsonPrimitive(expectedAllow), decodedRunner["allowParallelToolCalls"])
+        }
     }
 
     @Test
@@ -1039,6 +1161,76 @@ class FrontendHttpModelGoldenTest {
             assertJsonEquals(expected, route.encodeValue(value))
             assertEquals(value, route.decodeValue(expected.encodeToByteArray()))
         }
+    }
+
+    @Test
+    fun r5ObservationRoutesAndFramesEnforceContract() {
+        assertEquals(listOf("A52", "A72", "A53"), StatelessAgentRoutes.subscriptions.map { it.id })
+        assertEquals("/agents/{agentId}/controls/changes", StatelessAgentRoutes.controlsSnapshot.relativePath)
+        assertEquals(BusinessScope.LiveAgent, StatelessAgentRoutes.controlsSnapshot.scope)
+        assertEquals("/agents/{agentId}/state/changes", StatelessAgentRoutes.agentState.relativePath)
+        assertEquals(BusinessScope.AgentState, StatelessAgentRoutes.agentState.scope)
+
+        assertEquals("G168", GlobalBusinessRoutes.workspaceStateChanges.id)
+        assertEquals("/session-catalog/state/changes", GlobalBusinessRoutes.workspaceStateChanges.relativePath)
+        assertEquals(BusinessScope.PersonalCatalog, GlobalBusinessRoutes.workspaceStateChanges.scope)
+        assertEquals(BusinessHttpMethod.POST, GlobalBusinessRoutes.workspaceStateChanges.method)
+        assertTrue(GlobalBusinessRoutes.workspaceStateChanges in GlobalBusinessRoutes.all)
+        assertTrue(GlobalBusinessRoutes.all.none { it.id == "G87" || it.id == "G146" })
+
+        val largeRev = 9_007_199_254_740_993L
+        for ((rev, revWire) in listOf(
+            AcpOptionsRevision.Available("bridge-1", largeRev) to
+                """{"type":"available","bridgeId":"bridge-1","configRev":"9007199254740993"}""",
+            AcpOptionsRevision.Unbound to """{"type":"unbound"}""",
+            AcpOptionsRevision.Unavailable to """{"type":"unavailable"}""",
+        )) {
+            val frame = AgentDetailFrame(
+                controls = emptyList(),
+                queueVersion = largeRev,
+                internalActiveOrReserved = true,
+                retainedOrClaimed = false,
+                acpOptionsRevision = rev,
+            )
+            val wire = """{"controls":[],"queueVersion":"9007199254740993","internalActiveOrReserved":true,"retainedOrClaimed":false,"acpOptionsRevision":$revWire}"""
+            assertJsonEquals(wire, StatelessAgentRoutes.controlsSnapshot.encodeValue(frame))
+            assertEquals(frame, StatelessAgentRoutes.controlsSnapshot.decodeValue(wire.encodeToByteArray()))
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                AgentDetailFrame.serializer(),
+                """{"controls":[],"queueVersion":"1","internalActiveOrReserved":false,"retainedOrClaimed":false}""",
+            )
+        }
+
+        val tenantId = TenantId("00000000-0000-0000-0000-000000000002")
+        val userId = UserId("00000000-0000-0000-0000-000000000001")
+        val identity = AgentIdentity(tenantId, userId, AgentId(7), AgentId(7), parentAgentId = null)
+        val deletedFrame: AgentStateFrame = AgentStateFrame.Deleted(identity)
+        val deletedWire = """{"type":"deleted","target":{"tenantId":"${tenantId.value}","ownerUserId":"${userId.value}","agentId":7,"rootAgentId":7,"parentAgentId":null}}"""
+        assertJsonEquals(deletedWire, StatelessAgentRoutes.agentState.encodeValue(deletedFrame))
+        assertEquals(deletedFrame, StatelessAgentRoutes.agentState.decodeValue(deletedWire.encodeToByteArray()))
+        val childrenFrame: AgentStateFrame = AgentStateFrame.ChildrenChanged(AgentId(7))
+        val childrenWire = """{"type":"children_changed","parentAgentId":7}"""
+        assertJsonEquals(childrenWire, StatelessAgentRoutes.agentState.encodeValue(childrenFrame))
+        assertEquals(childrenFrame, StatelessAgentRoutes.agentState.decodeValue(childrenWire.encodeToByteArray()))
+
+        val reqSer = WorkspaceSubscribeRequest.serializer()
+        val freshReq = WorkspaceSubscribeRequest()
+        assertJsonEquals("""{"cursor":null}""", BusinessJson.encode(reqSer, freshReq))
+        assertEquals(freshReq, BusinessJson.decode(reqSer, """{"cursor":null}"""))
+        val resumeReq = WorkspaceSubscribeRequest(ObservationCursor("stream-1", largeRev))
+        val resumeReqWire = """{"cursor":{"streamId":"stream-1","offset":"9007199254740993"}}"""
+        assertJsonEquals(resumeReqWire, BusinessJson.encode(reqSer, resumeReq))
+        assertEquals(resumeReq, BusinessJson.decode(reqSer, resumeReqWire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(reqSer, """{"cursor":null,"owner":{"tenantId":"${tenantId.value}","ownerUserId":"${userId.value}"}}""")
+        }
+
+        val resyncFrame: WorkspaceFrame = WorkspaceFrame.Resync(ProjectionOwner(tenantId, userId), ProjectionResyncReason.ReplayUnavailable)
+        val resyncWire = """{"type":"resync","owner":{"tenantId":"${tenantId.value}","ownerUserId":"${userId.value}"},"reason":"replay_unavailable"}"""
+        assertJsonEquals(resyncWire, GlobalBusinessRoutes.workspaceStateChanges.encodeValue(resyncFrame))
+        assertEquals(resyncFrame, GlobalBusinessRoutes.workspaceStateChanges.decodeValue(resyncWire.encodeToByteArray()))
     }
 
     private fun assertJsonEquals(expected: String, actual: String) {

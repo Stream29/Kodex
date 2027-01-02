@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceSubscribeRequest
+import io.github.stream29.kodex.app.sessioncatalog.contract.isValidWorkspaceCursor
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.contract.http.*
 import io.github.stream29.kodex.rpc.models.AgentForkSelection
@@ -14,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
@@ -130,10 +136,18 @@ private class HttpBusinessClient(
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
         require(route.response == BusinessHttpResponse.Snapshot && (finite || route.recovery == BusinessRecovery.RefreshSnapshot))
+        val singleAttempt = if (isWorkspaceStateObservationRoute(route)) Mutex() else null
         return flow {
+            if (singleAttempt != null) {
+                check(singleAttempt.tryLock()) {
+                    "Workspace state stream Flow allows strictly one subscription round; " +
+                        "construct a new WorkspaceSubscribeRequest from the reducer's confirmed cursor to reconnect."
+                }
+            }
+            val openingGuard = strictOpeningGuardFor(route, parameters, body)
             val prepared = prepare(protocolVersion, route, parameters, body)
             try {
-                stream(route, prepared.request()) { deliver { emit(it) }; true }
+                stream(route, prepared.request(), openingGuard = openingGuard) { deliver { emit(it) }; true }
             } catch (failure: CallbackFailure) {
                 throw failure.original
             } catch (failure: BusinessTransportUnavailable) {
@@ -231,6 +245,7 @@ private class HttpBusinessClient(
         request: BusinessHttpRequest,
         healthy: () -> Unit = {},
         onEof: suspend () -> Unit = {},
+        openingGuard: StrictOpeningGuard? = null,
         onValue: suspend (R) -> Boolean,
     ) = withReplyContext(route.id, request) { coroutineScope {
         val first = TimeSource.Monotonic.markNow()
@@ -260,11 +275,12 @@ private class HttpBusinessClient(
             }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
-            var ready = finite || !route.awaitsFirstSnapshot
+            var ready = (finite || !route.awaitsFirstSnapshot) && openingGuard == null
             var eof = false
             while (true) {
+                val readWait = if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow())
                 val frame = reader.frame(
-                    route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,
+                    route.budget.responseBytes, readWait, finite && openingGuard == null,
                 ) ?: run {
                     eof = true
                     break
@@ -272,19 +288,142 @@ private class HttpBusinessClient(
                 when (val decoded = decodeReply("SSE frame (HTTP ${reply.status})") {
                     BusinessSse.decodeFrame(frame, checkNotNull(route.response.event), route.responseSerializer)
                 }) {
-                    null -> if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
+                    null -> {
+                        if (!ready && openingGuard != null) {
+                            openingGuard.onKeepaliveBeforeFirst(reply.status)
+                        }
+                        if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
+                    }
                     is BusinessSseFrame.Error -> throw reportedError(route, request, reply, decoded.error, committed = true)
                     is BusinessSseFrame.Value -> {
+                        if (!ready && openingGuard != null) {
+                            openingGuard.validateFirstBusinessFrame(decoded.value, reply.status)
+                        }
                         ready = true
                         if (first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
                         if (!onValue(decoded.value)) break
                     }
                 }
             }
-            if (eof) onEof()
+            if (eof) {
+                if (!ready && openingGuard != null) {
+                    throw BusinessTransportUnavailable(
+                        "Zero-frame EOF before first valid business frame (HTTP ${reply.status})",
+                    )
+                }
+                onEof()
+            }
         }
     } }
 }
+
+private sealed interface StrictOpeningGuard {
+    fun onKeepaliveBeforeFirst(status: Int): Nothing
+
+    fun validateFirstBusinessFrame(value: Any?, status: Int)
+
+    class WorkspaceStateChanges(
+        private val request: WorkspaceSubscribeRequest,
+    ) : StrictOpeningGuard {
+        override fun onKeepaliveBeforeFirst(status: Int): Nothing =
+            invalidReply("Workspace state stream (HTTP $status) received keepalive before first valid business frame")
+
+        override fun validateFirstBusinessFrame(value: Any?, status: Int) {
+            val frame = value as? WorkspaceFrame
+                ?: invalidReply("Workspace state stream (HTTP $status) first frame was not a WorkspaceFrame")
+            val requestedCursor = request.cursor
+            val legal = when (frame) {
+                is WorkspaceFrame.Resync -> true
+                is WorkspaceFrame.SnapshotBegin -> requestedCursor == null
+                is WorkspaceFrame.Ready ->
+                    requestedCursor != null && frame.resumed && frame.cursor == requestedCursor
+                is WorkspaceFrame.SnapshotChunk,
+                is WorkspaceFrame.SnapshotEnd,
+                is WorkspaceFrame.Delta,
+                -> false
+            }
+            if (!legal) {
+                invalidReply(
+                    "Workspace state stream (HTTP $status) received illegal first business frame " +
+                        "${frame::class.simpleName} (resumeRequested=${requestedCursor != null})",
+                )
+            }
+        }
+    }
+
+    class AgentStateObservation(
+        private val expectedTargetAgentId: AgentId,
+    ) : StrictOpeningGuard {
+        override fun onKeepaliveBeforeFirst(status: Int): Nothing =
+            invalidReply("Agent state stream (HTTP $status) received keepalive before initial target Snapshot")
+
+        override fun validateFirstBusinessFrame(value: Any?, status: Int) {
+            val snapshot = value as? AgentStateFrame.Snapshot
+                ?: invalidReply(
+                    "Agent state stream (HTTP $status) first frame must be AgentStateFrame.Snapshot, " +
+                        "got ${value?.let { it::class.simpleName }}",
+                )
+            if (snapshot.targetAgentId != expectedTargetAgentId || snapshot.target.agentId != expectedTargetAgentId) {
+                invalidReply(
+                    "Agent state stream (HTTP $status) initial Snapshot target (${snapshot.targetAgentId}) " +
+                        "did not match requested target ($expectedTargetAgentId)",
+                )
+            }
+        }
+    }
+}
+
+private fun strictOpeningGuardFor(
+    route: BusinessHttpRoute<*, *, *>,
+    parameters: Any?,
+    body: Any?,
+): StrictOpeningGuard? = when {
+    isWorkspaceStateObservationRoute(route) -> {
+        val request = body as? WorkspaceSubscribeRequest ?: throw BusinessCallException(
+            BusinessCallFailure.NotSent,
+            route.id,
+            "Workspace state stream requires WorkspaceSubscribeRequest body.",
+        )
+        val cursor = request.cursor
+        if (cursor != null && !isValidWorkspaceCursor(cursor)) {
+            throw BusinessCallException(
+                BusinessCallFailure.NotSent,
+                route.id,
+                "Workspace state stream cursor is malformed.",
+            )
+        }
+        StrictOpeningGuard.WorkspaceStateChanges(request)
+    }
+
+    isAgentStateObservationRoute(route) -> {
+        val target = (parameters as? BusinessParameters.Agent)?.agentId ?: throw BusinessCallException(
+            BusinessCallFailure.NotSent,
+            route.id,
+            "Agent state stream requires BusinessParameters.Agent target.",
+        )
+        StrictOpeningGuard.AgentStateObservation(target)
+    }
+
+    else -> null
+}
+
+private fun isWorkspaceStateObservationRoute(route: BusinessHttpRoute<*, *, *>): Boolean =
+    route === GlobalBusinessRoutes.workspaceStateChanges || (
+        route.family == BusinessFamily.Global &&
+            route.method == BusinessHttpMethod.POST &&
+            route.relativePath == "/session-catalog/state/changes" &&
+            route.businessMethod == GlobalBusiness::workspaceStateChanges.name &&
+            route.response == BusinessHttpResponse.Snapshot
+        )
+
+private fun isAgentStateObservationRoute(route: BusinessHttpRoute<*, *, *>): Boolean =
+    route === StatelessAgentRoutes.agentState || (
+        route.family == BusinessFamily.Agent &&
+            route.method == BusinessHttpMethod.GET &&
+            route.relativePath == "/agents/{agentId}/state/changes" &&
+            route.businessMethod == AgentBusiness::observeAgentState.name &&
+            route.response == BusinessHttpResponse.Snapshot
+        )
 
 private class CallbackFailure(val original: Throwable) : Exception()
 private inline fun <T> deliver(block: () -> T): T =

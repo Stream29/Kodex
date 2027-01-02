@@ -357,14 +357,13 @@ internal fun CompactionRetainedItem.projectContextRetainedPartOrNull(part: Int):
     if (part < 0) null else projectContextRetainedParts().getOrNull(part)
 
 /**
- * Projects one leaf compaction artifact (`window.artifact` after `expandWindow()`) into `Artifact`
+ * Projects the optional `window.artifact` into `Artifact`
  * parts using the queried [agentId] and [revertClock] for [CompactionPoint.Handoff].
  *
  * [CompactionPoint.Handoff] requires a trusted non-null [agentId] and fails explicitly when
- * missing (never guesses or synthesizes an identity). Unexpanded containers
- * ([CompactionPoint.Pruned], [CompactionPoint.Repaired]) are rejected.
+ * missing (never guesses or synthesizes an identity).
  */
-internal fun CompactionPoint.projectContextArtifactParts(
+internal fun CompactionPoint.Artifact.projectContextArtifactParts(
     agentId: AgentId?,
     revertClock: Long,
 ): List<ContextPublicLeafPart> = when (this) {
@@ -383,13 +382,10 @@ internal fun CompactionPoint.projectContextArtifactParts(
         }
         listOf(textPart(ContextItemKind.CompactionHandoff, render(resolvedAgentId, revertClock)))
     }
-    is CompactionPoint.Pruned,
-    is CompactionPoint.Repaired,
-    -> error("Unexpanded compaction container ${commitType.wireName} is not a leaf artifact.")
 }
 
 /** Single-part lookup on [projectContextArtifactParts] for `Artifact` hover reads. */
-internal fun CompactionPoint.projectContextArtifactPartOrNull(
+internal fun CompactionPoint.Artifact.projectContextArtifactPartOrNull(
     agentId: AgentId?,
     revertClock: Long,
     part: Int,

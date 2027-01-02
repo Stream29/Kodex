@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
 import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnExecutionKeyPrefix
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStreamAppendResult
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStreamBatch
@@ -100,6 +101,19 @@ public interface StreamingLogBackend {
     public suspend fun closeStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean
 }
 
+/** Canonical v0.24.0 Redis streaming/preview cache root under [DefaultTurnExecutionKeyPrefix]. */
+public const val DefaultTurnStreamingKeyPrefix: String = "$DefaultTurnExecutionKeyPrefix:streaming"
+
+/** Derives the streaming/preview cache prefix under [turnKeyPrefix] (strictly fixed to v0.24.0 execution root). */
+public fun turnStreamingKeyPrefix(turnKeyPrefix: String): String {
+    val normalized = turnKeyPrefix.trimEnd(':')
+    require(normalized == DefaultTurnExecutionKeyPrefix) {
+        "v0.24.0 Redis turnKeyPrefix is fixed to '$DefaultTurnExecutionKeyPrefix' " +
+            "(refusing legacy or custom prefix '$normalized')."
+    }
+    return DefaultTurnStreamingKeyPrefix
+}
+
 /**
  * One append-only log per published flow, shared by all readers. TurnStore owns which flow is
  * current; Redis retention is not permission to replay an old generation or a replaced flow.
@@ -108,7 +122,7 @@ public interface StreamingLogBackend {
 public class RedisStreamingStore(
     private val redis: SharedRedisClient,
     private val turnStore: RedisTurnStoreHandle,
-    keyPrefix: String = "kodex:streaming:v1",
+    keyPrefix: String = DefaultTurnStreamingKeyPrefix,
     private val retention: Duration = StreamingContentRetention,
     private val readFallbackInterval: Duration = 1.seconds,
     private val bus: RedisPubSubBus = redis.bus,
@@ -120,7 +134,11 @@ public class RedisStreamingStore(
     override val renewalIntervalMs: Long = (retentionMs / 3L).coerceAtLeast(1L)
 
     init {
-        require(this.keyPrefix.isNotBlank() && retentionMs > 0 && readFallbackInterval.isPositive())
+        require(this.keyPrefix == DefaultTurnStreamingKeyPrefix) {
+            "v0.24.0 RedisStreamingStore keyPrefix is fixed to '$DefaultTurnStreamingKeyPrefix' " +
+                "(refusing legacy or custom prefix '${this.keyPrefix}')."
+        }
+        require(retentionMs > 0 && readFallbackInterval.isPositive())
     }
 
     /**

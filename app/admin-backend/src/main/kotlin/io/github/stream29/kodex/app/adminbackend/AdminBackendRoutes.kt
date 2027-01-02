@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.adminbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.admin.contract.AdminActiveTurnRecord
 import io.github.stream29.kodex.admin.contract.AdminAuditActions
 import io.github.stream29.kodex.admin.contract.AdminAuditOutcome
@@ -41,12 +42,12 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.AdminAuditContext
 import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
 import io.github.stream29.kodex.app.backend.persistence.AdminSystemCounts
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.app.backend.persistence.readClusterInstanceHeartbeats
+import io.github.stream29.kodex.app.backend.persistence.schema.KodexSchemaVersion
 import io.github.stream29.kodex.auth.AdminPasswordHash
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
 import io.github.stream29.kodex.auth.parseIpLiteralBytesOrNull
@@ -89,7 +90,6 @@ import io.ktor.util.toMap
 import java.io.File
 import java.util.UUID
 import java.util.zip.GZIPInputStream
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -116,8 +116,6 @@ internal class AdminBackendDependencies(
     val revokeRemoval: (UserId) -> Unit,
     val checkPostgresReady: suspend () -> Boolean,
     val checkRedisReady: suspend () -> Boolean,
-    val preseal: AdmissionPresealController = AdmissionPresealController.disabled("admin", AdminBackendBuildInfo.version),
-    val isDraining: () -> Boolean = { false },
 ) {
     val hashPermits = Semaphore(4)
 }
@@ -128,15 +126,8 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
             call.respondNoStore(HttpStatusCode.OK, AdminHealthResponse("ok", AdminBackendBuildInfo.version))
         }
         get(AdminRoutes.Readyz) {
-            if (deps.isDraining()) {
-                call.respondNoStore(
-                    HttpStatusCode.ServiceUnavailable,
-                    AdminReadyResponse("not_ready", AdminBackendBuildInfo.version, postgres = false, redis = false),
-                )
-                return@get
-            }
-            val pg = runCatching { deps.checkPostgresReady() }.getOrDefault(false)
-            val rd = runCatching { deps.checkRedisReady() }.getOrDefault(false)
+            val pg = runCatchingCancellable { deps.checkPostgresReady() }.getOrDefault(false)
+            val rd = runCatchingCancellable { deps.checkRedisReady() }.getOrDefault(false)
             val status = if (pg && rd) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
             call.respondNoStore(
                 status,
@@ -459,21 +450,19 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                     val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }
                         .onFailure { if (it is StorageHandoff) throw it }
                         .getOrDefault(false)
-                    val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
-                    val instances = if (redisHealthy) runCatching { readClusterInstanceHeartbeats(deps.redis) }.getOrDefault(emptyList()) else emptyList()
-                    val activeTurnCount = if (redisHealthy) runCatching { deps.turnStore.listActiveAgents(null).size.toLong() }.getOrDefault(0L) else 0L
+                    val redisHealthy = runCatchingCancellable { deps.checkRedisReady() }.getOrDefault(false)
+                    val instances = if (redisHealthy) runCatchingCancellable { readClusterInstanceHeartbeats(deps.redis) }.getOrDefault(emptyList()) else emptyList()
+                    val activeTurnCount = if (redisHealthy) runCatchingCancellable { deps.turnStore.listActiveAgents(null).size.toLong() }.getOrDefault(0L) else 0L
                     val counts = deps.readSystemCountsIfReady(pgHealthy)
                     val activeEnvs = if (pgHealthy) {
                         val sampleLimit = if (redisHealthy) 500 else 1
-                        runCatching {
+                        runCatchingCancellable {
                             deps.adminStore.listEnvironments(null, null, includeRevoked = false, limit = sampleLimit, offset = 0)
-                        }.onFailure { if (it is CancellationException || it is StorageHandoff) throw it }.getOrNull()
+                        }.onFailure { if (it is StorageHandoff) throw it }.getOrNull()
                     } else null
                     val onlineEnvs = if (activeEnvs != null && redisHealthy) {
                         val activeEnvIds = activeEnvs.items.map { it.environmentId }
-                        runCatching { deps.owners.snapshot(activeEnvIds).size.toLong() }
-                            .onFailure { if (it is CancellationException) throw it }
-                            .getOrDefault(0L)
+                        runCatchingCancellable { deps.owners.snapshot(activeEnvIds).size.toLong() }.getOrDefault(0L)
                     } else 0L
                     call.respondNoStore(
                         HttpStatusCode.OK,
@@ -621,7 +610,7 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
                     val pgHealthy = runCatchingCancellable { deps.checkPostgresReady() }
                         .onFailure { if (it is StorageHandoff) throw it }
                         .getOrDefault(false)
-                    val redisHealthy = runCatching { deps.checkRedisReady() }.getOrDefault(false)
+                    val redisHealthy = runCatchingCancellable { deps.checkRedisReady() }.getOrDefault(false)
                     val counts = deps.readSystemCountsIfReady(pgHealthy)
                     call.respondNoStore(
                         HttpStatusCode.OK,
@@ -805,18 +794,27 @@ private fun auditSourceIp(call: ApplicationCall, proxies: TrustedProxyAllowlist)
 }
 
 /**
- * Reads global system counts when the PostgreSQL readiness probe succeeded.
+ * Reads global system counts when the PostgreSQL connectivity probe succeeded.
  *
- * @return queried system counts, or `null` when [pgHealthy] is `false` or the query fails.
+ * Verifies that [AdminSystemCounts.schemaVersion] is a strict canonical three-part schema version
+ * (`D`) via [KodexSchemaVersion.parseStrictOrNull]; otherwise drops the entire counts group to
+ * `null` (preserving grouped-null semantics without falling back to software version `A`) while
+ * propagating coroutine cancellation.
+ *
+ * @return verified system counts, or `null` when [pgHealthy] is `false`, the schema gate fails,
+ *   or the query cannot produce a complete canonical snapshot.
  */
 private suspend fun AdminBackendDependencies.readSystemCountsIfReady(
     pgHealthy: Boolean,
-): AdminSystemCounts? =
-    if (pgHealthy) {
-        runCatchingCancellable { adminStore.readSystemCounts() }
-            .onFailure { if (it is StorageHandoff) throw it }
-            .getOrNull()
-    } else null
+): AdminSystemCounts? {
+    if (!pgHealthy) return null
+    val counts = runCatchingCancellable { adminStore.readSystemCounts() }
+        .onFailure { if (it is StorageHandoff) throw it }
+        .getOrNull() ?: return null
+    val canonicalSchemaVersion = KodexSchemaVersion.parseStrictOrNull(counts.schemaVersion)?.canonical
+        ?: return null
+    return if (canonicalSchemaVersion == counts.schemaVersion) counts else null
+}
 
 private suspend fun <F> ApplicationCall.parsePageQuery(
     parser: (Map<String, List<String>>) -> AdminQueryParseResult<AdminPageQuery<F>>,

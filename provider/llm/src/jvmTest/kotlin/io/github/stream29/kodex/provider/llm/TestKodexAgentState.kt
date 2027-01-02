@@ -1,26 +1,27 @@
 package io.github.stream29.kodex.provider.llm
 
-import io.github.stream29.kodex.provider.llm.acp.activeAcpContinuationWithIndex
-import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
-
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.QualifiedCwd
-import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
-
 import io.github.stream29.kodex.agentstate.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTurnSession
+import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
 import io.github.stream29.kodex.tool.readmedia.*
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
@@ -40,36 +41,117 @@ internal fun testGeminiSettings(): KodexAgentSettings =
         runner = AgentRunnerSettings.fresh(LlmConfig.Gemini("gemini", testGeminiModel.slug)),
     )
 
-internal fun testGeminiProvider(store: Boolean = false): GeminiLlmProvider {
+internal fun testProviderAuthority(
+    onRequireSend: suspend (ModelInput) -> Unit = {},
+    onRequireAcpMutation: suspend (ModelInput, String, String?) -> Unit = { _, _, _ -> },
+): ProviderAuthority = object : ProviderAuthority {
+    override suspend fun requireSend(input: ModelInput) = onRequireSend(input)
+    override suspend fun requireAcpMutation(input: ModelInput, externalSessionId: String, commandId: String?) =
+        onRequireAcpMutation(input, externalSessionId, commandId)
+}
+
+internal fun testGeminiProvider(
+    store: Boolean = false,
+    agentId: AgentId = AgentId(1),
+    authority: ProviderAuthority = testProviderAuthority(),
+): GeminiLlmProvider {
     // A catalog generation is stable across resolution, dispatch and recovery revalidation.
     val target = GeminiExecutionTarget(
         "gemini", "test-key", store,
         baseModels = listOf(testGeminiModel),
         catalogIdentity = Any(),
     )
-    return GeminiLlmProvider(resolveTarget = { id -> target.takeIf { it.providerId == id } }, toolSpecs = emptyList())
+    return GeminiLlmProvider(
+        agentId = agentId,
+        toolSpecs = emptyList(),
+        authority = authority,
+        resolveTarget = { id -> target.takeIf { it.providerId == id } },
+    )
+}
+
+internal fun testCompactionPoint(
+    artifact: CompactionPoint.Artifact? = null,
+    retainedItems: List<CompactionRetainedItem> = emptyList(),
+    active: List<AgentCommit> = emptyList(),
+    windowState: CompactionWindowState = CompactionWindowState(v = 1),
+): CompactionPoint = CompactionPoint(
+    retainedItems = retainedItems,
+    artifact = artifact,
+    active = active,
+    windowState = windowState,
+)
+
+internal fun testOpenAiClient(
+    onCreateResponse: suspend (
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+        beforeSend: (suspend () -> Unit)?,
+    ) -> Flow<ResponsesStreamEvent> = { _, _ -> error("Unexpected createResponse") },
+    onRemoteCompaction: suspend (
+        request: ResponsesApiRequest,
+        target: ProviderTarget,
+        purpose: RemoteCompactionPurpose,
+        beforeSend: (suspend () -> Unit)?,
+    ) -> RemoteCompactionV2Response = { _, _, _, _ -> error("Unexpected createRemoteCompactionV2Response") },
+    onOpenTurnSession: () -> OpenAiResponsesTurnSession? = { null },
+): OpenAiClient = object : OpenAiClient {
+    override suspend fun fetchModelCatalog(target: ProviderTarget): OpenAiModelCatalogFetchResult = error("Unused")
+    override suspend fun getCodexAccountUsage(target: ProviderTarget): OpenAiResponseResult<CodexAccountUsageResponse> = error("Unused")
+    override suspend fun listCodexRateLimitResetCredits(target: ProviderTarget): OpenAiResponseResult<CodexRateLimitResetCreditsResponse> = error("Unused")
+    override suspend fun consumeCodexRateLimitResetCredit(
+        request: CodexRateLimitResetConsumeRequest,
+        target: ProviderTarget,
+    ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse> = error("Unused")
+    override suspend fun getCodexTokenUsageProfile(target: ProviderTarget): OpenAiResponseResult<CodexTokenUsageProfile> = error("Unused")
+    override suspend fun createResponse(
+        model: OpenAiModelId,
+        input: List<ResponseItem>,
+        instructions: String,
+        store: Boolean,
+        previousResponseId: String?,
+        tools: List<ToolSpec>,
+        toolChoice: ToolChoice,
+        parallelToolCalls: Boolean,
+        reasoning: Reasoning,
+        include: Set<ResponseInclude>,
+        serviceTier: ServiceTier?,
+        promptCacheKey: String?,
+        text: TextControls,
+        installationId: String?,
+        sessionId: String?,
+        threadId: String?,
+        turnId: String?,
+        windowId: String?,
+        threadSource: String?,
+        turnTrigger: String?,
+        turnState: String?,
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+        target: ProviderTarget,
+        beforeSend: (suspend () -> Unit)?,
+    ): Flow<ResponsesStreamEvent> = onCreateResponse(onResponseHeaders, beforeSend)
+    override suspend fun createRemoteCompactionV2Response(
+        request: ResponsesApiRequest,
+        target: ProviderTarget,
+        purpose: RemoteCompactionPurpose,
+        beforeSend: (suspend () -> Unit)?,
+    ): RemoteCompactionV2Response = onRemoteCompaction(request, target, purpose, beforeSend)
+    override suspend fun generateImage(request: ImageGenerationRequest, target: ProviderTarget): OpenAiResponseResult<ImageResponse> = error("Unused")
+    override suspend fun editImage(request: ImageEditRequest, target: ProviderTarget): OpenAiResponseResult<ImageResponse> = error("Unused")
+    override suspend fun search(request: SearchRequest, target: ProviderTarget): OpenAiResponseResult<SearchResponse> = error("Unused")
+    override fun openResponsesTurnSession(): OpenAiResponsesTurnSession? = onOpenTurnSession()
 }
 
 internal class TestTurnOwner(
-    override val storage: MutableKodexAgentStorage,
+    val storage: MutableKodexAgentStorage,
     val clock: Clock = Clock.System,
-) : RequestWrites, RequestControl, RemoteToolWrites {
+) {
     @Volatile
     private var owner: MainTrackFrontier? = null
 
-    private fun requireSameOwner(expected: MainTrackFrontier) {
-        val current = checkNotNull(owner) { "No active turn bound" }
-        check(current.revertClock == expected.revertClock && current.turnClock == expected.turnClock) {
-            "Turn ownership changed: expected=$expected, actual=$current"
-        }
-    }
-
-    fun modelRequest() = ModelRequest(this, this, this)
-
     suspend fun acquire(): MainTrackFrontier = storage.beginTurn().second.also { owner = it }
 
-    override suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
-    override suspend fun requireActiveTurn() {
+    suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
+
+    suspend fun requireActiveTurn() {
         currentCoroutineContext().ensureActive()
         val bound = checkNotNull(owner) { "No active turn bound" }
         val actual = currentFrontier()
@@ -78,59 +160,11 @@ internal class TestTurnOwner(
         }
     }
 
-    override fun observePreemptingControl(): Flow<Unit> = emptyFlow()
-    override suspend fun hasValidPreemptingControl(): Boolean = false
-    override suspend fun currentControlsVersion(): Long = 0L
-    override fun observeControlsVersion(): Flow<Long> = emptyFlow()
-    override suspend fun drainDeferredProgressNotes() {}
-
-    override suspend fun recordResponsesObservation(observation: StableResponsesObservation) {
-        append(listOf(observation))
-    }
-
-    override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
-        error("Unexpected provider stream in a storage transition")
-
-    override suspend fun readBackAcpDispatch(
-        before: MainTrackFrontier,
-        expectedCursor: Continuation.Acp,
-    ): AcpDispatchReadback {
-        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
-        val callerContext = currentCoroutineContext()
-        requireActiveTurn()
-        val bound = checkNotNull(owner) { "No active turn bound" }
-        if (before.revertClock != bound.revertClock) {
-            throw RevertClockMismatchException(before.revertClock, bound.revertClock)
-        }
-        if (before.turnClock != bound.turnClock) {
-            throw MainTrackFrontierMismatchException(before.turnClock, before.mainTrackIndex, currentFrontier())
-        }
-        val result = storage.readBackAcpDispatch(
-            before = before,
-            expectedCursor = expectedCursor,
-            verifyLease = {
-                callerContext.ensureActive()
-                requireSameOwner(bound)
-            },
-        )
-        requireActiveTurn()
-        requireSameOwner(bound)
-        if (result is AcpDispatchReadback.Unique) {
-            if (result.frontier.revertClock != bound.revertClock) {
-                throw RevertClockMismatchException(bound.revertClock, result.frontier.revertClock)
-            }
-            if (result.frontier.turnClock != bound.turnClock) {
-                throw MainTrackFrontierMismatchException(bound.turnClock, before.mainTrackIndex, result.frontier)
-            }
-        }
-        return result
-    }
-
-    override suspend fun commit(
+    suspend fun commit(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
-        replayThrough: Long?,
-        expectedPending: List<PendingRecord>?,
+        replayThrough: Long? = null,
+        expectedPending: List<PendingRecord>? = null,
     ): Long {
         requireActiveTurn()
         return storage.commitIfAt(
@@ -144,11 +178,11 @@ internal class TestTurnOwner(
         )
     }
 
-    override suspend fun commitModelResponse(
+    suspend fun commitModelResponse(
         expected: MainTrackFrontier,
         commits: List<AgentCommit>,
-        pendingDrafts: List<PendingToolDraft>?,
-        replayThrough: Long?,
+        pendingDrafts: List<PendingToolDraft>? = null,
+        replayThrough: Long? = null,
     ): Long {
         requireActiveTurn()
         return storage.commitIfAt(
@@ -157,10 +191,10 @@ internal class TestTurnOwner(
         )
     }
 
-    override suspend fun append(
+    suspend fun append(
         commits: List<AgentCommit>,
-        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-        pendingDrafts: List<PendingToolDraft>?,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
+        pendingDrafts: List<PendingToolDraft>? = null,
     ): Long {
         requireActiveTurn()
         val bound = checkNotNull(owner)
@@ -174,42 +208,38 @@ internal class TestTurnOwner(
         }
     }
 
-    override suspend fun addPending(pending: PendingRecord): Long {
-        requireActiveTurn()
-        return storage.addPendingIfAt(checkNotNull(owner).revertClock, checkNotNull(owner).turnClock, pending, clock.now())
-    }
+    suspend fun modelInput(
+        settings: KodexAgentSettings? = null,
+        windowTypes: Set<CommitType> = CommitType.entries.toSet() - CommitType.CompactionPoint,
+        prefix: AgentContextPrefixSource = testPrefix(),
+        workspacePrefix: AgentContextPrefixSource = prefix,
+        acpCursor: AcpSessionCursor? = null,
+    ): ModelInput = testModelInput(storage, settings, windowTypes, prefix, workspacePrefix, acpCursor)
+}
 
-    override suspend fun settlePending(
-        pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
-        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-    ): Long {
-        requireActiveTurn()
-        val bound = checkNotNull(owner)
-        return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, clock.now(), trailingCommits, patchSettings = patchSettings)
-    }
-
-    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Long {
-        requireActiveTurn()
-        val bound = checkNotNull(owner)
-        return storage.replacePendingIfAt(bound.revertClock, bound.turnClock, oldPending, newPending, clock.now())
-    }
-
-    override suspend fun createAskUser(
-        questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode,
-        source: AskUserSource.AcpNative, expectedAcpCursor: HistoryPosition,
-    ): AskUserEntry = error("Unexpected ACP native ask")
-
-    override suspend fun withdrawPendingAcpNativeAsksSinceCursor(
-        cursorPosition: HistoryPosition, externalSessionId: String,
-    ): AcpNativeAskCleanupOutcome = error("Unexpected ACP native ask withdrawal")
-
-    override suspend fun invalidateAcpContinuationIfCurrent(externalSessionId: String, reason: String, historyUpperBound: Long?): Boolean {
-        val frontier = currentFrontier()
-        val active = storage.activeAcpContinuationWithIndex(storage.getSettingsAt(frontier.mainTrackIndex), frontier)
-        if (active?.cursor?.externalSessionId != externalSessionId) return false
-        commit(frontier, listOf(Continuation.Invalid(reason, historyUpperBound)))
-        return true
-    }
+internal suspend fun testModelInput(
+    storage: MutableKodexAgentStorage,
+    settings: KodexAgentSettings? = null,
+    windowTypes: Set<CommitType> = CommitType.entries.toSet() - CommitType.CompactionPoint,
+    prefix: AgentContextPrefixSource = testPrefix(),
+    workspacePrefix: AgentContextPrefixSource = prefix,
+    acpCursor: AcpSessionCursor? = null,
+): ModelInput {
+    val boundary = storage.executionBoundary()
+    val head = boundary.head
+    val effectiveSettings = settings ?: storage.getSettingsAt(boundary.through.headIndex)
+    val window = storage.modelWindowAt(boundary.through, windowTypes, throughPartIndex = head?.partIndex ?: Int.MAX_VALUE)
+    val cursor = acpCursor ?: if (effectiveSettings.runner is AgentRunnerSettings.Acp) {
+        storage.readAcpCursor(boundary)
+    } else null
+    return ModelInput(
+        boundary = boundary,
+        settings = effectiveSettings,
+        window = window,
+        prefix = prefix,
+        workspacePrefix = workspacePrefix,
+        acpCursor = cursor,
+    )
 }
 
 internal fun Flow<ObservedResponseEvent>.asObservedWireFlow(): Flow<ResponsesStreamEvent> =

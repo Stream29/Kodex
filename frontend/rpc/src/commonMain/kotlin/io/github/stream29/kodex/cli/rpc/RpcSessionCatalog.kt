@@ -1,47 +1,44 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidationSource
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.shareIn
+import io.github.stream29.kodex.rpc.models.SubagentsQuery
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 
-internal fun sharedCatalogChanges(
-    scope: CoroutineScope,
-    global: GlobalBusiness,
-    notifications: RpcReconnectNotifications,
-): SharedFlow<Long> = resilientRpcFlow(
-    "Session catalog", global::unifiedSessionCatalogNonce, notifications,
-    route = GlobalBusinessRoutes.unifiedSessionCatalogNonce,
-).shareCatalogRevisions(scope)
-
-internal fun Flow<Long>.shareCatalogRevisions(scope: CoroutineScope): SharedFlow<Long> {
-    // Number frames before sharing so only a true replay repeats its revision.
-    var revision = 0L
-    return map { ++revision }
-        .shareIn(scope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), replay = 1)
-}
-
-internal class RpcCatalogReads(
+/**
+ * Thin unary catalog pagination and read RPC facade over [GlobalBusiness].
+ */
+internal class RpcCatalogPaginationClient(
     private val global: GlobalBusiness,
-    override val environments: StateFlow<List<EnvironmentDescriptor>>,
-    private val invalidations: CatalogInvalidationSource,
-) : SessionGroupReads {
-    // New frontends never subscribe to G87; keep an idle shared flow only for interface compatibility.
-    private val unusedChanges = MutableSharedFlow<Long>().asSharedFlow()
-    override fun unifiedSessionCatalogNonce() = unusedChanges
-    override fun catalogInvalidations(): CatalogInvalidationSource = invalidations
-    override suspend fun readCatalog(query: CatalogReadQuery) = global.readCatalog(query)
-    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = global.listTaskSessions(query)
+) {
+    suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult = global.readCatalog(query)
+
+    suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot = global.listTaskSessions(query)
+
+    suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery): SubagentsSnapshot =
+        global.listSubagents(agentId, query)
+
+    suspend fun listAllSchedules(): List<ManagedScheduleEntry> = global.listAllSchedules()
+
+    suspend fun readTabs(query: TabsQuery): TabsSnapshot = global.readTabs(query)
+
+    suspend fun updateSchedule(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        message: String?,
+        enabled: Boolean?,
+    ) {
+        global.updateSchedule(scheduleId, trigger, description, message, enabled)
+    }
+
+    suspend fun deleteSchedule(scheduleId: Long): Boolean = global.deleteSchedule(scheduleId)
 }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentsession
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpOptionsRevision
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 
@@ -53,7 +54,6 @@ import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentstorage.contract.stoppableParkedAwaitSnapshotIndex
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -439,9 +439,8 @@ public class AgentControlOperations(
             storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock)
         }
 
-    public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId, acp)
-    public fun observeTurnState(agentId: AgentId): Flow<TurnState> = streams.turnState(agentId)
-    public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
+    public fun observePersonalAcpOptionsRevision(agentId: AgentId): Flow<AcpOptionsRevision> =
+        streams.acpOptionsRevision(agentId, acp)
     public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         streams.content(agentId, cursor)
 
@@ -1227,18 +1226,14 @@ private suspend fun KodexAgentStorage.findNativeLegacyCompactResult(
     // Only source_event_id proves native segment ownership: fork clears source_event_id to NULL.
     val source = findSourceRow("control:${query.commandId}", head) ?: return null
     return when (val commit = source.commit) {
-        is CompactionPoint -> if (commit.commandId == null || commit.commandId == query.commandId) {
-            CompactResult(
-                commandId = query.commandId,
-                targetRevertClock = query.targetRevertClock,
-                observedRevertClock = head.revertClock,
-                status = CompactResultStatus.Compacted,
-                executedRevertClock = head.revertClock,
-                checkpointIndex = source.commitIndex,
-            )
-        } else {
-            null
-        }
+        is CompactionPoint -> CompactResult(
+            commandId = query.commandId,
+            targetRevertClock = query.targetRevertClock,
+            observedRevertClock = head.revertClock,
+            status = CompactResultStatus.Compacted,
+            executedRevertClock = head.revertClock,
+            checkpointIndex = source.commitIndex,
+        )
         is IndexEvent.NoSteer.CompactionRejected -> if (commit.compaction.commandId == query.commandId) {
             CompactResult(
                 commandId = query.commandId,

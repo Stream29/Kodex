@@ -27,23 +27,29 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.physicalAgentExists
 import io.github.stream29.kodex.app.backend.persistence.schema.MigrateSocketTimeoutSeconds
-import io.github.stream29.kodex.app.backend.persistence.schema.PostgresSchemaVersion
 import io.github.stream29.kodex.app.backend.persistence.schema.migrateKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
+import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchemaPhase
 import io.github.stream29.kodex.app.backend.persistence.schema.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
+import io.github.stream29.kodex.app.backend.persistence.ExpectedRedisKeyRoots
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserTenantStore
+import io.github.stream29.kodex.app.backend.persistence.TargetReleaseDirectiveConfig
+import io.github.stream29.kodex.app.backend.persistence.TargetReleaseDirectiveGate
 import io.github.stream29.kodex.app.backend.persistence.preflightSharedSettings
+import io.github.stream29.kodex.app.backend.persistence.resolveSharedSettingsPreflightMode
 import io.github.stream29.kodex.app.backend.persistence.provisionTenantOwner
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
 import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
+import io.github.stream29.kodex.app.backend.persistence.turnStreamingKeyPrefix
 import io.github.stream29.kodex.auth.AdminPasswordHash
 import io.github.stream29.kodex.auth.AuthReason
 import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.CloudTlsConfig
+import io.github.stream29.kodex.auth.resolveRoleRedisKeyRoots
 import io.github.stream29.kodex.auth.UserPasswordRecord
 import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
@@ -172,16 +178,17 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
         role: CloudBackendRole = CloudBackendRole.All,
         socketTimeoutSeconds: Int = 30,
     ): PostgresDatabase {
+        CloudBackendBuildInfo.verifyPrePoolVersionResources()
         val ssl = parsePostgresSslMode(pgSslMode)
         val config = PostgresConfig(
             host = pgHost,
             port = pgPort,
             database = pgDatabase,
             schema = pgSchema,
+            appVersion = CloudBackendBuildInfo.version,
             sslMode = ssl,
             sslRootCert = pgSslRootCert,
             socketTimeoutSeconds = socketTimeoutSeconds,
-            appVersion = CloudBackendBuildInfo.version,
         ).withPoolSizes(
             appMaxPoolSize = pgPoolMaxSize,
             readOnlyMaxPoolSize = pgRoPoolMaxSize
@@ -223,18 +230,16 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
     )
     private val verifyOnly: Boolean by option(
         "--verify-only",
-        help = "Verify an existing v$PostgresSchemaVersion schema in Exact mode without writing (rejects empty schemas; uses short AX lock then read-only parity snapshot)",
+        help = "Verify an existing schema against this artifact's required sparse schema version D without writing (never initializes an empty schema)",
     ).flag(default = false)
 
     override fun help(context: Context): String =
-        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion or verify an existing " +
-            "v$PostgresSchemaVersion schema idempotently in Exact mode (pass --verify-only to reject empty schemas " +
-            "and run online two-segment Exact + parity checks without writing). " +
-            "For existing older schemas, take a consistent full backup and verify an isolated restore first, " +
-            "upgrade offline sequentially by source version to v29, then run scripts/maintenance/v29-to-v30.sql, " +
-            "the archived v30-to-v31 step (see Git history), scripts/maintenance/v31-to-v32.sql, and " +
-            "scripts/maintenance/v32-to-v33.sql (do not start services at intermediate v30, v31, or v32) " +
-            "before verifying v$PostgresSchemaVersion."
+        "Initialize a truly empty PostgreSQL schema directly to this artifact's required sparse schema version D " +
+            "(maintenance=false), or verify an existing D schema idempotently without writing (run with all backends stopped). " +
+            "Pass --verify-only to strictly forbid fresh initialization even on an empty schema. " +
+            "Automatic upgrades of existing schemas (including legacy33 or older/newer/maintenance schemas) are disabled; " +
+            "apply the approved offline paired migration under scripts/maintenance/to-<major>-<minor>-<patch>/ " +
+            "(or an approved cumulative contract when spanning multiple structural edges) before verifying with --verify-only."
 
     override fun run() {
         val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty) ?: pgUser
@@ -254,14 +259,47 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
 }
 
 private class PreflightSharedSettingsCommand : PostgresCliCommand(name = "preflight-shared-settings") {
-    override fun help(context: Context): String = "Check stored shared settings against the wire budget without writing."
+    private val pgAppRole: String? by option(
+        "--pg-app-role",
+        envvar = "KODEX_PG_APP_ROLE",
+        help = "Optional application writer role name for read-only schema_version ACL verification when connecting as a split-role owner",
+    )
+    private val signedExpectedSource: String? by option(
+        "--source",
+        metavar = "SIGNED_SOURCE",
+        help = "Restricted H3-bound signed source schema version (legacy33 or major.minor.patch); " +
+            "must strictly equal this artifact's fixed direct structural predecessor (omit for ordinary same-D preflight)",
+    )
+
+    override fun help(context: Context): String =
+        "Check stored shared settings against this artifact's target wire budget in a single read-only REPEATABLE READ snapshot " +
+            "without writing (row_security=off). Ordinary mode enforces exact target schema version D (maintenance=false); " +
+            "pass --source <signed-source> only for H3-bound single-edge preflight against this artifact's fixed direct predecessor."
 
     override fun run() {
         // This standalone command uses only Clikt output; pool/transaction logs can include raw failures.
         (LoggerFactory.getILoggerFactory() as LoggerContext).stop()
+        val mode = try {
+            // Verify artifact version resources and bind ordinary / --source mode strictly before opening any pool.
+            CloudBackendBuildInfo.verifyPrePoolVersionResources()
+            resolveSharedSettingsPreflightMode(signedExpectedSource)
+        } catch (_: IllegalArgumentException) {
+            throw UsageError(
+                "Shared settings preflight rejected --source: must strictly match this artifact's fixed direct structural predecessor.",
+            )
+        } catch (_: Exception) {
+            throw UsageError("Shared settings preflight incomplete. Check the database, schema, version and read access.")
+        }
+        val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty)
+        val resolvedRoRole = pgRoUser?.trim()?.takeIf(String::isNotEmpty)
         val valid = try {
             openPostgresDatabase(includeReadOnly = false).use { database ->
-                preflightSharedSettings(database) { scope, key, revision, bytes ->
+                preflightSharedSettings(
+                    database = database,
+                    mode = mode,
+                    writerRoleName = resolvedAppRole,
+                    customReadOnlyRole = resolvedRoRole,
+                ) { scope, key, revision, bytes ->
                     echo(buildJsonObject {
                         put("scope", scope.name.lowercase())
                         put("key", key)
@@ -475,13 +513,23 @@ internal open class ServeCommand(
     private val turnKeyPrefix: String by option(
         "--turn-key-prefix",
         envvar = "KODEX_TURN_KEY_PREFIX",
-        help = "Redis key prefix for distributed TurnStore state and control queues",
+        help = "Fixed v0.24.0 Redis execution key prefix for distributed TurnStore leases, controls, Watchdog, wakeups, streaming, and events",
     ).default(CloudBackendServerConfig.DefaultTurnKeyPrefix)
-    private val commandAdmissionNamespace: String by option(
+    private val turnAdmissionKeyPrefix: String? by option(
+        "--turn-admission-key-prefix",
+        envvar = "KODEX_TURN_ADMISSION_KEY_PREFIX",
+        help = "Preserved stable Redis key prefix for TurnControl admission deduplication keys (mandatory in migration mode)",
+    )
+    private val envTerminalKeyPrefix: String? by option(
+        "--env-terminal-key-prefix",
+        envvar = "KODEX_ENV_TERMINAL_KEY_PREFIX",
+        help = "Preserved stable Redis key prefix for environment terminal metadata, leases, provenance, and frozen tickets (mandatory in migration mode)",
+    )
+    private val commandAdmissionNamespace: String? by option(
         "--command-admission-namespace",
         envvar = "KODEX_COMMAND_ADMISSION_NAMESPACE",
-        help = "Stable deployment namespace for the Redis frontend command admission ledger",
-    ).default("default")
+        help = "Stable deployment namespace for Redis command admission, ACP, and environment directory keys (mandatory in migration mode)",
+    )
     private val turnLeaseTtlMs: Long by option(
         "--turn-lease-ttl-ms",
         envvar = "KODEX_TURN_LEASE_TTL_MS",
@@ -536,30 +584,55 @@ internal open class ServeCommand(
         envvar = "KODEX_SMTP_CONFIG",
         help = "Optional path to instance-level SMTP and verification MAC key JSON config (API/All only; omit both to disable)",
     )
-    private val presealFile: String? by option(
-        "--preseal-file",
-        envvar = "KODEX_PRESEAL_FILE",
-        help = "Optional read-only H3/maintenance pre-seal directive JSON file path (API/All only; HU39 L50)",
+    private val migrationDirectiveDir: String? by option(
+        "--migration-directive-dir",
+        envvar = "KODEX_MIGRATION_DIRECTIVE_DIR",
+        help = "Optional read-only ConfigMap projection directory carrying HU39 target-release authorization directive",
     )
-    private val presealStateFile: String? by option(
-        "--preseal-state-file",
-        envvar = "KODEX_PRESEAL_STATE_FILE",
-        help = "Writable disk emptyDir path persisting highest pre-seal generation (required when --preseal-file is set)",
+    private val migrationStateFile: String? by option(
+        "--migration-state-file",
+        envvar = "KODEX_MIGRATION_STATE_FILE",
+        help = "Optional writable emptyDir state file persisting highest HU39 target-release directive generation",
     )
-    private val presealStatusFile: String? by option(
-        "--preseal-status-file",
-        envvar = "KODEX_PRESEAL_STATUS_FILE",
-        help = "Optional local JSON status file path updated with pre-seal and in-flight join state (API/All only)",
+    private val migrationOperationId: String? by option(
+        "--migration-operation-id",
+        envvar = "KODEX_MIGRATION_OPERATION_ID",
+        help = "Independent HU39 migration operation ID bound to this target-release deployment",
     )
-    private val presealImageDigest: String? by option(
-        "--preseal-image-digest",
-        envvar = "KODEX_PRESEAL_IMAGE_DIGEST",
-        help = "Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when --preseal-file is set)",
+    private val migrationPlanSha256: String? by option(
+        "--migration-plan-sha256",
+        envvar = "KODEX_MIGRATION_PLAN_SHA256",
+        help = "Independent HU39 migration plan SHA-256 bound to this target-release deployment",
     )
-    private val presealBootstrapFile: String? by option(
-        "--preseal-bootstrap-file",
-        envvar = "KODEX_PRESEAL_BOOTSTRAP_FILE",
-        help = "Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization (API/All only)",
+    private val expectedArtifactDigest: String? by option(
+        "--expected-artifact-digest",
+        envvar = "KODEX_EXPECTED_ARTIFACT_DIGEST",
+        help = "Independent expected artifact/image digest matched against the projected HU39 target-release directive",
+    )
+    private val migrationMinGeneration: Long? by option(
+        "--migration-min-generation",
+        envvar = "KODEX_MIGRATION_MIN_GENERATION",
+        help = "Independent minimum authorized HU39 directive generation bound to this target-release deployment",
+    ).long()
+    private val migrationBootstrapFile: String? by option(
+        "--migration-bootstrap-file",
+        envvar = "KODEX_MIGRATION_BOOTSTRAP_FILE",
+        help = "One-time certified first-start bootstrap anchor file in emptyDir distinguishing first boot from state loss",
+    )
+    private val expectedTurnAdmissionKeyPrefix: String? by option(
+        "--expected-turn-admission-key-prefix",
+        envvar = "KODEX_EXPECTED_TURN_ADMISSION_KEY_PREFIX",
+        help = "Order-verified stable Redis TurnControl admission key prefix (required in migration mode)",
+    )
+    private val expectedEnvTerminalKeyPrefix: String? by option(
+        "--expected-env-terminal-key-prefix",
+        envvar = "KODEX_EXPECTED_ENV_TERMINAL_KEY_PREFIX",
+        help = "Order-verified stable Redis env-terminal key prefix (required in migration mode)",
+    )
+    private val expectedCommandAdmissionNamespace: String? by option(
+        "--expected-command-admission-namespace",
+        envvar = "KODEX_EXPECTED_COMMAND_ADMISSION_NAMESPACE",
+        help = "Order-verified stable Redis command/ACP/env admission namespace (required in migration mode)",
     )
 
     internal var openAiWsV2Enabled: Boolean = true
@@ -583,6 +656,27 @@ internal open class ServeCommand(
             else -> null
         }
 
+        val migrationModeConfigured = migrationDirectiveDir != null ||
+            migrationStateFile != null ||
+            migrationOperationId != null ||
+            migrationPlanSha256 != null ||
+            expectedArtifactDigest != null ||
+            migrationMinGeneration != null ||
+            migrationBootstrapFile != null ||
+            expectedTurnAdmissionKeyPrefix != null ||
+            expectedEnvTerminalKeyPrefix != null ||
+            expectedCommandAdmissionNamespace != null
+        val (resolvedRedisRoots, expectedOrderRoots) = resolveCloudRedisKeyRoots(
+            migrationModeConfigured = migrationModeConfigured,
+            turnKeyPrefix = turnKeyPrefix,
+            turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+            envTerminalKeyPrefix = envTerminalKeyPrefix,
+            commandAdmissionNamespace = commandAdmissionNamespace,
+            expectedTurnAdmissionKeyPrefix = expectedTurnAdmissionKeyPrefix,
+            expectedEnvTerminalKeyPrefix = expectedEnvTerminalKeyPrefix,
+            expectedCommandAdmissionNamespace = expectedCommandAdmissionNamespace,
+        )
+
         val serverConfig = CloudBackendServerConfig(
             role = role,
             workerProbeHost = workerProbeHost,
@@ -599,8 +693,11 @@ internal open class ServeCommand(
             cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() },
             cliReleaseBaseUrl = cliReleaseBaseUrl?.trim()?.takeIf { it.isNotEmpty() },
             sessionTtlSeconds = sessionTtlSeconds,
-            turnKeyPrefix = turnKeyPrefix,
-            commandAdmissionNamespace = commandAdmissionNamespace,
+            turnKeyPrefix = resolvedRedisRoots.turnKeyPrefix,
+            turnAdmissionKeyPrefix = resolvedRedisRoots.turnAdmissionKeyPrefix,
+            envTerminalKeyPrefix = requireNotNull(resolvedRedisRoots.envTerminalKeyPrefix),
+            commandAdmissionNamespace = resolvedRedisRoots.commandAdmissionNamespace,
+            expectedOrderRedisRoots = expectedOrderRoots,
             turnLeaseTtlMs = turnLeaseTtlMs,
             turnClaimTtlMs = turnClaimTtlMs,
             turnWatchdogIntervalMs = turnWatchdogIntervalMs,
@@ -610,22 +707,6 @@ internal open class ServeCommand(
             sseMaxPerCredential = sseMaxPerCredential,
             sseMaxPerInstance = sseMaxPerInstance,
             smtpConfigPath = if (role.runsApi) smtpConfig else null,
-            // Pass raw values without coercing explicit blank strings to null (fail-fast P1-1).
-            presealFilePath = if (role.runsApi) presealFile else presealFile?.also {
-                if (it.isBlank()) throw IllegalArgumentException("--preseal-file / KODEX_PRESEAL_FILE must not be blank.")
-            }?.let { null },
-            presealStateFilePath = if (role.runsApi) presealStateFile else presealStateFile?.also {
-                if (it.isBlank()) throw IllegalArgumentException("--preseal-state-file / KODEX_PRESEAL_STATE_FILE must not be blank.")
-            }?.let { null },
-            presealStatusFilePath = if (role.runsApi) presealStatusFile else presealStatusFile?.also {
-                if (it.isBlank()) throw IllegalArgumentException("--preseal-status-file / KODEX_PRESEAL_STATUS_FILE must not be blank.")
-            }?.let { null },
-            presealImageDigest = if (role.runsApi) presealImageDigest else presealImageDigest?.also {
-                if (it.isBlank()) throw IllegalArgumentException("--preseal-image-digest / KODEX_PRESEAL_IMAGE_DIGEST must not be blank.")
-            }?.let { null },
-            presealBootstrapFilePath = if (role.runsApi) presealBootstrapFile else presealBootstrapFile?.also {
-                if (it.isBlank()) throw IllegalArgumentException("--preseal-bootstrap-file / KODEX_PRESEAL_BOOTSTRAP_FILE must not be blank.")
-            }?.let { null },
         )
         if (role.runsApi) validateTransportConfig(serverConfig)
         val logging = CloudBackendLogging.install(env = { name -> currentContext.readEnvvar(name) })
@@ -648,17 +729,19 @@ internal open class ServeCommand(
                 verifyPeer = !redisTlsInsecure,
             ),
         )
-        val wakeupStreamKey = "${serverConfig.turnKeyPrefix.trimEnd(':')}:wakeups"
+        val wakeupStreamKey = RedisTurnWakeups.streamKeyFor(serverConfig.turnKeyPrefix)
+        val streamingKeyPrefix = turnStreamingKeyPrefix(serverConfig.turnKeyPrefix)
 
         cliLogger.info {
             "Starting kodex-cloud-backend role=${role.wireValue} host=$bindHost port=$bindPort tls=${serverConfig.tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
                 "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
-                "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
+                "turnKeyPrefix=${serverConfig.turnKeyPrefix} turnAdmissionKeyPrefix=${serverConfig.turnAdmissionKeyPrefix} " +
+                "envTerminalKeyPrefix=${serverConfig.envTerminalKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
+                "streamingKeyPrefix=$streamingKeyPrefix " +
                 "turnManagedRetention=${serverConfig.turnManagedRetention} " +
-                "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null} " +
-                "presealConfigured=${serverConfig.presealFilePath != null}"
+                "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null}"
         }
 
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
@@ -698,8 +781,30 @@ internal open class ServeCommand(
             Runtime.getRuntime().addShutdownHook(hook)
             registeredHook = hook
 
+            val directiveConfig = TargetReleaseDirectiveConfig(
+                directiveDir = migrationDirectiveDir,
+                stateFile = migrationStateFile,
+                expectedOperationId = migrationOperationId,
+                expectedPlanSha256 = migrationPlanSha256,
+                expectedArtifactDigest = expectedArtifactDigest,
+                expectedMinGeneration = migrationMinGeneration,
+                bootstrapAnchorFile = migrationBootstrapFile,
+                expectedRedisRoots = serverConfig.expectedOrderRedisRoots,
+            )
+            val prePoolObservation = TargetReleaseDirectiveGate.validatePrePool(
+                config = directiveConfig,
+                role = role.wireValue,
+                compiledVersion = CloudBackendBuildInfo.version,
+            )
             openPostgresDatabase(role = role).use { database ->
-                requireKodexPostgresSchema(database)
+                val schemaPhase = requireKodexPostgresSchemaPhase(database)
+                TargetReleaseDirectiveGate.verifyPostLockAndPersist(
+                    config = directiveConfig,
+                    role = role.wireValue,
+                    compiledVersion = CloudBackendBuildInfo.version,
+                    phase = schemaPhase,
+                    prePoolObservation = prePoolObservation,
+                )
                 if (database.hasReadOnlyPool) verifyReadOnlySqlRole(database, checkNotNull(pgRoUser))
                 val managedAgentExists: (suspend (AgentId) -> Boolean)? = if (serverConfig.turnManagedRetention) {
                     database::physicalAgentExists
@@ -714,6 +819,7 @@ internal open class ServeCommand(
                         leaseTtlMs = serverConfig.turnLeaseTtlMs,
                         claimTtlMs = serverConfig.turnClaimTtlMs,
                         agentExists = managedAgentExists,
+                        admissionKeyPrefix = serverConfig.turnAdmissionKeyPrefix,
                     ).use { turnStore ->
                         val wakeups = if (role.runsWorker) {
                             RedisTurnWakeups(
@@ -732,7 +838,7 @@ internal open class ServeCommand(
                                     database = database,
                                 )
                                 val streamingStore = RedisStreamingStore(
-                                    sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
+                                    sharedRedis, turnStore, keyPrefix = streamingKeyPrefix,
                                 )
                                 val streaming = if (role.runsWorker) CloudTurnStreaming(streamingStore) else null
                                 val effectiveCreateClient: () -> ModelClient = createClient ?: {
@@ -994,4 +1100,33 @@ internal fun createCloudOpenAiClient(
 ): OpenAiClient = OpenAiClient(
     config = createCloudOpenAiClientConfig(responsesWebSocketEnabled = responsesWebSocketEnabled),
     transportObserver = transportObserver,
+)
+
+/**
+ * Resolves and validates Cloud Redis key roots (`P1-09`):
+ * - Always enforces fixed v0.24.0 execution root (`v24:kodex:turn`) and derived streams.
+ * - When [migrationModeConfigured] is `true`, refuses startup if ANY actual stable root
+ *   (`--turn-admission-key-prefix`, `--env-terminal-key-prefix`, `--command-admission-namespace`)
+ *   or ANY independent order-verified stable root (`--expected-*`) is omitted, blank, or mismatched
+ *   (never silently falls back to defaults).
+ */
+internal fun resolveCloudRedisKeyRoots(
+    migrationModeConfigured: Boolean,
+    turnKeyPrefix: String,
+    turnAdmissionKeyPrefix: String?,
+    envTerminalKeyPrefix: String?,
+    commandAdmissionNamespace: String?,
+    expectedTurnAdmissionKeyPrefix: String?,
+    expectedEnvTerminalKeyPrefix: String?,
+    expectedCommandAdmissionNamespace: String?,
+): Pair<ExpectedRedisKeyRoots, ExpectedRedisKeyRoots?> = resolveRoleRedisKeyRoots(
+    migrationModeConfigured = migrationModeConfigured,
+    requireEnvTerminal = true,
+    turnKeyPrefix = turnKeyPrefix,
+    turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+    envTerminalKeyPrefix = envTerminalKeyPrefix,
+    commandAdmissionNamespace = commandAdmissionNamespace,
+    expectedTurnAdmissionKeyPrefix = expectedTurnAdmissionKeyPrefix,
+    expectedEnvTerminalKeyPrefix = expectedEnvTerminalKeyPrefix,
+    expectedCommandAdmissionNamespace = expectedCommandAdmissionNamespace,
 )

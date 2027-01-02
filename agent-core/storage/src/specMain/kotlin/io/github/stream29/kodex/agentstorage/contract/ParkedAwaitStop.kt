@@ -15,14 +15,11 @@ public data class ParkedAwaitStopBatch(
 /** For effective positions only: transparent switch checkpoints must already have been excluded. */
 public fun CommitType.isEffectiveExecutionCompletion(): Boolean = when (this) {
     CommitType.CompletedSuccess, CommitType.CompletedFailure,
-    CommitType.AssistantMessageFinal, CommitType.CompactionPoint -> true
+    CommitType.AssistantMessageFinal -> true
     else -> false
 }
 
-public fun AgentCommit.isExecutionCompletion(): Boolean = when (this) {
-    is CompactionPoint -> this is CompactionPoint.Native || this is CompactionPoint.Summary
-    else -> commitType.isEffectiveExecutionCompletion()
-}
+public fun AgentCommit.isExecutionCompletion(): Boolean = commitType.isEffectiveExecutionCompletion()
 
 /** Returns the original pending group, never the index of a later observation or progress note. */
 public fun stoppableParkedAwaitSnapshotIndex(

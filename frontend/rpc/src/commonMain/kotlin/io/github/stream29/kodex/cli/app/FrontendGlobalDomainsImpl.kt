@@ -6,16 +6,12 @@ import io.github.stream29.kodex.app.pathpicker.contract.createRecentDirectoriesR
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogScope
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogSlotSignal
-import io.github.stream29.kodex.cli.rpc.RpcCatalogInvalidations
-import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.createAccessSettingsViewModel
-import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcAccessSettingsDataSource
+import io.github.stream29.kodex.cli.rpc.RpcCatalogPaginationClient
 import io.github.stream29.kodex.cli.rpc.RpcDirectoryPickerBrowser
 import io.github.stream29.kodex.cli.rpc.RpcGlobalEditor
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
@@ -30,12 +26,13 @@ import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationTabSelection
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.createOpenAiLoginViewModel
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.AccountEmailStatus
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.identity.ResourceScope
-import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -55,12 +52,30 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit,
     runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)?,
     startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
+): FrontendGlobalDomains = openFrontendGlobalDomainsWithWorkspace(
+    global = global,
+    acpResourceInvalidations = emptyFlow(),
+    onAccountEmailStatus = onAccountEmailStatus,
+    runPasswordChange = runPasswordChange,
+    startLogin = startLogin,
+)
+
+/**
+ * Opens global frontend domains wired strictly to orthogonal G168 ACP resource invalidations
+ * ([acpResourceInvalidations]).
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal suspend fun FrontendApplicationContext.openFrontendGlobalDomainsWithWorkspace(
+    global: GlobalBusiness,
+    acpResourceInvalidations: Flow<Unit>,
+    onAccountEmailStatus: (UserContext, AccountEmailStatus?) -> Unit = { _, _ -> },
+    runPasswordChange: (suspend (suspend () -> AccessPasswordChangeResult) -> AccessPasswordChangeResult)? = null,
+    startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
     val notifications = rpcReconnectNotifications()
-    val invalidations = RpcCatalogInvalidations(scope, global, notifications)
     val acpClientInvalidations = acpClientsDemandFlow(application)
         .flatMapLatest { needed ->
-            if (needed) invalidations.observe(CatalogScope.AcpClients) else emptyFlow()
+            if (needed) acpResourceInvalidations else emptyFlow()
         }
     val captureAcpPageRefresh: (() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)? = { requestRefresh ->
         val popup = application.value?.popup?.value as? ApplicationPopupState.Settings
@@ -80,6 +95,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             null
         }
     }
+    val pagination = RpcCatalogPaginationClient(global)
     val (settings, initialGroupHeads) = coroutineScope {
         val settingsDeferred = async {
             RpcGlobalSettings.open(
@@ -94,7 +110,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         }
         val groupHeadsDeferred = async {
             try {
-                (global.readCatalog(CatalogReadQuery.GroupsOnly) as CatalogReadResult.GroupsOnly).groups
+                (pagination.readCatalog(CatalogReadQuery.GroupsOnly) as CatalogReadResult.GroupsOnly).groups
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -105,7 +121,6 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         onClose { opened.close() }
         opened to groupHeadsDeferred.await()
     }
-    val reads = RpcCatalogReads(global, settings.environments, invalidations)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
             validateBackendEndpoint(url).httpBaseUrl
@@ -159,11 +174,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             initialSidebarSeed,
         ),
         recentEnvironment = recent.orEmpty(),
-        catalogChanges = reads.unifiedSessionCatalogNonce(),
-        sessionGroups = reads,
         recentDirectories = recentDirectories,
-        catalogInvalidations = invalidations,
-        tabInvalidations = invalidations.observeTabs(),
     )
 }
 

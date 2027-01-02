@@ -1,44 +1,85 @@
 package io.github.stream29.kodex.agentturn.core
 
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-
-/** Durable Agent state as seen by Watchdog recovery. */
-public enum class WatchdogAgentPhase {
-    /** Empty, AssistantFinal, parked AwaitPending without immediate outcomes, or Compacted. */
-    Parked,
-
-    /** Ordinary tools are still pending. */
-    ToolPending,
-
-    /** AwaitPending with at least one immediate outcome ready for recovery or wake handoff. */
-    AwaitPendingImmediate,
-
-    /** UserMessage, AssistantCommentary, or ToolCompleted. */
-    NeedsResume,
-
-    /** A durable Resume already describes the continuation, including a null reason. */
-    Resuming,
-}
-
-/** Read-only projection and the effective durable error, if one is selected at [frontier]. */
-public data class TurnAgentSnapshot(
-    public val frontier: MainTrackFrontier,
-    public val phase: WatchdogAgentPhase,
-    public val isError: Boolean = false,
-    /** True when the effective `Snapshot.LlmSettings.pausedThrough` suppresses the current `Resume`. */
-    public val paused: Boolean = false,
-)
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.identity.UserContext
 
 /**
- * Background reconciler for expired Turn leases. It reads durable Agent state without writing
- * business results and uses the ordinary control queue to recover unfinished work.
+ * Physical existence and active-owner resolution for one claimed Watchdog Agent.
+ * Distinguishes physical deletion from a deleting/unavailable owner so Watchdog never discards
+ * queued controls or disarms while the physical Agent row still exists (§3).
+ */
+public sealed interface WatchdogOwnerResolution {
+    /** Physical Agent row exists and has an active, non-deleting owner. */
+    public data class Active(public val owner: UserContext) : WatchdogOwnerResolution
+
+    /**
+     * Physical Agent row still exists, while its owner or tenant is deleting or unavailable.
+     * Watchdog MUST NOT discard queued controls or disarm this entry.
+     */
+    public data object OwnerUnavailable : WatchdogOwnerResolution
+
+    /** Physical Agent row is authoritatively confirmed deleted. */
+    public data object PhysicallyDeleted : WatchdogOwnerResolution
+}
+
+/**
+ * Authoritative disposition of one claimed Watchdog entry after verifying run-generation
+ * continuity, cancellation / durable cancellation-debt triage, exact clock ownership, and any
+ * required durable sealing or §7 ACP lost-owner failure transaction.
+ *
+ * Watchdog never constructs synthetic `TurnControl.Resume(reason = ResumeReason.Recovery)`.
+ */
+public sealed interface WatchdogClaimDisposition {
+    /**
+     * Keep the Watchdog claim unreleased (fail-closed): continuity is unproven, cancellation or
+     * ownership-loss ambiguity is unresolved, an invariant violation occurred, or durable
+     * settlement is unproven. Watchdog must not wake, disarm, discard, or clean `acp:call`.
+     */
+    public data class Blocked(public val reason: String) : WatchdogClaimDisposition
+
+    /**
+     * Release the claim and emit a wakeup without synthesizing any `TurnControl.Resume`.
+     * Used for expired `Cancelling` takeover, unissued expired leases handing back to fresh,
+     * confirmed lost-owner turns sealed to `Interrupted`, and already-open/interrupted/immediate/
+     * unpaused-resuming states.
+     *
+     * [cleanAcpCallLeaseId] is non-null only after proving the expired lease is sealed or unissued.
+     */
+    public data class WakeWithoutResume(
+        public val cleanAcpCallLeaseId: TurnLeaseId? = null,
+    ) : WatchdogClaimDisposition
+
+    /**
+     * Durable state is `Parked` with no empty-queue work (after proving any expired turn is sealed
+     * or unissued). Wake only if queued controls exist; otherwise disarm the Watchdog claim.
+     *
+     * [cleanAcpCallLeaseId] is non-null only after proving the expired lease is sealed or unissued.
+     */
+    public data class WakeIfQueuedOrDisarm(
+        public val cleanAcpCallLeaseId: TurnLeaseId? = null,
+    ) : WatchdogClaimDisposition
+
+    /**
+     * Primary-DB verification confirmed the physical Agent row was deleted. Clean any matching
+     * `acp:call` pin for the expired lease and discard queued work.
+     */
+    public data class DiscardPhysicallyDeleted(
+        public val cleanAcpCallLeaseId: TurnLeaseId? = null,
+    ) : WatchdogClaimDisposition
+}
+
+/**
+ * Background reconciler for expired Turn leases and Watchdog claims (RL33 §3 branch 3 & §7).
+ * Never synthesizes `TurnControl.Resume(reason = ResumeReason.Recovery)`.
  */
 public interface TurnWatchdog {
     /**
-     * Claims up to [limit] expired Watchdog entries. Wakes queued controls and adds a recovery
-     * `Resume` for interrupted work. A replacement lease inherits an unfinished Stop.
+     * Claims up to [limit] due Watchdog entries when admission and run-generation continuity are
+     * proven, triages `Cancelling` before locking, reconciles exact lost-owner claims, cleans
+     * `acp:call` only after proving closure or non-issuance, and releases/disarms claims without
+     * synthesizing `TurnControl.Resume`.
      *
-     * @return Number of expired entries reconciled (removed or woken).
+     * @return Number of claimed entries reconciled (woken, disarmed, or physically discarded).
      */
     public suspend fun reconcileExpired(limit: Int = 64): Int
 

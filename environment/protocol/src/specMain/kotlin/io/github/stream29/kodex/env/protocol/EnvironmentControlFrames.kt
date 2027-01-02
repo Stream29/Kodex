@@ -393,9 +393,11 @@ public sealed interface EnvironmentControlFrame {
         public val opId: String,
         public val configId: String,
         public val value: String,
-        public val timeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
+        public val step: io.github.stream29.kodex.acp.contract.AcpWriteStep,
+        public val timeoutMs: Long,
     ) : EnvironmentControlFrame {
         init {
+            require(step.kind == io.github.stream29.kodex.acp.contract.AcpWriteKind.Configure)
             require(opId.isNotBlank() && configId.isNotBlank()) { "ACP opId and configId must not be blank." }
             require(timeoutMs in 1L..MaxAcpLocalOperationTimeoutMillis) {
                 "ACP config timeoutMs=$timeoutMs must be within 1..$MaxAcpLocalOperationTimeoutMillis."

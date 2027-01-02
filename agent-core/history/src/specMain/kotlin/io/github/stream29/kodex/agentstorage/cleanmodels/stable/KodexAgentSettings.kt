@@ -97,7 +97,8 @@ public sealed interface AgentRunnerSettings {
         public val reasoningSummary: ReasoningSummary = ReasoningSummary.Auto,
         public val reasoningContext: ReasoningContext = ReasoningContext.Auto,
         public val toolChoice: ToolChoice = ToolChoice.Auto,
-        public val parallelToolCalls: Boolean = false,
+        @SerialName("allowParallelToolCalls")
+        public val parallelToolCalls: Boolean = true,
         public val include: Set<ResponseInclude> = emptySet(),
         public val text: TextControls = TextControls(),
         public val promptCacheKey: String? = null,

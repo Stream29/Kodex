@@ -30,7 +30,7 @@ public fun <T> PostgresDatabase.transactionRetryingDrift(
     var lastDrift: LockOrderDriftException? = null
     repeat(maxAttempts) {
         try {
-            return transaction(block)
+            return transaction(block = block)
         } catch (drift: LockOrderDriftException) {
             lastDrift = drift
         }
@@ -142,7 +142,7 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
         val row = jdbc.prepareStatement(
             """
             SELECT a.agent_id, ${rootAgentIdSql("a.agent_id")}, parent_agent_id,
-                   revert_clock, turn_clock, turn_open
+                   revert_clock, turn_clock, turn_status
             FROM agents a
             WHERE agent_id = ?
             ${mode.sqlClause}
@@ -150,14 +150,18 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
         ).use { stmt ->
             stmt.setInt(1, agentId.value)
             stmt.executeQuery().use { rs ->
-                if (!rs.next()) null else LockedAgentMetadata(
-                    agentId = AgentId(rs.getInt(1)),
-                    rootAgentId = AgentId(rs.getInt(2)),
-                    parentAgentId = rs.getInt(3).let { if (rs.wasNull()) null else AgentId(it) },
-                    revertClock = RevertClock(rs.getLong(4)),
-                    turnClock = TurnClock(rs.getLong(5)),
-                    turnOpen = rs.getBoolean(6),
-                )
+                if (!rs.next()) null else {
+                    val rowAgentId = AgentId(rs.getInt(1))
+                    val turnClock = TurnClock(rs.getLong(5))
+                    LockedAgentMetadata(
+                        agentId = rowAgentId,
+                        rootAgentId = AgentId(rs.getInt(2)),
+                        parentAgentId = rs.getInt(3).let { if (rs.wasNull()) null else AgentId(it) },
+                        revertClock = RevertClock(rs.getLong(4)),
+                        turnClock = turnClock,
+                        turnStatus = parsePostgresTurnStatus(rs.getString(6), turnClock, rowAgentId),
+                    )
+                }
             }
         }
         if (row != null) result[agentId] = row

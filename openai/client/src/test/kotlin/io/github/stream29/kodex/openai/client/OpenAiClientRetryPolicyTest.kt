@@ -126,6 +126,24 @@ val openAiClientRetryPolicyTest by testSuite {
         )
     }
 
+    test("WebSocket fallback and unknown-outcome exceptions never retry inside OpenAiClient transport") {
+        val retry = OpenAiClientRetryConfig()
+        val fallback = OpenAiWebSocketFallbackException(
+            reason = OpenAiWebSocketFallbackReason.Http5xx,
+            httpStatus = 503,
+            diagnostic = OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 503),
+        )
+        val unknown = OpenAiWebSocketUnknownOutcomeException(
+            "socket reset after frame dispatch",
+            OpenAiFailureDiagnostic(OpenAiFailureTermination.TransportError),
+        )
+
+        assertFalse(fallback.isRetryableOpenAiException(retry))
+        assertFalse(okSseException(fallback).isRetryableOpenAiException(retry))
+        assertFalse(unknown.isRetryableOpenAiException(retry))
+        assertFalse(okSseException(unknown).isRetryableOpenAiException(retry))
+    }
+
     test("HTTP 400 upstream_error is retryable only when retryServerErrors is enabled") {
         val retry = OpenAiClientRetryConfig(retryServerErrors = true)
         val noServerRetry = retry.copy(retryServerErrors = false)

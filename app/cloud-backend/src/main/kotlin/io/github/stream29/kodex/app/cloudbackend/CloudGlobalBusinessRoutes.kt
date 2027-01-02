@@ -17,7 +17,6 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.auth.EmailVerificationService
@@ -100,8 +99,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     environmentBridge: CloudEnvironmentRuntimeBridge,
     turnErrors: (UserContext) -> Flow<AgentTurnError>,
     reportFrontendError: suspend (UserContext, String?) -> Unit,
-    catalogNonce: (UserContext) -> Flow<Long>,
-    catalogInvalidations: (UserContext) -> Flow<CatalogInvalidation>,
     catalog: PostgresUnifiedSessionCatalog,
     database: PostgresDatabase? = environmentBridge.currentDatabase(),
     agent: AgentControlOperations? = null,
@@ -118,14 +115,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     }
 
     stream(G.turnErrors) { _, _ -> turnErrors(identity.user) }
-    stream(G.unifiedSessionCatalogNonce) { _, _ ->
-        requireProjectionOperator()
-        admission.read { catalogNonce(identity.user) }
-    }
-    stream(G.sessionCatalogInvalidations) { _, _ ->
-        requireProjectionOperator()
-        admission.read { catalogInvalidations(identity.user) }
-    }
     suspend fun <T> CloudBusinessCall.catalogRead(block: suspend () -> T): T {
         requireProjectionOperator()
         return globalOutcome { catalogAdmission.run(cancelWithCaller = true, block) }
@@ -159,7 +148,9 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
     unary(G.deleteSchedule) { _, b -> admission.run { schedules.delete(b.scheduleId) } }
-    unary(G.listAllSchedules) { _, _ -> admission.read { schedules.listAll() } }
+    unary(G.listAllSchedules) { _, _ ->
+        admission.read { schedules.listAll().sortedBy { it.record.scheduleId } }
+    }
     unary(G.updateSchedule) { _, b ->
         handleUpdateSchedule(admission, schedules, environmentBridge, b)
     }

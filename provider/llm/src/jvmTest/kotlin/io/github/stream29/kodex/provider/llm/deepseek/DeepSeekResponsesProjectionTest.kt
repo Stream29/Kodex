@@ -11,7 +11,9 @@ import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -28,6 +30,7 @@ private val flashSettings = testResponsesSettings(runner = AgentRunnerSettings.R
 private val deepSeekTarget = ProviderExecutionTarget(
     "ds", ProviderTarget("https://gateway.invalid", "fixture", protocol = deepSeek),
     ResponsesCompactionMode.LocalSummary(pro), baseModels = deepSeek.builtInCatalog,
+    catalogIdentity = Any(),
 )
 private val reasoning = ResponseItem.Reasoning(
     id = ResponseItemId("r"), encryptedContent = "opaque-placeholder",
@@ -103,7 +106,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
     test("active rounds cannot lose a known boundary; older rounds stay paired") {
         val media = testCompletedTool(testFunctionCall("image", "1"), "x")
         val window = ResponsesWindow(flashSettings, flashConfig, deepSeek, "", emptyList(), null, 0L)
-        fun evidenceOf(slots: List<ReplaySlot>) = ResponsesEvidence(emptyList(), null, slots, emptyList(), null, ambiguous = false)
+        fun evidenceOf(slots: List<ReplaySlot>) = ResponsesEvidence(emptyList(), null, slots, emptyList(), null)
         val first = ReplaySlot(media, generation = 1L, group = ReplayToolGroup(setOf(media.callId), null, null))
         val second = first.copy(generation = 2L)
         val plain = StableReasoning(reasoning.copy(encryptedContent = null))
@@ -147,20 +150,44 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         assertMediaPair(split[3], split[4], "1", "image.png")
     }
 
-    test("switch validation checks the target even without a budget and rejects native checkpoints and hosted tools") {
+    test("switch validation checks the target and cuts hosted tools and unsupported developer records while degrading native checkpoints portably") {
         val settings = flashSettings.withResponses { copy(providerConfig = Recorded.Current(flashConfig.copy(model = pro))) }
-        val codec = ResponsesSwitchCodec({ null }, emptyList(), deepSeekTarget.protocol)
-        assertFalse(codec.canReplay(listOf(CompactionPoint.Native(encryptedContent = "native")), settings))
-        assertFalse(codec.canReplay(listOf(StableServerToolSearch(testSearchCall(), testSearchOutput())), settings))
+        val codec = ResponsesSwitchCodec(emptyList()) { id -> deepSeekTarget.takeIf { it.providerId == id } }
+        val through = HistoryPosition(2L, 0)
+        suspend fun prepareWindow(window: ModelWindow) = codec.prepare(
+            source = settings,
+            target = settings,
+            input = ResponsesSwitchInput(
+                agentId = AgentId(600),
+                revertClock = RevertClock(0L),
+                handoffThrough = through,
+                window = window,
+            ),
+        )
+
+        assertFalse(DeepSeekResponses.nativeCompaction)
+        val nativeCp = testCompactionPoint(CompactionPoint.Native(encryptedContent = "native"))
+        val nativeWindow = ModelWindow(IndexedAgentCommit(2L, nativeCp), emptyList())
+        val nativePlan = prepareWindow(nativeWindow)
+        assertEquals(ResponsesSwitchDecision.ReplayWindow, nativePlan.decision)
+        val nativeProjected = ResponsesWindow(settings, flashConfig.copy(model = pro), deepSeek, "", emptyList(), AgentId(600), 0L, checkpointPosition = through)
+            .project(nativeWindow.responsesSlots())
+        assertTrue(nativeProjected.input.none { it is ResponseItem.Compaction })
+
+        val hostedPlan = prepareWindow(
+            ModelWindow(null, listOf(IndexedAgentCommit(2L, StableServerToolSearch(testSearchCall(), testSearchOutput())))),
+        )
+        assertIs<ResponsesSwitchDecision.FreshWindow>(hostedPlan.decision)
         val developer = IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("history")))
-        assertFalse(codec.canReplay(listOf(developer), settings))
+        val devPlan = prepareWindow(ModelWindow(null, listOf(IndexedAgentCommit(2L, developer))))
+        assertIs<ResponsesSwitchDecision.FreshWindow>(devPlan.decision)
         val projected = assertIs<ResponseItem.Message>(projectDeepSeekHistory(listOf(developer), flash).single())
         assertEquals(MessageRole.Developer, projected.role)
         assertEquals(developer.content, projected.content)
-        assertTrue(codec.canReplay(listOf(CompactionPoint.Summary("handoff")), settings))
-        assertFalse(codec.canReuseContinuation(settings, Continuation.Responses(
-            "ds", pro, settings.cwd, previousResponseId = "old",
-        ), settings))
+        val summaryPlan = prepareWindow(
+            ModelWindow(IndexedAgentCommit(2L, testCompactionPoint(CompactionPoint.Summary("handoff"))), emptyList()),
+        )
+        assertEquals(ResponsesSwitchDecision.ReplayWindow, summaryPlan.decision)
     }
 
     test("DeepSeek ET marker requires fixed call_<digits>_ET_<id> position") {
@@ -189,7 +216,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             return PendingReadMedia(tool.callId, tool.itemId, tool.arguments) to tool
         }
         fun evidenceOf(slots: List<ReplaySlot>) =
-            ResponsesEvidence(emptyList(), null, slots, emptyList(), null, ambiguous = false)
+            ResponsesEvidence(emptyList(), null, slots, emptyList(), null)
         suspend fun eval(
             storage: InMemoryKodexAgentStorage,
             settings: KodexAgentSettings = flashSettings,
@@ -202,7 +229,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             val evidence = storage.responsesSlots(TimelineHead(head.revertClock, head.headIndex), settled)
             val config = ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value
             val window = ResponsesWindow(settings, config, protocol, "", emptyList(), storage.agentId, head.revertClock.value)
-            val pointer = pureHandoffCheckpoint(through)
+            val pointer = CompactionPoint.Handoff(through.commitIndex, through.partIndex)
             return Pair(
                 runCatching { window.project(evidence) },
                 runCatching { window.select(evidence, pointer, limit = null, cause = cause, capacity = null) },
@@ -256,14 +283,12 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             assertMediaPair(input[3], input[5], "parallel-1", "parallel-1.png", "Yg==")
             assertMediaPair(input[4], input[6], "parallel-2", "parallel-2.png", "Yw==")
             assertNull(sel.getOrThrow())
-            val retained = CompactionPoint.Pruned(listOf(user, summary, t0, t1, t2))
+            val retained = testCompactionPoint(active = listOf(user, summary, t0, t1, t2))
             s.appendTestCommits(retained)
-            s.appendTestCommits(CompactionPoint.Repaired(listOf(retained)))
             val head = s.currentHead()
             val evidence = s.responsesSlots(TimelineHead(head.revertClock, head.headIndex))
             assertTrue(evidence.history.isEmpty())
             assertNull(evidence.artifact)
-            assertFalse(evidence.ambiguous)
             assertTrue(evidence.groups.isEmpty())
             assertEquals(listOf<AgentCommit>(user, summary, t0, t1, t2), evidence.work.map { it.item })
             assertTrue(evidence.work.all { it.origin == null && !it.delivered && !it.inbound && it.generation == null && it.group == null })
@@ -291,7 +316,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(assertNotNull(sel.getOrThrow()).artifact)
         }
         run {
             // Missing Snapshot.PendingTools evidence.
@@ -302,7 +327,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(assertNotNull(sel.getOrThrow()).artifact)
         }
         run {
             // Adjacent groups must not borrow ET marker.
@@ -316,7 +341,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t2)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(assertNotNull(sel.getOrThrow()).artifact)
         }
         run {
             // Mismatched arguments vs pending snapshot.
@@ -327,7 +352,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(assertNotNull(sel.getOrThrow()).artifact)
         }
         run {
             // Missing sibling item from parallel ET group.
@@ -339,12 +364,13 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(Snapshot.PendingTools(listOf(p2)), t1)
             val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
-            assertIs<CompactionPoint.Handoff>(sel.getOrThrow())
+            assertIs<CompactionPoint.Handoff>(assertNotNull(sel.getOrThrow()).artifact)
         }
         run {
             // Direct slot guards: cross-generation and duplicate call_id cannot pass under ET.
             val window = ResponsesWindow(flashSettings, flashConfig, deepSeek, "", emptyList(), AgentId(615), 0L)
-            val pointer = pureHandoffCheckpoint(HistoryPosition(3L, Int.MAX_VALUE))
+            val pointer = CompactionPoint.Handoff(3L, Int.MAX_VALUE)
+            val bare = testCompactionPoint(pointer)
             val (p1, t1) = mediaOf("call_00_ET_g1")
             val (p2, t2) = mediaOf("call_01_ET_g2")
             val group = ReplayToolGroup(setOf(p1.callId, p2.callId), "ds", flash.value)
@@ -355,7 +381,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
                 ReplaySlot(t2, origin = HistoryPosition(3L, 0), generation = null, group = group),
             ))
             assertIs<ReplayProjectionFailure>(runCatching { window.project(crossGen) }.exceptionOrNull())
-            assertEquals(pointer, window.select(crossGen, pointer, null, HandoffCause.Unreadable, null))
+            assertEquals(bare, window.select(crossGen, pointer, null, HandoffCause.Unreadable, null))
 
             val duplicate = evidenceOf(listOf(
                 user,
@@ -363,7 +389,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
                 ReplaySlot(t1, origin = HistoryPosition(3L, 0), generation = 2L, group = group),
             ))
             assertIs<ReplayProjectionFailure>(runCatching { window.project(duplicate) }.exceptionOrNull())
-            assertEquals(pointer, window.select(duplicate, pointer, null, HandoffCause.Unreadable, null))
+            assertEquals(bare, window.select(duplicate, pointer, null, HandoffCause.Unreadable, null))
         }
     }
 }

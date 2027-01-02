@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.contract
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpOptionsRevision
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -59,6 +60,13 @@ public interface AcpBridgeRegistry : AcpRetirementSource {
 
     /** Observe the last known options, then live updates, without requiring an active Turn. */
     public fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>>
+
+    /**
+     * Observe the authoritative three-state ACP options revision (`Available(bridgeId, configRev)`,
+     * `Unbound`, `Unavailable`) for [key] without falling back to cached `lastKnownConfigOptions`
+     * or misclassifying temporary source absence/disconnection as [AcpOptionsRevision.Unbound] (§4.4).
+     */
+    public fun observeConfigOptionsRevision(key: AcpBridgeKey): Flow<AcpOptionsRevision>
 
     /** Retires only the disconnected generation; a replacement connection stays live. */
     public suspend fun onEnvironmentDisconnected(envId: String, generation: Long)

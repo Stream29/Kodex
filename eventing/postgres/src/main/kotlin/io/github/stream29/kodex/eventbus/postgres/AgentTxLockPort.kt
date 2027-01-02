@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStatus
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import kotlinx.coroutines.CoroutineDispatcher
 
@@ -22,6 +23,11 @@ public interface EventDatabase {
     public val ioDispatcher: CoroutineDispatcher
     public suspend fun <T> suspendTransaction(block: JdbcTransaction.() -> T): T
     public suspend fun <T> suspendTransaction(dispatcher: CoroutineDispatcher, block: JdbcTransaction.() -> T): T
+    public suspend fun <T> suspendTransactionWithIsolation(
+        dispatcher: CoroutineDispatcher,
+        isolationSql: String?,
+        block: JdbcTransaction.() -> T,
+    ): T = suspendTransaction(dispatcher, block)
 }
 
 public enum class TreeLockMode {
@@ -48,8 +54,15 @@ public data class LockedAgentMetadata(
     public val parentAgentId: AgentId?,
     public val revertClock: RevertClock,
     public val turnClock: TurnClock,
-    public val turnOpen: Boolean,
+    public val turnStatus: TurnStatus,
 ) {
+    init {
+        require(turnStatus == TurnStatus.Parked || turnClock.value > 0L) {
+            "Non-parked agents row for $agentId requires turnClock > 0, got ${turnClock.value} (turnStatus=$turnStatus)."
+        }
+    }
+
+    public val turnOpen: Boolean get() = turnStatus != TurnStatus.Parked
     public val isRoot: Boolean get() = parentAgentId == null
 }
 
@@ -63,13 +76,18 @@ public fun mergeRowLock(target: MutableMap<AgentId, RowLockMode>, agentId: Agent
 public suspend fun <T> EventDatabase.suspendTransactionRetryingDrift(
     dispatcher: CoroutineDispatcher? = null,
     maxAttempts: Int = 16,
+    isolationSql: String? = null,
     block: JdbcTransaction.() -> T,
 ): T {
     require(maxAttempts >= 1) { "maxAttempts must be positive: $maxAttempts" }
     var lastDrift: LockOrderDriftException? = null
     repeat(maxAttempts) {
         try {
-            return if (dispatcher != null) suspendTransaction(dispatcher, block) else suspendTransaction(block)
+            return when {
+                isolationSql != null -> suspendTransactionWithIsolation(dispatcher ?: ioDispatcher, isolationSql, block)
+                dispatcher != null -> suspendTransaction(dispatcher, block)
+                else -> suspendTransaction(block)
+            }
         } catch (drift: LockOrderDriftException) {
             lastDrift = drift
         }

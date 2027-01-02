@@ -2,11 +2,16 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.frontend.component.widgets.ui.AgentSummaryReader
+import io.github.stream29.kodex.frontend.component.widgets.ui.AgentSummarySnapshotBridge
 import io.github.stream29.kodex.frontend.component.widgets.ui.createAgentSummarySnapshotBridge
 import io.github.stream29.kodex.frontend.component.widgets.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.*
@@ -23,29 +28,139 @@ import io.github.stream29.kodex.frontend.component.historyindex.view.historyinde
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexParentAnchor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
-@Composable
-public actual fun rememberApplicationSummaries(viewModel: ApplicationViewModel): AgentSummaryReader {
-    val bridge = remember(viewModel) { createAgentSummarySnapshotBridge().apply { publish(viewModel.summaries.value) } }
-    DisposableEffect(bridge) {
-        val subscription = viewModel.subscribeSummaries(bridge::publish)
-        onDispose { subscription.close() }
+private data class WorkspaceCoreCommit(
+    val summaries: Map<AgentId, AgentSummary>,
+    val navigation: ApplicationNavigationState,
+    val environments: List<EnvironmentDescriptor>,
+    val popup: ApplicationPopupState,
+)
+
+/**
+ * Single top-level workspace projection snapshot bridging [ApplicationViewModel] core state
+ * (`summaries`, `navigation`, `environments`, `popup`) into Compose through one atomic
+ * [Snapshot.withMutableSnapshot] commit per update (§6.2).
+ */
+internal class ApplicationWorkspaceSnapshot(
+    val viewModel: ApplicationViewModel,
+) : AgentSummaryReader {
+    private val bridge: AgentSummarySnapshotBridge = createAgentSummarySnapshotBridge()
+    private val navigationState: MutableState<ApplicationNavigationState> =
+        mutableStateOf(viewModel.navigation.value)
+    private val openTabsState: MutableState<List<AgentId>> =
+        mutableStateOf(viewModel.navigation.value.tabs.map { it.agentId })
+    internal val environmentsState: MutableState<List<EnvironmentDescriptor>> =
+        mutableStateOf(viewModel.newSession.environments.value)
+    private val popupState: MutableState<ApplicationPopupState> =
+        mutableStateOf(viewModel.popup.value)
+    private var lastPublishedSummaries: Map<AgentId, AgentSummary>? = null
+
+    init {
+        commit(
+            summaries = viewModel.summaries.value,
+            navigation = viewModel.navigation.value,
+            environments = viewModel.newSession.environments.value,
+            popup = viewModel.popup.value,
+            forceSummaries = true,
+        )
     }
-    val navigation = viewModel.navigation.collectAsState()
-    return remember(bridge) {
-        object : AgentSummaryReader by bridge {
-            override val openTabs get() = navigation.value.tabs.map { it.agentId }
+
+    val navigation: ApplicationNavigationState get() = navigationState.value
+    val environments: List<EnvironmentDescriptor> get() = environmentsState.value
+    val popup: ApplicationPopupState get() = popupState.value
+    override val openTabs: List<AgentId> get() = openTabsState.value
+    override fun readSummary(id: AgentId): AgentSummary? = bridge.readSummary(id)
+
+    fun commit(
+        summaries: Map<AgentId, AgentSummary>,
+        navigation: ApplicationNavigationState,
+        environments: List<EnvironmentDescriptor>,
+        popup: ApplicationPopupState,
+        forceSummaries: Boolean = false,
+    ) {
+        Snapshot.withoutReadObservation {
+            Snapshot.withMutableSnapshot {
+                if (forceSummaries || summaries !== lastPublishedSummaries) {
+                    bridge.publish(summaries)
+                    lastPublishedSummaries = summaries
+                }
+                if (navigationState.value !== navigation) {
+                    navigationState.value = navigation
+                    openTabsState.value = navigation.tabs.map { it.agentId }
+                }
+                if (environmentsState.value != environments) {
+                    environmentsState.value = environments
+                }
+                if (popupState.value !== popup) {
+                    popupState.value = popup
+                }
+            }
         }
     }
 }
 
 @Composable
+internal fun currentWorkspaceSnapshot(viewModel: ApplicationViewModel): ApplicationWorkspaceSnapshot? =
+    (LocalAgentSummaryReader.current as? ApplicationWorkspaceSnapshot)?.takeIf { it.viewModel === viewModel }
+
+@Composable
+internal fun currentWorkspaceNavigation(viewModel: ApplicationViewModel): ApplicationNavigationState =
+    currentWorkspaceSnapshot(viewModel)?.navigation ?: viewModel.navigation.collectAsState().value
+
+@Composable
+public actual fun rememberApplicationSummaries(viewModel: ApplicationViewModel): AgentSummaryReader {
+    val snapshot = remember(viewModel) { ApplicationWorkspaceSnapshot(viewModel) }
+    DisposableEffect(snapshot) {
+        snapshot.commit(
+            summaries = viewModel.summaries.value,
+            navigation = viewModel.navigation.value,
+            environments = viewModel.newSession.environments.value,
+            popup = viewModel.popup.value,
+            forceSummaries = true,
+        )
+        val subscription = viewModel.subscribeSummaries { summaries ->
+            snapshot.commit(
+                summaries = summaries,
+                navigation = viewModel.navigation.value,
+                environments = viewModel.newSession.environments.value,
+                popup = viewModel.popup.value,
+                forceSummaries = true,
+            )
+        }
+        onDispose { subscription.close() }
+    }
+    val coreFlow = remember(viewModel) {
+        combine(
+            viewModel.summaries,
+            viewModel.navigation,
+            viewModel.newSession.environments,
+            viewModel.popup,
+        ) { summaries, navigation, environments, popup ->
+            WorkspaceCoreCommit(summaries, navigation, environments, popup)
+        }
+    }
+    LaunchedEffect(snapshot, coreFlow) {
+        coreFlow.collect { commit ->
+            snapshot.commit(
+                summaries = commit.summaries,
+                navigation = commit.navigation,
+                environments = commit.environments,
+                popup = commit.popup,
+            )
+        }
+    }
+    return snapshot
+}
+
+@Composable
 public actual fun collectApplicationFrame(viewModel: ApplicationViewModel): ApplicationFrame =
     key(ApplicationChildKey(viewModel)) {
-        val navigation = viewModel.navigation.collectAsState().value
+        val workspace = currentWorkspaceSnapshot(viewModel)
+        val navigation = workspace?.navigation ?: viewModel.navigation.collectAsState().value
         val tabs = collectApplicationTabBar(navigation)
-        val popup = viewModel.popup.collectAsState().value
+        val popup = workspace?.popup ?: viewModel.popup.collectAsState().value
         val selected = tabs.state.selectedIndex?.let { tabs.tabs[it] }
         val agent = selected?.agent
         val lifecycle = selected?.target?.let { target ->

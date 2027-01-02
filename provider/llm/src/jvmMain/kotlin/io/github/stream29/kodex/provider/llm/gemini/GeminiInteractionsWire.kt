@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.provider.llm.gemini
 
 import io.github.stream29.kodex.openai.ResponsesAttemptDiagnostics
+import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,12 +21,18 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
+import java.net.http.HttpHeaders
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 internal const val DEFAULT_SSE_IDLE_TIMEOUT_MILLIS: Long = 240_000L
@@ -87,6 +94,7 @@ internal class GeminiInteractionsException(
     cause: Throwable? = null,
     val transient: GeminiTransient? = null,
     val observedInteractionId: String? = null,
+    val retryAfter: OpenAiRetryAfter? = null,
 ) : IOException(message, cause)
 
 /** One physical send. Only the timing projection, never the interaction ID, goes to history. */
@@ -96,6 +104,7 @@ internal class GeminiStreamAttempt {
     var firstInbound: ComparableTimeMark? = null
     var firstProgress: ComparableTimeMark? = null
     var createdId: String? = null
+    var retryAfter: OpenAiRetryAfter? = null
 
     fun diagnostics(
         start: ComparableTimeMark,
@@ -215,9 +224,15 @@ internal class GeminiInteractionsClient(
                     attempt.httpStatus = status
                     val hasPrevious = previousInteractionId != null
                     if (status !in 200..299) {
-                        if (stream && status.isTransientStatus()) throw geminiRejected(null, status, hasPrevious)
+                        val retryAfter = if (status.isTransientStatus()) parseGeminiRetryAfter(response.headers()) else null
+                        attempt.retryAfter = retryAfter
+                        if (stream && status.isTransientStatus()) {
+                            throw geminiRejected(null, status, hasPrevious, retryAfter = retryAfter)
+                        }
                         val error = readTransport { reader.readText() }.let(::geminiParseObject)
-                        throw geminiRejected(error?.get("error") as? JsonObject, status, hasPrevious, stream = stream)
+                        throw geminiRejected(
+                            error?.get("error") as? JsonObject, status, hasPrevious, stream = stream, retryAfter = retryAfter,
+                        )
                     }
                     if (stream) {
                         val mediaType = response.headers().firstValue("Content-Type").orElse("")
@@ -278,12 +293,13 @@ internal class GeminiInteractionsClient(
     } catch (failure: GeminiInteractionsException) {
         if (!stream) throw failure
         val status = attempt.httpStatus ?: failure.httpStatus
+        val retryAfter = failure.retryAfter ?: attempt.retryAfter
         // An interrupted error body cannot turn a definitive HTTP rejection into a retry.
         if (status != null && status !in 200..299 && failure.transient == GeminiTransient.TRANSPORT) {
-            throw geminiRejected(null, status, previousInteractionId != null)
+            throw geminiRejected(null, status, previousInteractionId != null, retryAfter = attempt.retryAfter)
         }
         throw GeminiInteractionsException(
-            failure.kind, failure.message.orEmpty(), status, failure.cause, failure.transient, attempt.createdId,
+            failure.kind, failure.message.orEmpty(), status, failure.cause, failure.transient, attempt.createdId, retryAfter,
         )
     }
 
@@ -434,12 +450,30 @@ internal fun geminiInteractionResult(
 
 private fun Int.isTransientStatus() = this == 408 || this == 429 || this in 500..599
 
+internal fun parseGeminiRetryAfter(headers: HttpHeaders): OpenAiRetryAfter? =
+    headers.allValues("Retry-After").firstNotNullOfOrNull(::parseGeminiRetryAfterHeader)
+
+internal fun parseGeminiRetryAfterHeader(rawHeader: String?): OpenAiRetryAfter? {
+    val trimmed = rawHeader?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    if (trimmed.all { it in '0'..'9' }) {
+        val seconds = trimmed.toLongOrNull() ?: return null
+        return OpenAiRetryAfter.Delay(seconds.seconds)
+    }
+    return try {
+        val instant = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
+        OpenAiRetryAfter.Until(Instant.fromEpochSeconds(instant.epochSecond, instant.nano))
+    } catch (_: DateTimeParseException) {
+        null
+    }
+}
+
 internal fun geminiRejected(
     error: JsonObject?,
     httpStatus: Int?,
     hasPrevious: Boolean,
     responseStarted: Boolean = false,
     stream: Boolean = true,
+    retryAfter: OpenAiRetryAfter? = null,
 ): GeminiInteractionsException {
     val transientHttp = stream && httpStatus?.isTransientStatus() == true
     val codes = listOfNotNull(error?.geminiString("code"), error?.geminiString("status"))
@@ -469,6 +503,7 @@ internal fun geminiRejected(
     return GeminiInteractionsException(
         kind, "Gemini $reason$statusSuffix.", httpStatus,
         transient = GeminiTransient.HTTP.takeIf { transientHttp },
+        retryAfter = retryAfter,
     )
 }
 

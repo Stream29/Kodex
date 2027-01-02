@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.mcp.contract
 
-import io.github.stream29.kodex.mcp.backend.McpBackgroundAdmission
 import io.github.stream29.kodex.mcp.backend.createMcpService as createBackendService
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.ktor.client.HttpClient
@@ -81,10 +80,9 @@ public fun CoroutineScope.createMcpService(
     httpClientFactory: (() -> HttpClient)? = null,
     shellClientFactory: (() -> HostShellClient)? = null,
     coordinateRefresh: McpRefreshCoordinator? = null,
-    backgroundAdmission: McpBackgroundAdmission? = null,
 ): McpService = createBackendService(
     settings, configurationStore, tokenRefresher, stdioWorkingDirectoryOverride,
-    httpClientFactory, shellClientFactory, coordinateRefresh, backgroundAdmission,
+    httpClientFactory, shellClientFactory, coordinateRefresh,
 )
 
 /** Coordinates MCP OAuth browser login and logout operations against a manager and OAuth client. */

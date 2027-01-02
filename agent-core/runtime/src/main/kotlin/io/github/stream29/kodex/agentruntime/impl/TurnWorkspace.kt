@@ -8,29 +8,30 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
-/** Owned by the serial TurnRunner, not by the resident runtime or its shared tools. */
+/** One wait allowance per environment for this lease only. */
 internal class TurnWorkspace(
-    private val host: TurnOwner,
+    private val controlSignals: Flow<Long>,
     private val currentMount: () -> WorkspaceMount?,
     private val clock: TimeSource,
-) {
+) : ToolWorkspaceAccess {
     private val remaining = mutableMapOf<String, Duration>()
 
-    fun mount(): WorkspaceMount? = currentMount()?.also(::checkMount)
+    override fun mount(): WorkspaceMount? = currentMount()?.also(::checkMount)
 
-    fun checkMount(original: WorkspaceMount) {
+    override fun checkMount(original: WorkspaceMount) {
         if (currentMount() !== original || !original.accepting) {
             throw RecoverableTurnInterruptionException("Workspace mount changed or stopped accepting calls.")
         }
     }
 
-    suspend fun lookup(mount: WorkspaceMount, id: String): WorkspaceOwner? {
+    override suspend fun lookup(mount: WorkspaceMount, id: String): WorkspaceOwner? {
         currentCoroutineContext().ensureActive()
         checkMount(mount)
         val owner = mount.lookup(id)
@@ -39,27 +40,17 @@ internal class TurnWorkspace(
         return owner
     }
 
-    /** Only an explicitly unsent attempt on a known generation can reach this path. */
-    suspend fun replacement(
-        mount: WorkspaceMount,
-        id: String,
-        rejected: Long,
-        checkControl: (suspend () -> Unit)? = null,
-    ): WorkspaceOwner? =
-        select(mount, id, lookup(mount, id), rejected, checkControl)
-            ?.takeIf { it.generation != null && it.generation != rejected }
-
     /**
      * Null means no inventory evidence, not permission to repeat a call. A registered target with
      * no owner (or still on the rejected generation) can use this lease's remaining wait allowance.
      * Only the suspended receive is timed; neither lookup nor a remote operation is cancelled by it.
      */
-    suspend fun select(
+    override suspend fun select(
         mount: WorkspaceMount,
         id: String,
         initial: WorkspaceOwner?,
-        rejected: Long? = null,
-        checkControl: (suspend () -> Unit)? = null,
+        rejected: Long?,
+        checkControl: (suspend () -> Unit)?,
     ): WorkspaceOwner? {
         fun needsConnection(owner: WorkspaceOwner?): Boolean =
             owner != null && (owner.generation == null || owner.generation == rejected)
@@ -71,7 +62,7 @@ internal class TurnWorkspace(
                 mount.changes(id).collect { wake.trySend(Unit) }
             }
             val controls = if (checkControl == null) null else launch(start = CoroutineStart.UNDISPATCHED) {
-                host.observeControlsVersion().collect { wake.trySend(Unit) }
+                controlSignals.collect { wake.trySend(Unit) }
             }
             try {
                 var owner = lookup(mount, id)

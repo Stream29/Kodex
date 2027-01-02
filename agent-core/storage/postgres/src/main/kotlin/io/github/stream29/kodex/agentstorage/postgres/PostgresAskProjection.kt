@@ -27,7 +27,7 @@ private fun pendingAskSql(agent: String, through: String, askPredicate: String):
             WHERE c.agent_id = $agent AND c.commit_type = 'Snapshot.AskUser' AND c.commit_index <= ($through)
             ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
         ) latest
-        CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'entries') AS ask(entry)
+        CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(latest.payload->'entries') AS ask(entry)
         WHERE ${pendingAskEntryPredicateSql("ask.entry")}
           AND $askPredicate
     )
@@ -43,7 +43,7 @@ public fun Connection.findPendingAsks(requests: Collection<Pair<AgentId, AskId>>
         try {
             return prepareStatement(
                 """
-                WITH req(agent_id, ask_id) AS (SELECT * FROM unnest(?::integer[], ?::bigint[])),
+                WITH req(agent_id, ask_id) AS (SELECT * FROM ROWS FROM (pg_catalog.unnest(?::integer[]), pg_catalog.unnest(?::bigint[]))),
                 pending AS MATERIALIZED (
                     SELECT a.agent_id, (ask.entry->>'ask_id')::bigint AS ask_id
                     FROM (SELECT DISTINCT agent_id FROM req) a
@@ -52,7 +52,7 @@ public fun Connection.findPendingAsks(requests: Collection<Pair<AgentId, AskId>>
                         WHERE c.agent_id = a.agent_id AND c.commit_type = 'Snapshot.AskUser'
                         ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
                     ) latest
-                    CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'entries') AS ask(entry)
+                    CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(latest.payload->'entries') AS ask(entry)
                     WHERE ${pendingAskEntryPredicateSql("ask.entry")}
                 )
                 SELECT agent_id, ask_id FROM req JOIN pending USING (agent_id, ask_id)

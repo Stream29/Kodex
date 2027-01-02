@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.models.AgentTurnError
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarLocalSeed
@@ -11,7 +10,6 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -100,7 +98,6 @@ public class FrontendApplicationContext internal constructor(
 public class FrontendApplicationBinding(
     public val sessions: AgentTabRegistry,
     public val summaries: AgentSummaryStore,
-    public val sessionGroups: SessionGroupReads,
     public val newSession: NewSessionViewModelFactory,
     public val settings: (root: () -> ApplicationViewModel) -> SettingsViewModelFactory,
     public val login: OpenAiLoginViewModelFactory,
@@ -109,8 +106,6 @@ public class FrontendApplicationBinding(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     public val reportFrontendError: suspend (String?) -> Unit,
-    public val schedules: SchedulesCatalogPort? = null,
-    public val subagents: io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentReads? = null,
     public val turnErrors: Flow<AgentTurnError> = emptyFlow(),
     public val environmentFilesPort: EnvironmentFilesPort? = null,
     public val recentDirectories: RecentDirectoriesRegistry? = null,

@@ -27,6 +27,7 @@ private val BusinessScope.agentAction: AgentAction?
         Ask -> AgentAction.Ask
         ScheduleRecord -> AgentAction.Schedule
         Subagents -> AgentAction.ListAgents
+        AgentState -> AgentAction.Observe
         LiveAgent, ActiveOutput, PersonalCatalog, PersonalTabs,
         PersonalTurnErrors, PersonalSchedules -> AgentAction.Personal
         EnvironmentTerminal, TerminalList -> AgentAction.Terminal

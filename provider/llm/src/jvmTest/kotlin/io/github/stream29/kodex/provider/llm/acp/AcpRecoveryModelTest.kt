@@ -1,96 +1,162 @@
 package io.github.stream29.kodex.provider.llm.acp
 
-import io.github.stream29.kodex.provider.llm.ContinuationObligation
-import io.github.stream29.kodex.provider.llm.ProviderTurn
+import io.github.stream29.kodex.acp.contract.AcpContextUsage
+import io.github.stream29.kodex.acp.contract.AcpV1PromptResult
+import io.github.stream29.kodex.acp.contract.AcpV1SessionUpdate
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionAcpState
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionWindowState
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskFenceMismatchException
+import io.github.stream29.kodex.agentstorage.contract.AcpQuestionObligations
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionCursor
+import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
+import io.github.stream29.kodex.agentstorage.contract.ExecutionBoundary
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.provider.llm.OracleTimestamp
+import io.github.stream29.kodex.provider.llm.ProviderStreamSink
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Pure mathematical model checks for ACP prompt termination classification, cross-lease bounded
- * no-progress recovery budgets, watermark rollback algebra, and recovery prompt prefixing.
+ * Pure mathematical model checks for ACP output projection, termination classification,
+ * Agy alert framing, native ask handover/obligations, quarantine, and history read instructions.
  */
 class AcpRecoveryModelTest {
+    private val cwd = AgentCwd("env-1", "/repo")
+    private val settings = KodexAgentSettings(
+        cwd = cwd,
+        runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("acp-1", emptyMap()))),
+    )
+    private val baseCursor = AcpSessionCursor("acp-1", cwd, "ext-1", HistoryPosition(5L, 0))
+    private val fence = AcpNativeAskDispatchFence(
+        revertClock = RevertClock(0L),
+        turnClock = TurnClock(1L),
+        externalSessionId = "ext-1",
+        bridgeId = "bridge-1",
+        callId = "call-1",
+        attachmentGeneration = 1L,
+    )
+
+    private fun update(type: String, obj: JsonObject) = AcpV1SessionUpdate("ext-1", type, obj)
+
+    private fun messageChunk(text: String) = update(
+        "agent_message_chunk",
+        buildJsonObject {
+            put("content", buildJsonObject { put("text", text) })
+        },
+    )
+
+    private fun thoughtChunk(text: String) = update(
+        "agent_thought_chunk",
+        buildJsonObject {
+            put("content", buildJsonObject { put("text", text) })
+        },
+    )
+
+    private fun projector(
+        isAgy: Boolean = true,
+        nativeAskPort: AcpNativeAskPort = noopNativeAskPort(),
+        previewEvents: MutableList<AgentStreamEvent> = mutableListOf(),
+        previousContextTokens: Long? = null,
+        previousContextWindowTokens: Long? = null,
+    ) = AcpOutputProjector(
+        externalSessionId = "ext-1",
+        fence = fence,
+        isAgy = isAgy,
+        nativeAskPort = nativeAskPort,
+        preview = ProviderStreamSink { previewEvents += it },
+        previousContextTokens = previousContextTokens,
+        previousContextWindowTokens = previousContextWindowTokens,
+        verifyAuthority = {},
+        latestConfigOptions = { emptyList() },
+    )
+
+    private fun noopNativeAskPort(
+        obligations: AcpQuestionObligations = AcpQuestionObligations(HistoryPosition(5L, 0), emptySet(), emptySet()),
+        onCreate: suspend (RequestUserInputArgs, AskUserSource.AcpNative, AcpNativeAskDispatchFence) -> AskUserCreation = { args, src, _ ->
+            AskUserCreation(
+                entry = AskUserEntry(AskId(11L), args, createdAt = OracleTimestamp, source = src),
+                created = true,
+                revertClock = RevertClock(0L),
+            )
+        },
+    ) = object : AcpNativeAskPort {
+        override suspend fun inspectObligations(expected: ExecutionBoundary?, cursor: AcpSessionCursor) = obligations
+        override suspend fun createNativeAsk(
+            questions: RequestUserInputArgs,
+            source: AskUserSource.AcpNative,
+            fence: AcpNativeAskDispatchFence,
+        ): AskUserCreation = onCreate(questions, source, fence)
+        override suspend fun withdrawPendingNativeAsks(fence: AcpNativeAskDispatchFence): Boolean = false
+    }
+
     @Test
-    fun terminationClassificationTruthTable() {
+    fun terminationClassificationTruthTable() = runTest {
         val stopReasons = listOf("end_turn", "cancelled", "refusal", "max_tokens", "max_turn_requests")
         val alerts = listOf(
-            null to false,
-            "⚠ NOT_FOUND (code 404): Requested entity was not found." to true,
-            "⚠ Individual quota reached." to false,
+            null,
+            "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+            "⚠ Individual quota reached.",
         )
-        val alertCases = alerts.flatMap { (message, transient) ->
-            listOf(null, "duplicate label").map { reason -> Triple(message, transient, reason) }
-        }
         for (stopReason in stopReasons) {
             for (cooperativeCancelled in listOf(false, true)) {
-                for (allowAlertResume in listOf(false, true)) {
-                    for (retiredPending in listOf(0, 1, 2)) {
+                for (cleanCompletion in listOf(false, true)) {
+                    for (unfinishedTools in listOf(0, 1)) {
                         for (hasFinalText in listOf(false, true)) {
-                            for (awaitingNativeAsk in listOf(false, true)) {
-                                for ((segmentAlert, isTransient, invalidReason) in alertCases) {
-                                    val input = AcpPromptTerminationInput(
-                                        stopReason = stopReason,
-                                        cooperativeCancelled = cooperativeCancelled,
-                                        allowAlertResume = allowAlertResume,
-                                        retiredPendingToolCount = retiredPending,
-                                        hasFinalText = hasFinalText,
-                                        awaitingNativeAsk = awaitingNativeAsk,
-                                        segmentAlert = segmentAlert,
-                                        isTransientSegmentAlert = isTransient,
-                                        invalidNativeAskReason = invalidReason,
+                            for (alertText in alerts) {
+                                val proj = projector(isAgy = true)
+                                repeat(unfinishedTools) { i ->
+                                    proj.applyUpdate(
+                                        update(
+                                            "tool_call",
+                                            buildJsonObject {
+                                                put("toolCallId", "tc-$i")
+                                                put("title", "Read file")
+                                                put("status", "in_progress")
+                                            },
+                                        ),
                                     )
-                                    val actual = classifyAcpPromptTermination(input)
-                                    when {
-                                        cooperativeCancelled && stopReason == "cancelled" ->
-                                            assertEquals(AcpPromptTerminationDecision.Preempted, actual, "$input")
-                                        segmentAlert != null && allowAlertResume && stopReason == "end_turn" && isTransient ->
-                                            assertEquals(AcpPromptTerminationDecision.TransientAlertResume(segmentAlert), actual, "$input")
-                                        segmentAlert != null ->
-                                            assertEquals(AcpPromptTerminationDecision.TerminalFailure(segmentAlert), actual, "$input")
-                                        stopReason != "end_turn" ->
-                                            assertIs<AcpPromptTerminationDecision.TerminalFailure>(actual, "$input")
-                                        awaitingNativeAsk ->
-                                            assertEquals(AcpPromptTerminationDecision.AwaitingNativeAsk, actual, "$input")
-                                        invalidReason != null ->
-                                            assertIs<AcpPromptTerminationDecision.TerminalFailure>(actual, "$input")
-                                        retiredPending > 0 || !hasFinalText ->
-                                            assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(actual, "$input")
-                                        else ->
-                                            assertEquals(AcpPromptTerminationDecision.CompleteFinal, actual, "$input")
-                                    }
+                                }
+                                if (alertText != null) {
+                                    proj.applyUpdate(messageChunk(alertText))
+                                } else if (hasFinalText) {
+                                    proj.applyUpdate(messageChunk("Done."))
+                                }
+                                val result = AcpV1PromptResult(stopReason, usage = null, rawResultJson = "{}")
+                                val actual = proj.finalize(result, settings, baseCursor, cleanCompletion, cooperativeCancelled)
+                                val shouldComplete = !cooperativeCancelled && cleanCompletion && alertText == null &&
+                                    stopReason == "end_turn" && unfinishedTools == 0 && hasFinalText
+                                if (shouldComplete) {
+                                    val final = assertIs<AcpProjectedTurn.CompletedFinal>(actual)
+                                    assertTrue(final.allowInstallCursor)
+                                    assertEquals("Done.", final.commits.filterIsInstance<AssistantMessage.Final>().single().text)
+                                } else {
+                                    val failed = assertIs<AcpProjectedTurn.Failed>(actual)
+                                    assertTrue(failed.retireAttachment)
                                 }
                             }
                         }
@@ -98,353 +164,166 @@ class AcpRecoveryModelTest {
                 }
             }
         }
+    }
 
-        // Retired pending tools with non-blank final text NEVER complete as Final.
-        val retiredWithText = classifyAcpPromptTermination(
-            AcpPromptTerminationInput(
-                stopReason = "end_turn",
+    @Test
+    fun nativeAskHandoverAnsweredDeliveryInvalidAndQuarantineInvariants() = runTest {
+        val validAskUpdate = update(
+            "tool_call",
+            buildJsonObject {
+                put("toolCallId", "ask-call-1")
+                put("name", "ask_question")
+                put("status", "pending")
+                put(
+                    "args",
+                    buildJsonObject {
+                        put(
+                            "questions",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("id", "q1")
+                                        put("header", "Confirm")
+                                        put("question", "Proceed?")
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        val endTurn = AcpV1PromptResult("end_turn", usage = null, rawResultJson = "{}")
+
+        val handoverPort = noopNativeAskPort(
+            obligations = AcpQuestionObligations(HistoryPosition(8L, 0), unanswered = setOf(AskId(11L)), undelivered = emptySet()),
+        )
+        val handoverProj = projector(nativeAskPort = handoverPort)
+        handoverProj.applyUpdate(messageChunk("Need your input"))
+        handoverProj.applyUpdate(validAskUpdate)
+        val handover = assertIs<AcpProjectedTurn.HandoverToNativeAsk>(
+            handoverProj.finalize(endTurn, settings, baseCursor, cleanCompletion = true, cooperativeCancelled = false),
+        )
+        assertTrue(handoverProj.hasAttemptedNativeAsk)
+        assertTrue(handoverProj.handoverConfirmed)
+        assertEquals(9L, handover.pausedThrough)
+        assertEquals(9L, handover.commits.filterIsInstance<KodexAgentSettings>().single().pausedThrough)
+        assertEquals("Need your input", handover.commits.filterIsInstance<AssistantMessage.Commentary>().single().text)
+
+        val undeliveredPort = noopNativeAskPort(
+            obligations = AcpQuestionObligations(HistoryPosition(8L, 0), unanswered = emptySet(), undelivered = setOf(AskId(11L))),
+        )
+        val undeliveredProj = projector(nativeAskPort = undeliveredPort)
+        undeliveredProj.applyUpdate(validAskUpdate)
+        val needsDelivery = assertIs<AcpProjectedTurn.AnsweredAskNeedsDelivery>(
+            undeliveredProj.finalize(endTurn, settings, baseCursor, cleanCompletion = true, cooperativeCancelled = false),
+        )
+        assertEquals(setOf(AskId(11L)), needsDelivery.askIds)
+
+        val invalidProj = projector()
+        invalidProj.applyUpdate(
+            update(
+                "tool_call",
+                buildJsonObject {
+                    put("toolCallId", "bad-ask")
+                    put("name", "ask_question")
+                    put("status", "failed")
+                    put("args", buildJsonObject { put("questions", "not-an-array") })
+                },
+            ),
+        )
+        invalidProj.applyUpdate(messageChunk("Ignored final"))
+        assertIs<AcpProjectedTurn.Failed>(
+            invalidProj.finalize(endTurn, settings, baseCursor, cleanCompletion = true, cooperativeCancelled = false),
+        )
+
+        var createdCount = 0
+        val mismatchPort = noopNativeAskPort(
+            onCreate = { _, _, _ ->
+                createdCount++
+                throw AcpNativeAskFenceMismatchException("stale fence")
+            },
+        )
+        val mismatchProj = projector(nativeAskPort = mismatchPort)
+        mismatchProj.applyUpdate(validAskUpdate)
+        assertEquals(1, createdCount)
+        mismatchProj.markQuarantined()
+        mismatchProj.applyUpdate(validAskUpdate)
+        assertEquals(1, createdCount)
+    }
+
+    @Test
+    fun usageAgyTpsMetadataPreviewOrderingAndHistoryReadInstructionInvariants() = runTest {
+        val events = mutableListOf<AgentStreamEvent>()
+        val agyProj = projector(isAgy = true, previewEvents = events)
+        agyProj.applyUpdate(thoughtChunk("thinking"))
+        agyProj.applyUpdate(
+            update(
+                "tool_call",
+                buildJsonObject {
+                    put("toolCallId", "t1")
+                    put("title", "Inspect")
+                    put("status", "in_progress")
+                },
+            ),
+        )
+        agyProj.applyUpdate(
+            update(
+                "tool_call_update",
+                buildJsonObject {
+                    put("toolCallId", "t1")
+                    put("status", "completed")
+                    put("summary", "ok")
+                },
+            ),
+        )
+        agyProj.applyUpdate(messageChunk("Final answer"))
+        agyProj.applyUpdate(
+            update("usage_update", buildJsonObject { put("used", 1200L); put("size", 8192L) }),
+        )
+        val completed = assertIs<AcpProjectedTurn.CompletedFinal>(
+            agyProj.finalize(
+                AcpV1PromptResult("end_turn", usage = null, rawResultJson = "{}", outputTokens = 42L, elapsedNanoseconds = 5_000_000L),
+                settings,
+                baseCursor,
+                cleanCompletion = true,
                 cooperativeCancelled = false,
-                allowAlertResume = true,
-                retiredPendingToolCount = 1,
-                hasFinalText = true,
-                awaitingNativeAsk = false,
-                segmentAlert = null,
-                isTransientSegmentAlert = false,
             ),
         )
-        assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(retiredWithText)
+        assertEquals(1, completed.commits.filterIsInstance<StableReasoning>().size)
+        assertEquals(1, completed.commits.filterIsInstance<StableAcpToolCall>().size)
+        assertEquals("Final answer", completed.commits.filterIsInstance<AssistantMessage.Final>().single().text)
+        val meta = completed.commits.filterIsInstance<LlmRequestMeta.Response>().single()
+        assertEquals(1200L, meta.totalTokens)
+        assertEquals(42L, meta.outputTokens)
+        assertEquals(8192L, meta.contextWindowTokens)
+        assertEquals(LlmRequestMeta.ResponseTimingScope.PromptTurn, meta.timingScope)
+        assertTrue(events.any { it is AgentStreamEvent.ReasoningStarted })
+        assertTrue(events.any { it is AgentStreamEvent.ToolCallStarted })
+        assertTrue(events.any { it is AgentStreamEvent.MessageStarted })
 
-        // Answered/cleared native ask (awaitingNativeAsk=false) does NOT exempt empty end_turn.
-        val answeredAskEmptyEnd = classifyAcpPromptTermination(
-            AcpPromptTerminationInput(
-                stopReason = "end_turn",
+        val nonAgy = projector(isAgy = false)
+        nonAgy.applyUpdate(messageChunk("Answer"))
+        val nonAgyDone = assertIs<AcpProjectedTurn.CompletedFinal>(
+            nonAgy.finalize(
+                AcpV1PromptResult("end_turn", usage = AcpContextUsage(300L, 4096L), rawResultJson = "{}", outputTokens = 10L, elapsedNanoseconds = 2_000L),
+                settings,
+                baseCursor,
+                cleanCompletion = true,
                 cooperativeCancelled = false,
-                allowAlertResume = true,
-                retiredPendingToolCount = 0,
-                hasFinalText = false,
-                awaitingNativeAsk = false,
-                segmentAlert = null,
-                isTransientSegmentAlert = false,
             ),
         )
-        assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(answeredAskEmptyEnd)
-    }
+        assertEquals(LlmRequestMeta.Usage(300L, 4096L), nonAgyDone.commits.filterIsInstance<LlmRequestMeta>().single())
 
-    @Test
-    fun crossLeaseBoundedRecoveryBudgetAlgebra() {
-        // 1. Boundary commit predicate: new inbound / compaction / non-Recovery Resume reset scope;
-        //    Recovery, cursors, invalidation (hot->cold), settings, retired tools, notes, logs do NOT.
-        val boundaryCommits: List<AgentCommit> = listOf(
-            StableUserMessage(listOf(ContentItem.InputText("hi"))),
-            StableScriptRunExitedEvent(1, "cmd", "echo 1", 0),
-            Work.Event.AwaitTimedOut(eventIds = emptyList()),
-            CompactionPoint.Summary("summary"),
-            Resume(ResumeReason.UserRequest),
-            Resume(ResumeReason.Handoff),
-            Resume(null),
-        )
-        for (commit in boundaryCommits) {
-            assertTrue(isAcpPromptRecoveryBoundaryCommit(commit), "Expected boundary commit: $commit")
+        val instruction = renderAcpHistoryReadInstruction(AgentId(42), upperBoundIndex = 17L, expectedRevertClock = RevertClock(3L))
+        assertTrue("c.agent_id = 42" in instruction)
+        assertTrue("a.revert_clock = 3" in instruction)
+        assertTrue("c.commit_index <= 17" in instruction)
+        assertFailsWith<IllegalArgumentException> {
+            renderAcpHistoryReadInstruction(AgentId(42), upperBoundIndex = -1L, expectedRevertClock = RevertClock(0L))
         }
-        val nonBoundaryCommits: List<AgentCommit> = listOf(
-            Resume(ResumeReason.Recovery),
-            Continuation.Acp("c", AgentCwd("e", "/w"), "ext", 5L),
-            Continuation.Invalid("external_session_missing", 5L),
-            KodexAgentSettings(cwd = AgentCwd("e", "/w"), runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("c", emptyMap())))),
-            StableAcpToolCall("t1", "tool", status = "failed"),
-            IndexEvent.NoSteer.ProgressNote("note"),
-            AssistantMessage.Commentary(listOf(ContentItem.OutputText("partial"))),
-            StableReasoning(ResponseItem.Reasoning()),
-            LlmRequestMeta.Usage(10L),
-            StableRetry(1, "r1", recoveryScope = "acp-prompt:5"),
-        )
-        for (commit in nonBoundaryCommits) {
-            assertFalse(isAcpPromptRecoveryBoundaryCommit(commit), "Expected non-boundary commit: $commit")
-        }
-
-        // 2. Cap = 3 total attempts (initial + 2 extra recoveries), preserving last real reason & exhaustion fence.
-        val scope = acpPromptRecoveryScope(10L)
-        val retriesLog = mutableListOf<StableRetry>()
-        // Unrelated scopes and unscoped retries are ignored.
-        retriesLog += StableRetry(2, "other-scope", recoveryScope = acpPromptRecoveryScope(9L))
-        retriesLog += StableRetry(2, "compact-scope", recoveryScope = acpCompactRecoveryScope("cmd-1", MainTrackFrontier(RevertClock(0), TurnClock(1), 10L)))
-        retriesLog += StableRetry(6, "sampling-retry", recoveryScope = null)
-
-        // Attempt 1 (counted: silent end_turn) -> Recover(1)
-        val s0 = reduceAcpScopedRecoveryState(scope, retriesLog)
-        assertEquals(AcpScopedRecoveryState(0, null), s0)
-        assertFalse(shouldEmitAcpProgressReset(s0.attempt, progressResetPersisted = false))
-        val d1 = assertIs<AcpBoundedRecoveryDecision.Recover>(
-            decideAcpBoundedRecovery(s0, observedRealProgressInAttempt = false, reason = "silent end_turn #1"),
-        )
-        assertEquals(1, d1.nextAttempt)
-        retriesLog += StableRetry(d1.nextAttempt, d1.reason, scope)
-
-        // Interleaved uncounted EOF across lease replacement leaves state unchanged at attempt=1.
-        val sAfterEof = reduceAcpScopedRecoveryState(scope, retriesLog)
-        assertEquals(AcpScopedRecoveryState(1, "silent end_turn #1"), sAfterEof)
-
-        // Attempt 2 (counted: hot-bridge session missing) -> Recover(2)
-        val d2 = assertIs<AcpBoundedRecoveryDecision.Recover>(
-            decideAcpBoundedRecovery(sAfterEof, observedRealProgressInAttempt = false, reason = "session not found #2"),
-        )
-        assertEquals(2, d2.nextAttempt)
-        retriesLog += StableRetry(d2.nextAttempt, d2.reason, scope)
-
-        // Attempt 3 (counted: retired pending tool) -> Exhausted(3, alreadyPersisted=false) with last real reason.
-        val s2 = reduceAcpScopedRecoveryState(scope, retriesLog)
-        assertEquals(AcpScopedRecoveryState(2, "session not found #2"), s2)
-        val d3 = assertIs<AcpBoundedRecoveryDecision.Exhausted>(
-            decideAcpBoundedRecovery(s2, observedRealProgressInAttempt = false, reason = "retired tool #3"),
-        )
-        assertEquals(3, d3.finalAttempt)
-        assertEquals("retired tool #3", d3.reason)
-        assertFalse(d3.alreadyPersisted)
-        retriesLog += StableRetry(d3.finalAttempt, d3.reason, scope)
-
-        // Entry exhaustion fence after lease crash before Completed.Failure: alreadyPersisted=true, keeps last reason.
-        val sExhausted = reduceAcpScopedRecoveryState(scope, retriesLog)
-        assertTrue(sExhausted.isExhausted)
-        assertEquals("retired tool #3", sExhausted.lastReason)
-        val d4 = assertIs<AcpBoundedRecoveryDecision.Exhausted>(
-            decideAcpBoundedRecovery(sExhausted, observedRealProgressInAttempt = false, reason = "should-not-run"),
-        )
-        assertEquals(3, d4.finalAttempt)
-        assertEquals("retired tool #3", d4.reason)
-        assertTrue(d4.alreadyPersisted)
-
-        // 3. Atomic real-progress reset survives subsequent uncounted EOF across lease replacement.
-        val scope2 = acpPromptRecoveryScope(20L)
-        val log2 = mutableListOf(StableRetry(2, "prior failure", scope2))
-        val beforeProgress = reduceAcpScopedRecoveryState(scope2, log2)
-        assertTrue(shouldEmitAcpProgressReset(beforeProgress.attempt, progressResetPersisted = false))
-        assertFalse(shouldEmitAcpProgressReset(beforeProgress.attempt, progressResetPersisted = true))
-        log2 += StableRetry(0, "progress", scope2)
-        // Lease crashes with uncounted EOF; next lease reads attempt=0!
-        val afterProgressAndEof = reduceAcpScopedRecoveryState(scope2, log2)
-        assertEquals(AcpScopedRecoveryState(0, null), afterProgressAndEof)
-        val nextAfterReset = assertIs<AcpBoundedRecoveryDecision.Recover>(
-            decideAcpBoundedRecovery(afterProgressAndEof, observedRealProgressInAttempt = false, reason = "fresh failure"),
-        )
-        assertEquals(1, nextAfterReset.nextAttempt)
-
-        // 4. Real progress followed by counted interruption in the SAME attempt resets base to 0 -> Recover(1).
-        val sameAttemptReset = assertIs<AcpBoundedRecoveryDecision.Recover>(
-            decideAcpBoundedRecovery(
-                previousState = AcpScopedRecoveryState(2, "old"),
-                observedRealProgressInAttempt = true,
-                reason = "interrupted after progress",
-            ),
-        )
-        assertEquals(1, sameAttemptReset.nextAttempt)
-    }
-
-    @Test
-    fun watermarkRollbackAlgebra() {
-        val cwd = AgentCwd("env-1", "/repo")
-        val cursorAt10 = Continuation.Acp("client-1", cwd, "ext-1", lastDispatchedCommitIndex = 10L)
-        val coord = AcpCommittedCursorCoordinate(commitIndex = 11L, partIndex = 0, cursor = cursorAt10)
-
-        fun input(
-            disposition: AcpPromptDispatchDisposition = AcpPromptDispatchDisposition.ExternalSessionMissing,
-            hasExecutionUpdate: Boolean = false,
-            cursorQuarantined: Boolean = false,
-            committed: AcpCommittedCursorCoordinate? = coord,
-            active: AcpCommittedCursorCoordinate? = coord,
-            rollbackTarget: Long = 6L,
-            ownershipLost: Boolean = false,
-            drifted: Boolean = false,
-        ) = AcpWatermarkRollbackInput(
-            disposition = disposition,
-            hasExecutionUpdate = hasExecutionUpdate,
-            cursorQuarantined = cursorQuarantined,
-            committedCursor = committed,
-            currentActiveCursor = active,
-            rollbackTargetWatermark = rollbackTarget,
-            writeOwnershipLost = ownershipLost,
-            frontierDriftedSameClock = drifted,
-        )
-
-        // Provably not accepted (NotAttempted / ExternalSessionMissing) with 0 updates rolls back to prevW or cold w0 (incl. 0L).
-        assertEquals(AcpWatermarkRollbackDecision.Rollback(6L), decideAcpWatermarkRollback(input(AcpPromptDispatchDisposition.ExternalSessionMissing, rollbackTarget = 6L)))
-        assertEquals(AcpWatermarkRollbackDecision.Rollback(6L), decideAcpWatermarkRollback(input(AcpPromptDispatchDisposition.NotAttempted, rollbackTarget = 6L)))
-        assertEquals(AcpWatermarkRollbackDecision.Rollback(0L), decideAcpWatermarkRollback(input(AcpPromptDispatchDisposition.ExternalSessionMissing, rollbackTarget = 0L)))
-
-        // Target equal to current watermark avoids redundant cursor writes.
-        assertEquals(AcpWatermarkRollbackDecision.AlreadyAtTarget, decideAcpWatermarkRollback(input(rollbackTarget = 10L)))
-
-        // Unknown outcome (EOF/timeout/cancel) or any execution update retains watermark.
-        assertEquals(AcpWatermarkRollbackDecision.Retain, decideAcpWatermarkRollback(input(AcpPromptDispatchDisposition.UnknownOrAccepted)))
-        assertEquals(AcpWatermarkRollbackDecision.Retain, decideAcpWatermarkRollback(input(hasExecutionUpdate = true)))
-        assertEquals(AcpWatermarkRollbackDecision.Retain, decideAcpWatermarkRollback(input(cursorQuarantined = true)))
-
-        // Active cursor coordinate mismatch retains watermark.
-        assertEquals(
-            AcpWatermarkRollbackDecision.Retain,
-            decideAcpWatermarkRollback(input(active = coord.copy(commitIndex = 12L))),
-        )
-        assertEquals(
-            AcpWatermarkRollbackDecision.Retain,
-            decideAcpWatermarkRollback(input(active = coord.copy(partIndex = 1))),
-        )
-        assertEquals(
-            AcpWatermarkRollbackDecision.Retain,
-            decideAcpWatermarkRollback(input(active = coord.copy(cursor = cursorAt10.copy(externalSessionId = "ext-2")))),
-        )
-        assertEquals(AcpWatermarkRollbackDecision.Retain, decideAcpWatermarkRollback(input(active = null)))
-        assertEquals(AcpWatermarkRollbackDecision.Retain, decideAcpWatermarkRollback(input(committed = null)))
-
-        // Same-clock drift triggers re-read; write ownership loss aborts with highest priority.
-        assertEquals(AcpWatermarkRollbackDecision.ReReadSameClockDrift, decideAcpWatermarkRollback(input(drifted = true)))
-        assertEquals(
-            AcpWatermarkRollbackDecision.AbortOwnershipLost,
-            decideAcpWatermarkRollback(input(ownershipLost = true, drifted = true)),
-        )
-    }
-
-    @Test
-    fun buildBusinessPartsPrependsVerificationPromptWithoutDuplication() {
-        val inbound = listOf(AcpPromptPart.Text("first"), AcpPromptPart.Text("second"))
-        val recovery = ProviderTurn(resumeReason = ResumeReason.Recovery)
-        val handoff = ProviderTurn(resumeReason = ResumeReason.Handoff)
-        val recoveryPrompt = assertIs<AcpPromptPart.Text>(buildBusinessParts(emptyList(), recovery)?.single())
-        val handoffPrompt = assertIs<AcpPromptPart.Text>(buildBusinessParts(emptyList(), handoff)?.single())
-        assertFalse(recoveryPrompt == handoffPrompt)
-
-        // Normal inbound stays untouched.
-        assertEquals(inbound, buildBusinessParts(inbound, ProviderTurn()))
-        assertEquals(inbound, buildBusinessParts(inbound, ProviderTurn(resumeReason = ResumeReason.UserRequest)))
-
-        // Recovery or InterruptedWork prepends verification prompt ONCE even when inboundParts is non-empty.
-        assertEquals(
-            listOf(recoveryPrompt) + inbound,
-            buildBusinessParts(inbound, recovery),
-        )
-        assertEquals(
-            listOf(recoveryPrompt) + inbound,
-            buildBusinessParts(inbound, ProviderTurn(continuationObligation = ContinuationObligation.InterruptedWork)),
-        )
-        assertEquals(
-            listOf(recoveryPrompt) + inbound,
-            buildBusinessParts(
-                inbound,
-                ProviderTurn(
-                    resumeReason = ResumeReason.Recovery,
-                    continuationObligation = ContinuationObligation.InterruptedWork,
-                ),
-            ),
-        )
-
-        // Handoff preserves its own prompt; combined with InterruptedWork prepends both once in stable order.
-        assertEquals(
-            listOf(handoffPrompt) + inbound,
-            buildBusinessParts(inbound, handoff),
-        )
-        assertEquals(
-            listOf(handoffPrompt, recoveryPrompt) + inbound,
-            buildBusinessParts(
-                inbound,
-                ProviderTurn(
-                    resumeReason = ResumeReason.Handoff,
-                    continuationObligation = ContinuationObligation.InterruptedWork,
-                ),
-            ),
-        )
-
-        // Empty inbound with both Recovery and InterruptedWork never duplicates the verification prompt.
-        assertEquals(
-            listOf(recoveryPrompt),
-            buildBusinessParts(
-                emptyList(),
-                ProviderTurn(
-                    resumeReason = ResumeReason.Recovery,
-                    continuationObligation = ContinuationObligation.InterruptedWork,
-                ),
-            ),
-        )
-        assertNull(buildBusinessParts(emptyList(), ProviderTurn()))
-    }
-
-    @Test
-    fun continuationReducerIsAssociativeAcrossCompactionsAndLegacyCheckpointsStayConservative() {
-        val cwd = AgentCwd("env-1", "/repo")
-        val settings = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.Acp(Recorded.Current(LlmConfig.Acp("c", emptyMap()))))
-        val askSet = setOf(AskId(11L))
-        val handover = Continuation.Acp("c", cwd, "ext-1", lastDispatchedCommitIndex = 5L, waitingForAskIds = askSet)
-        val dispatch = Continuation.Acp("c", cwd, "ext-1", lastDispatchedCommitIndex = 5L, waitingForAskIds = emptySet())
-
-        // 1. Handover -> compact #1 -> Recovery -> compact #2 matches uncompacted reduction.
-        val uncompacted = reduceAcpContinuationState(
-            ModelWindow(
-                checkpoint = null,
-                suffix = listOf(
-                    IndexedAgentCommit(6L, handover),
-                    IndexedAgentCommit(7L, Resume(ResumeReason.Recovery)),
-                ),
-            ),
-            settings,
-        )!!
-        assertEquals(CompactionAcpState.Origin.Handover, uncompacted.origin)
-        assertFalse(uncompacted.explicitResumeAfterOrigin)
-        assertEquals(askSet, uncompacted.waitingForAskIds)
-        assertEquals(Resume(ResumeReason.Recovery), uncompacted.unconsumedResume)
-
-        val c1 = CompactionPoint.Summary(
-            summary = "c1",
-            windowState = CompactionWindowState(v = 1, acp = uncompacted.toCompactionAcpState()),
-        )
-        val afterC1 = reduceAcpContinuationState(
-            ModelWindow(
-                checkpoint = IndexedAgentCommit(8L, c1, partIndex = 0),
-                suffix = listOf(
-                    IndexedAgentCommit(8L, settings, partIndex = 1),
-                    IndexedAgentCommit(8L, handover, partIndex = 2),
-                ),
-            ),
-            settings,
-        )!!
-        assertEquals(uncompacted.toCompactionAcpState(), afterC1.toCompactionAcpState())
-
-        val c2 = CompactionPoint.Summary(
-            summary = "c2",
-            windowState = CompactionWindowState(v = 1, acp = afterC1.toCompactionAcpState()),
-        )
-        val afterC2 = reduceAcpContinuationState(
-            ModelWindow(
-                checkpoint = IndexedAgentCommit(9L, c2, partIndex = 0),
-                suffix = listOf(
-                    IndexedAgentCommit(9L, handover, partIndex = 1),
-                    IndexedAgentCommit(10L, Resume(ResumeReason.UserRequest), partIndex = 0),
-                ),
-            ),
-            settings,
-        )!!
-        assertTrue(afterC2.explicitResumeAfterOrigin)
-        assertEquals(Resume(ResumeReason.UserRequest), afterC2.unconsumedResume)
-
-        // 2. Steer after handover flips inputAfterOrigin to true across compaction.
-        val withSteer = reduceAcpContinuationState(
-            ModelWindow(
-                checkpoint = IndexedAgentCommit(9L, c2, partIndex = 0),
-                suffix = listOf(
-                    IndexedAgentCommit(9L, handover, partIndex = 1),
-                    IndexedAgentCommit(10L, StableUserMessage(listOf(ContentItem.InputText("new"))), partIndex = 0),
-                ),
-            ),
-            settings,
-        )!!
-        assertTrue(withSteer.inputAfterOrigin)
-
-        // 3. Legacy checkpoint without window_state.acp never assumes an open copied dispatch terminated.
-        val legacy = CompactionPoint.Summary(summary = "legacy")
-        val legacyState = reduceAcpContinuationState(
-            ModelWindow(
-                checkpoint = IndexedAgentCommit(8L, legacy, partIndex = 0),
-                suffix = listOf(IndexedAgentCommit(8L, dispatch, partIndex = 1)),
-            ),
-            settings,
-        )!!
-        assertEquals(CompactionAcpState.Origin.Unknown, legacyState.origin)
-        assertFalse(legacyState.terminated)
+        assertTrue(AcpInterruptedWorkContinuationPrompt.isNotBlank())
+        assertTrue(AcpSettledWorkContinuationPrompt.isNotBlank())
+        assertFalse(AcpInterruptedWorkContinuationPrompt == AcpSettledWorkContinuationPrompt)
     }
 }

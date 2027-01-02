@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleDialogIntent
 import io.github.stream29.kodex.app.schedules.ScheduleDialogState
+import io.github.stream29.kodex.app.schedules.ScheduleRootStatus
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
@@ -75,12 +76,17 @@ private fun sessionMenuLines(
 ): List<String> = buildList {
     add(summary.displayTitle())
     add("Session #${session.rootAgentId.value}")
+    val rootStatus = session.rootStatus
+    val isRunning = rootStatus?.displayRunning ?: summary.displayRunning
+    val isAwaitingReply = rootStatus?.awaitingUserReply ?: (summary.pendingReply == PendingReply.User)
+    val isAwaitingEvent = rootStatus?.awaitingEvent ?: (summary.awaitingEvent == true)
+    val hasError = rootStatus?.hasError ?: (summary.hasError == true)
     val status = buildList {
         add("Scheduled")
-        if (summary.displayRunning == true) add("Running")
-        if (summary.pendingReply == PendingReply.User) add("Awaiting reply")
-        if (summary.awaitingEvent == true) add("Awaiting event")
-        if (summary.hasError == true) add("Error")
+        if (isRunning == true) add("Running")
+        if (isAwaitingReply) add("Awaiting reply")
+        if (isAwaitingEvent) add("Awaiting event")
+        if (hasError) add("Error")
         if (offline) add("Offline")
     }
     add("Status: ${status.joinToString(", ")}")
@@ -116,12 +122,29 @@ public actual fun SchedulesCatalogContent(
                 override fun toggleSession(rootAgentId: AgentId) = viewModel.toggleSession(rootAgentId)
                 override fun openSession(rootAgentId: AgentId) = command { viewModel.open(rootAgentId) }
                 private fun renameSession(rootAgentId: AgentId) = command { viewModel.rename(rootAgentId) }
+                private fun liveRootStatus(rootAgentId: AgentId): ScheduleRootStatus? =
+                    viewModel.state.value.groups.asSequence()
+                        .flatMap { it.sessions.asSequence() }
+                        .firstOrNull { it.rootAgentId == rootAgentId }
+                        ?.rootStatus
+
                 private fun deleteSession(rootAgentId: AgentId) {
-                    if (reader.canDelete(rootAgentId)) command { viewModel.requestDelete(rootAgentId) }
+                    val summary = reader.readSummary(rootAgentId) ?: return
+                    if (deleteEnabled(rootAgentId, summary, liveRootStatus(rootAgentId))) {
+                        command { viewModel.requestDelete(rootAgentId) }
+                    }
                 }
 
-                private fun deleteEnabled(id: AgentId, summary: AgentSummary) =
-                    summary.isIdleForDeletion && reader.canDelete(id)
+                private fun deleteEnabled(
+                    id: AgentId,
+                    summary: AgentSummary,
+                    rootStatus: ScheduleRootStatus?,
+                ): Boolean {
+                    if (rootStatus != null && (!rootStatus.liveConfirmed || rootStatus.displayRunning != false)) {
+                        return false
+                    }
+                    return summary.isIdleForDeletion && reader.canDelete(id)
+                }
 
                 override fun sessionMenu(
                     session: ScheduleSessionGroup, summary: AgentSummary, environmentName: String?, offline: Boolean,
@@ -131,7 +154,12 @@ public actual fun SchedulesCatalogContent(
                         ScheduleSessionMenuAction(TOGGLE, if (session.expanded) "Collapse" else "Expand"),
                         ScheduleSessionMenuAction(COPY_ID, "Copy session ID", enabled = copy.value != null),
                         ScheduleSessionMenuAction(RENAME, "Rename"),
-                        ScheduleSessionMenuAction(DELETE, "Delete", enabled = deleteEnabled(session.rootAgentId, summary), destructive = true),
+                        ScheduleSessionMenuAction(
+                            DELETE,
+                            "Delete",
+                            enabled = deleteEnabled(session.rootAgentId, summary, session.rootStatus),
+                            destructive = true,
+                        ),
                     ),
                 )
 
@@ -145,7 +173,7 @@ public actual fun SchedulesCatalogContent(
                         }
                         RENAME -> { { renameSession(rootAgentId) } }
                         DELETE -> {
-                            if (!deleteEnabled(rootAgentId, summary)) return null
+                            if (!deleteEnabled(rootAgentId, summary, liveRootStatus(rootAgentId))) return null
                             { deleteSession(rootAgentId) }
                         }
                         else -> null

@@ -43,6 +43,10 @@ public class CommitHints {
     public var refreshAll: Boolean = false
         private set
     public val catalog: BoundedKeyHints = BoundedKeyHints()
+    /** Independent bounded personal projection owner topic (<=256 distinct owner keys); isolated from other topics. */
+    public val personalProjections: BoundedKeyHints = BoundedKeyHints()
+    /** Independent bounded tenant resource projection topic (<=256 distinct tenant keys); isolated from personal lanes. */
+    public val resourceProjections: BoundedKeyHints = BoundedKeyHints()
 
     public fun add(topic: CommitHint) {
         topics.add(topic)
@@ -61,10 +65,22 @@ public class CommitHints {
         catalog.add(key)
     }
 
+    /** Independent durable personal-owner wakeup topic; never shares overflow state with other topics. */
+    public fun addPersonalProjectionKey(key: String?) {
+        personalProjections.add(key)
+    }
+
+    /** Independent durable tenant-resource wakeup topic; never shares overflow state with personal or legacy topics. */
+    public fun addResourceProjectionKey(key: String?) {
+        resourceProjections.add(key)
+    }
+
     public fun merge(other: CommitHints) {
         topics.addAll(other.fixed)
         if (other.refreshAll) addKey(null) else other.routingKeys.forEach(::addKey)
         catalog.merge(other.catalog)
+        personalProjections.merge(other.personalProjections)
+        resourceProjections.merge(other.resourceProjections)
     }
 
     public fun <T> collect(tx: JdbcTransaction, block: JdbcTransaction.() -> T): T {
@@ -88,4 +104,12 @@ public fun JdbcTransaction.hintKeyAfterCommit(key: () -> String) {
 
 public fun JdbcTransaction.hintCatalogAfterCommit(key: String?) {
     getUserData(hintsKey)?.addCatalogKey(key)
+}
+
+public fun JdbcTransaction.hintPersonalProjectionAfterCommit(key: String?) {
+    getUserData(hintsKey)?.addPersonalProjectionKey(key)
+}
+
+public fun JdbcTransaction.hintResourceProjectionAfterCommit(key: String?) {
+    getUserData(hintsKey)?.addResourceProjectionKey(key)
 }

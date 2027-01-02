@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -124,18 +123,15 @@ private suspend fun KodexAgentStorage.readCheckpointHistoryHover(
         "Checkpoint hover key $key does not match latest compaction position ${latestCompaction.position}."
     }
 
-    val expanded = latestCompaction.payload.expandWindow()
-    require(!expanded.ambiguous) {
-        "Ambiguous compaction cut at ${latestCompaction.position} does not permit ${key.section} hover."
-    }
+    val expanded = latestCompaction.payload
 
     return when (key.section) {
         ContextAxisSection.Retained -> {
-            require(key.slot in expanded.history.indices) {
+            require(key.slot in expanded.retainedItems.indices) {
                 "Retained hover slot ${key.slot} out of bounds for checkpoint ${latestCompaction.position} " +
-                    "(size=${expanded.history.size})."
+                    "(size=${expanded.retainedItems.size})."
             }
-            val leaf = expanded.history[key.slot].projectContextRetainedPartOrNull(key.part)
+            val leaf = expanded.retainedItems[key.slot].projectContextRetainedPartOrNull(key.part)
                 ?: throw IllegalArgumentException("No visible retained history item exists for key $key at $atHead.")
             leaf.toHoverFound(key, block)
         }

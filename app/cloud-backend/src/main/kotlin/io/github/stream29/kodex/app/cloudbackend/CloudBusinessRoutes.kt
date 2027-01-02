@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -159,7 +158,7 @@ internal class CloudBusinessRoutes(
         check(missing.isEmpty()) { "Missing business routes: $missing" }
     }
 
-    private suspend fun CloudBusinessCall.verifyCredential(afterOwnershipTransfer: Boolean = false) {
+    internal suspend fun CloudBusinessCall.verifyCredential(afterOwnershipTransfer: Boolean = false) {
         if (!translateAuthRejection { identity.credential?.verify(afterOwnershipTransfer) == true }) {
             rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }
@@ -337,7 +336,15 @@ internal class CloudBusinessRoutes(
             val (context, parameters, body) = prepared
             withContext(context.callerContext()) {
                 subscriptions.registered(context.user, checkNotNull(context.identity.credential), observation.remaining(spec.wait)) { lease ->
-                    writeBusinessStream(spec, observation, subscriptions, lease, timing) {
+                    writeBusinessStream(
+                        spec = spec,
+                        observation = observation,
+                        subscriptions = subscriptions,
+                        lease = lease,
+                        timing = timing,
+                        parameters = parameters,
+                        body = body,
+                    ) {
                         if (spec === G.listUserNotificationHooks) context.identity.recheckProcessCredential()
                         observation.measure(BusinessStage.Handler) {
                             database.reviewBusinessAccess(spec, parameters, body)
@@ -351,6 +358,45 @@ internal class CloudBusinessRoutes(
         }
     }
 
+    /**
+     * Registers a typed SSE route served directly by a domain-specific protected writer (such as
+     * G168's [writeWorkspaceObservationStream]) while enforcing the full [endpoint],
+     * `completeRegistration`, `prepare`, `callerContext`, and `reviewBusinessAccess` pipeline.
+     */
+    fun <P, B, R> protectedStream(
+        spec: BusinessHttpRoute<P, B, R>,
+        serve: suspend CloudBusinessCall.(
+            parameters: P,
+            body: B,
+            observation: BusinessObservation,
+            subscriptions: CloudBusinessSubscriptions,
+            timing: BusinessIoTiming,
+        ) -> Unit,
+    ) {
+        require(spec.response.event != null && !spec.isWriteWait) {
+            "Write-wait route ${spec.id} must be registered with unary()."
+        }
+        endpoint(spec) { observation ->
+            val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
+                ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+            val (context, parameters, body) = prepared
+            withContext(context.callerContext()) {
+                val accessVerified = withTimeoutOrNull(observation.remaining(spec.wait)) {
+                    observation.measure(BusinessStage.Handler) {
+                        withClientDisconnectCancellation {
+                            database.reviewBusinessAccess(spec, parameters, body)
+                        }
+                    }
+                    true
+                }
+                if (accessVerified == null) {
+                    throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+                }
+                context.serve(parameters, body, observation, subscriptions, timing)
+            }
+        }
+    }
+
     private fun endpoint(spec: BusinessHttpRoute<*, *, *>, serve: suspend RoutingCall.(BusinessObservation) -> Unit) {
         check(spec in BusinessRoutes.all) { "Unknown business route: ${spec.id}" }
         endpoint(
@@ -360,9 +406,7 @@ internal class CloudBusinessRoutes(
             sse = spec.response.event != null,
             requiresCommandNonce = spec.requiresCommandNonce,
             writeWait = spec.isWriteWait,
-            commandRoute = spec.requiresCommandNonce ||
-                spec.recovery == BusinessRecovery.TurnControl ||
-                spec.recovery == BusinessRecovery.NeverReplay,
+            commandRoute = spec.requiresCommandNonce || spec.recovery == BusinessRecovery.TurnControl,
             serve = serve,
         )
     }
@@ -1117,27 +1161,19 @@ internal fun classifyBusinessException(
         val effect = if (unconfirmedCommand || commandRoute || writeWait) BusinessEffect.Unknown else null
         return BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect)
     }
-    if (failure is AdmissionPresealedException) {
-        val effect = when {
-            !unconfirmedCommand && !commandRoute && !writeWait -> null
-            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
-            else -> BusinessEffect.Unknown
-        }
-        return BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect)
-    }
     val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
     val (code, domainEffect) = when (failure) {
-        is BackendStopping -> BusinessErrorCode.UNAVAILABLE to when {
-            !unconfirmedCommand && !commandRoute && !writeWait -> null
-            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
-            else -> BusinessEffect.Unknown
-        }
+        is BackendStopping -> BusinessErrorCode.UNAVAILABLE to
+            if (failure.operationNotStarted) BusinessEffect.NotApplied else BusinessEffect.Unknown
         is BusinessRejected -> failure.code to failure.effect
-        is BusinessSubscriptionStopped -> failure.reason.code to when {
-            !commandRoute && !writeWait -> null
-            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
-            else -> BusinessEffect.Unknown
-        }
+        is BusinessSubscriptionStopped -> failure.reason.code to
+            if (failure.reason == BusinessSubscriptionEnd.UpgradeRequired && (commandRoute || writeWait)) {
+                BusinessEffect.Unknown
+            } else if (writeWait) {
+                BusinessEffect.Unknown
+            } else {
+                null
+            }
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to if (writeWait) BusinessEffect.Unknown else null
         is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to
             if (writeWait) BusinessEffect.Unknown else BusinessEffect.NotApplied

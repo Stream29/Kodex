@@ -9,6 +9,7 @@ import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentruntime.composition.BoundTerminalReadOnlyState
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceOwner
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceScan
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.shell.ShellRejectionReason
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.environment.host.*
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
+import io.github.stream29.kodex.app.backend.persistence.TerminalTicketReadOutcome
 import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
@@ -43,6 +45,7 @@ import io.github.stream29.kodex.tool.readmedia.createRemoteReadMediaTool
 import io.github.stream29.kodex.tool.spawnterminal.*
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -337,6 +340,42 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun cwdEnvironmentName(environmentId: String): String =
         resolveAgentCwdPrefix(currentMount()?.environments.orEmpty(), environmentId)
+
+    /**
+     * Side-effect-free read-only reconciliation for a bound `(ref, dispatchTicket)` pair:
+     * PG exit -> pure-read Redis ticket inspection -> PG re-read.
+     *
+     * Never invokes [RedisEnvironmentTerminalStore.freezePreparingTicket], never writes Redis or
+     * refreshes the 24h freeze TTL, and never dispatches or drains terminals.
+     */
+    public suspend fun inspectBoundTerminal(
+        ref: ScriptRunRef,
+        dispatchTicket: String,
+    ): BoundTerminalReadOnlyState {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
+        val database = currentDatabase()
+        val store = currentTerminalStore() as? RedisEnvironmentTerminalStore
+        if (database == null || store == null) {
+            return BoundTerminalReadOnlyState.Unavailable(
+                "Terminal read-only reconciliation storage is unavailable for ${ref.value}.",
+            )
+        }
+        return database.inspectBoundTerminalReadOnly(store, ref, dispatchTicket)
+    }
+
+    /**
+     * T's mutating freeze adjudication path (`PG exit -> Redis freezePreparingTicket -> PG re-read`).
+     * Returns `null` when database or Redis terminal storage is unattached.
+     */
+    internal suspend fun adjudicateBoundTerminal(
+        ref: ScriptRunRef,
+        dispatchTicket: String,
+    ): BoundTerminalState? {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
+        val database = currentDatabase() ?: return null
+        val store = currentTerminalStore() as? RedisEnvironmentTerminalStore ?: return null
+        return database.adjudicateBoundTerminalWithFreeze(store, ref, dispatchTicket)
+    }
 }
 
 internal suspend fun readAvailableShellNames(
@@ -366,29 +405,68 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
     }
 }
 
-private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore): TerminalRecovery = TerminalRecovery(
-    root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
-    adjudicate = { ref, dispatchTicket ->
-        suspend fun readExit(): DynamicEventBody.ScriptRunExited? = suspendTransaction {
-            PostgresEventLedger(this).read(DynamicEventId.Exited(ref).encode())?.payload?.body
-        } as? DynamicEventBody.ScriptRunExited
+private suspend fun PostgresDatabase.readTerminalExit(ref: ScriptRunRef): DynamicEventBody.ScriptRunExited? =
+    suspendTransaction {
+        val eventId = DynamicEventId.Exited(ref).encode()
+        (PostgresEventLedger(this).readOccurred(listOf(eventId))[eventId]?.payload?.body as? DynamicEventBody.ScriptRunExited)
+            ?.takeIf { it.terminalId == ref }
+    }
 
-        val initialExit = readExit()
-        if (initialExit != null) {
-            BoundTerminalState.Exited(initialExit)
+private suspend fun PostgresDatabase.inspectBoundTerminalReadOnly(
+    store: RedisEnvironmentTerminalStore,
+    ref: ScriptRunRef,
+    dispatchTicket: String,
+): BoundTerminalReadOnlyState = try {
+    val initialExit = readTerminalExit(ref)
+    if (initialExit != null) {
+        BoundTerminalReadOnlyState.Exited(initialExit)
+    } else {
+        val outcome = store.inspectDispatchTicket(ref, dispatchTicket)
+        if (outcome == TerminalTicketReadOutcome.ForeignTicket) {
+            BoundTerminalReadOnlyState.ForeignTicket
         } else {
-            val outcome = store.freezePreparingTicket(ref, dispatchTicket)
-            val committedExit = readExit()
+            val committedExit = readTerminalExit(ref)
             if (committedExit != null) {
-                BoundTerminalState.Exited(committedExit)
+                BoundTerminalReadOnlyState.Exited(committedExit)
             } else {
                 when (outcome) {
-                    TerminalTicketFreezeOutcome.Frozen -> BoundTerminalState.Frozen
-                    TerminalTicketFreezeOutcome.Dispatching -> BoundTerminalState.Running(dispatchTicket)
-                    TerminalTicketFreezeOutcome.TerminatedPendingAck -> BoundTerminalState.TerminatedPendingAck
-                    TerminalTicketFreezeOutcome.ForeignTicket -> BoundTerminalState.ForeignTicket
+                    TerminalTicketReadOutcome.Frozen -> BoundTerminalReadOnlyState.Frozen
+                    TerminalTicketReadOutcome.Dispatching -> BoundTerminalReadOnlyState.Dispatching(dispatchTicket)
+                    TerminalTicketReadOutcome.TerminatedPendingAck -> BoundTerminalReadOnlyState.TerminatedPendingAck
+                    TerminalTicketReadOutcome.ForeignTicket -> BoundTerminalReadOnlyState.ForeignTicket
+                    TerminalTicketReadOutcome.MissingEvidence -> BoundTerminalReadOnlyState.MissingEvidence
                 }
             }
         }
-    },
+    }
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    BoundTerminalReadOnlyState.Unavailable(
+        "Terminal read-only reconciliation failed for ${ref.value}; retaining pending binding.",
+    )
+}
+
+private suspend fun PostgresDatabase.adjudicateBoundTerminalWithFreeze(
+    store: RedisEnvironmentTerminalStore,
+    ref: ScriptRunRef,
+    dispatchTicket: String,
+): BoundTerminalState {
+    val initialExit = readTerminalExit(ref)
+    if (initialExit != null) return BoundTerminalState.Exited(initialExit)
+    val outcome = store.freezePreparingTicket(ref, dispatchTicket)
+    if (outcome == TerminalTicketFreezeOutcome.ForeignTicket) return BoundTerminalState.ForeignTicket
+    val committedExit = readTerminalExit(ref)
+    if (committedExit != null) return BoundTerminalState.Exited(committedExit)
+    return when (outcome) {
+        TerminalTicketFreezeOutcome.Frozen -> BoundTerminalState.Frozen
+        TerminalTicketFreezeOutcome.Dispatching -> BoundTerminalState.Running(dispatchTicket)
+        TerminalTicketFreezeOutcome.TerminatedPendingAck -> BoundTerminalState.TerminatedPendingAck
+        TerminalTicketFreezeOutcome.ForeignTicket -> BoundTerminalState.ForeignTicket
+    }
+}
+
+private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore): TerminalRecovery = TerminalRecovery(
+    root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
+    adjudicate = { ref, dispatchTicket -> adjudicateBoundTerminalWithFreeze(store, ref, dispatchTicket) },
 )

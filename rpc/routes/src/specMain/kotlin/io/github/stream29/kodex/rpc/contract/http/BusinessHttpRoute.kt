@@ -61,7 +61,7 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 public enum class BusinessScope {
     Global, Access, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, McpServer, AcpConfig,
     SessionRoot, SpawnSource, ForkSource, PersistentAgent, AgentConfiguration, AgentInvocation,
-    HistoryWindow, CurrentTurn, LiveAgent, ActiveOutput, Ask, ScheduleRecord, PersonalSchedules,
+    HistoryWindow, CurrentTurn, LiveAgent, AgentState, ActiveOutput, Ask, ScheduleRecord, PersonalSchedules,
     PersonalCatalog, PersonalTabs, Subagents, PersonalTurnErrors, EnvironmentTerminal, TerminalList,
     AgentSql, EventObserve, AgentMedia,
 }

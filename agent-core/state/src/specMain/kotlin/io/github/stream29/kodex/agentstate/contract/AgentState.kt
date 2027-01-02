@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agentstate.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
@@ -11,6 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ExecutionBoundary
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.PendingBoundary
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
@@ -76,7 +81,7 @@ public enum class ManualCompactionHandling {
 }
 
 public val AgentState.canResume: Boolean
-    get() = canRequestLlm || this is AgentState.ToolPending || this is AgentState.Completed
+    get() = canRequestLlm || this is AgentState.Completed
 
 /** Ragdoll `CanPark(controlsEmpty)`: true only when no runnable control remains and the position can park. */
 public expect fun AgentState.canPark(controlsEmpty: Boolean): Boolean
@@ -110,9 +115,6 @@ public expect fun mergeResumeReason(current: ResumeReason?, incoming: ResumeReas
  */
 public expect fun AgentState.manualCompactionHandling(): ManualCompactionHandling
 
-private fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
-    this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
-
 /**
  * Scans [types] in reverse commit-group batches at or before [commitIndex]. Transparent switch
  * checkpoints are filtered from every group before [select] runs. Every read is fenced to
@@ -140,7 +142,7 @@ internal suspend fun KodexAgentStorage.findLatestNonTransparentGroupCommitAt(
         }
         val groupList = groupsByIndex.values.toList()
         for (i in groupList.lastIndex downTo 0) {
-            val selected = select(groupList[i].filterNot { it.commit.isTransparentSwitchCheckpoint() })
+            val selected = select(groupList[i].filterNot { it.commit is CompactionPoint })
             if (selected != null) return selected
         }
         if (groupList.size < batchSize) return null
@@ -195,6 +197,39 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
     val pendingCommit = getEffectivePendingCommitAt(commitIndex, revertClock)
     val stateCommit = getLatestStateCommitAt(revertClock, commitIndex)
     return AgentStateAndPending(pendingCommit, stateCommit)
+}
+
+/** A read-only durable position. It does not carry a lease, a selected control or an execution plan. */
+public class DurablePosition internal constructor(
+    public val boundary: ExecutionBoundary,
+    public val execution: AgentStateAndPending,
+    public val settings: KodexAgentSettings?,
+    public val asks: List<AskUserEntry>,
+) {
+    public val paused: Boolean
+        get() {
+            val limit = settings?.pausedThrough ?: return false
+            val selected = execution.stateCommit ?: return false
+            return selected.commitIndex <= limit
+        }
+}
+
+/** A change between reads invalidates the entire decision; callers must reselect, never retry an effect. */
+public class PositionChanged : IllegalStateException("Durable agent position changed")
+
+public suspend fun MutableKodexAgentStorage.readDurablePosition(): DurablePosition {
+    val before = executionBoundary()
+    val head = before.through
+    val execution = getStateAndPendingAt(head.revertClock, head.headIndex)
+    suspend fun last(type: CommitType): AgentCommit? =
+        getLastCommitsIn(1L..head.headIndex, setOf(type), 1, head.revertClock).lastOrNull()?.commit
+    val settings = last(CommitType.SnapshotLlmSettings) as KodexAgentSettings?
+    val asks = (last(CommitType.SnapshotAskUser) as Snapshot.AskUser?)?.entries.orEmpty()
+    if (executionBoundary() != before) throw PositionChanged()
+    check(PendingBoundary(execution.pendingCommit?.position, execution.pending) == before.pending) {
+        "Inconsistent pending snapshot at an unchanged execution boundary"
+    }
+    return DurablePosition(before, execution, settings, asks)
 }
 
 /**

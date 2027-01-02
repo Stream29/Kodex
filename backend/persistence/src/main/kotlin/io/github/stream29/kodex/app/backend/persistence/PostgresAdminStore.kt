@@ -27,9 +27,17 @@ import io.github.stream29.kodex.admin.contract.evaluateAdminRoleChange
 import io.github.stream29.kodex.admin.contract.evaluateAdminUserDeletion
 import io.github.stream29.kodex.admin.contract.sanitizeAuditDetail
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.app.backend.persistence.schema.PostgresSchemaVersion
+import io.github.stream29.kodex.agentsession.postgres.currentProjectionChanges
+import io.github.stream29.kodex.agentsession.postgres.withProjectionChanges
+import io.github.stream29.kodex.app.backend.persistence.schema.KodexPersistenceVersionSpec
+import io.github.stream29.kodex.app.backend.persistence.schema.ObservedSchemaVersion
+import io.github.stream29.kodex.app.backend.persistence.schema.SchemaVersionGateResult
+import io.github.stream29.kodex.app.backend.persistence.schema.SchemaVersionRejectionReason
+import io.github.stream29.kodex.app.backend.persistence.schema.verifyRuntimeSchemaVersion
+import io.github.stream29.kodex.app.backend.persistence.schema.withBuiltinSearchPath
 import io.github.stream29.kodex.auth.RemovalFence
 import io.github.stream29.kodex.auth.TenantDeletionStep
 import io.github.stream29.kodex.auth.canAcceptTenantMutation
@@ -38,6 +46,7 @@ import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
@@ -48,7 +57,6 @@ import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import kotlinx.coroutines.CancellationException
 import java.sql.Connection
 import java.sql.ResultSet
 import java.time.OffsetDateTime
@@ -58,6 +66,7 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -135,7 +144,7 @@ public data class AdminAgentOwnership(
 )
 
 public data class AdminSystemCounts(
-    public val schemaVersion: Int,
+    public val schemaVersion: String,
     public val invitationsEnabled: Boolean,
     public val tenantCount: Long,
     public val deletingTenantCount: Long,
@@ -257,6 +266,37 @@ private fun ResultSet.getInstantOrNull(column: String): Instant? =
     getObject(column, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
 private fun ResultSet.getInstant(column: String): Instant =
     checkNotNull(getInstantOrNull(column)) { "Expected non-null TIMESTAMPTZ column '$column'" }
+
+/**
+ * Confirms deletion of a fenced `tenants` row (`deleting_at == expectedDeletingAt`) inside the
+ * caller's active transaction and marks the tenant (its resource lane and all personal lanes) as
+ * confirmed-deleted on the active [io.github.stream29.kodex.agentsession.postgres.ProjectionTransactionChanges]
+ * collector (`markTenantDeleted`), relying on PostgreSQL `ON DELETE CASCADE` without
+ * auto-provisioning lanes or flushing early (§2.1, §2.3, U07).
+ *
+ * Returns `true` iff the fenced `tenants` row was deleted; returns `false` without marking deleted
+ * when the fence did not match. Fails closed if `projection_lane` flush has already started or if no
+ * transaction collector is bound.
+ */
+public fun JdbcTransaction.deleteFencedTenantAndMarkProjectionDeleted(
+    tenantId: TenantId,
+    expectedDeletingAt: Instant,
+): Boolean {
+    val collector = currentProjectionChanges()
+    collector.assertBeforeLaneFlush("deleteFencedTenantAndMarkProjectionDeleted")
+    val conn = connection.connection as Connection
+    val deleted = conn.prepareStatement(
+        "DELETE FROM tenants WHERE tenant_id = ? AND deleting_at = ?",
+    ).use { stmt ->
+        stmt.setString(1, tenantId.value)
+        stmt.setObject(2, expectedDeletingAt.toOffsetDateTime())
+        stmt.executeUpdate()
+    }
+    if (deleted == 0) return false
+    check(deleted == 1) { "Expected at most one deleted tenant row for $tenantId, got $deleted." }
+    collector.markTenantDeleted(tenantId)
+    return true
+}
 
 /**
  * Transactional admin persistence store operating directly on [JdbcTransaction] primitives
@@ -411,37 +451,96 @@ public class PostgresAdminStore(
         AdminSystemPolicy(invitationsEnabled, now)
     }
 
-    public suspend fun readSystemCounts(): AdminSystemCounts = database.suspendTransaction {
-        val conn = connection.connection as Connection
-        conn.createStatement().use { stmt ->
-            stmt.executeQuery(
-                """SELECT
-                       (SELECT version FROM schema_version WHERE singleton IS TRUE),
-                       (SELECT invitations_enabled FROM cloud_system_policy WHERE singleton IS TRUE),
-                       (SELECT count(*) FROM tenants),
-                       (SELECT count(*) FROM tenants WHERE deleting_at IS NOT NULL),
-                       (SELECT count(*) FROM users WHERE deleting_at IS NULL),
-                       (SELECT count(*) FROM users WHERE deleting_at IS NOT NULL),
-                       (SELECT count(*) FROM cloud_device_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())),
-                       (SELECT count(*) FROM cloud_browser_sessions WHERE revoked_at IS NULL AND expires_at > now()),
-                       (SELECT count(*) FROM tenant_invitations WHERE accepted_at IS NULL AND expires_at > now()),
-                       (SELECT count(*) FROM cloud_environments)""",
-            ).use { rs ->
-                check(rs.next())
-                AdminSystemCounts(
-                    schemaVersion = rs.getInt(1),
-                    invitationsEnabled = rs.getBoolean(2),
-                    tenantCount = rs.getLong(3),
-                    deletingTenantCount = rs.getLong(4),
-                    activeUserCount = rs.getLong(5),
-                    deletingUserCount = rs.getLong(6),
-                    activeDeviceTokenCount = rs.getLong(7),
-                    activeSessionCount = rs.getLong(8),
-                    pendingInvitationCount = rs.getLong(9),
-                    totalEnvironmentCount = rs.getLong(10),
-                )
+    /**
+     * Reads global admin system counts in a single `REPEATABLE READ, READ ONLY` snapshot after
+     * verifying exact required PostgreSQL schema version `D` (not application version `A`) via
+     * [verifyRuntimeSchemaVersion]. Returns `null` for the entire group on wrong database/schema,
+     * maintenance mode, structural/ACL/row corruption, or incomplete data while preserving
+     * coroutine cancellation.
+     */
+    public suspend fun readSystemCounts(): AdminSystemCounts? = try {
+        readOnlySnapshot {
+            val conn = connection.connection as Connection
+            val quotedSchema = quotePostgresIdentifier(database.schema)
+            conn.createStatement().use { stmt ->
+                stmt.execute("LOCK TABLE $quotedSchema.schema_version IN ACCESS SHARE MODE")
+            }
+            val versionResult = verifyRuntimeSchemaVersion(
+                connection = conn,
+                targetSchema = database.schema,
+                expectedDatabase = database.config.database,
+                spec = KodexPersistenceVersionSpec.current(),
+                verifyAcl = true,
+            )
+            val verifiedSchemaVersion = when (versionResult) {
+                is SchemaVersionGateResult.Matched -> when (val observed = versionResult.observed) {
+                    is ObservedSchemaVersion.SemVer -> observed.version.canonical
+                    ObservedSchemaVersion.Legacy33,
+                    is ObservedSchemaVersion.LegacyInteger,
+                    -> return@readOnlySnapshot null
+                }
+                is SchemaVersionGateResult.Rejected -> {
+                    // In L0/L1 transition states (legacy33 schema_version = 33), return null for the
+                    // entire AdminSystemCounts group without fabricating final schema version D (§2 L16).
+                    if (versionResult.reason == SchemaVersionRejectionReason.LEGACY_LAYOUT_REJECTED_AT_RUNTIME) {
+                        adminStoreLogger.debug { versionResult.formatMessage() }
+                    } else {
+                        adminStoreLogger.warn { versionResult.formatMessage() }
+                    }
+                    return@readOnlySnapshot null
+                }
+            }
+            conn.withBuiltinSearchPath {
+                val invitationsEnabled = readStrictSingletonInvitationsEnabled(conn, quotedSchema)
+                    ?: return@withBuiltinSearchPath null
+
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery(
+                        """SELECT
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.tenants),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.tenants WHERE deleting_at IS NOT NULL),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.users WHERE deleting_at IS NULL),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.users WHERE deleting_at IS NOT NULL),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.cloud_device_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > pg_catalog.now())),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.cloud_browser_sessions WHERE revoked_at IS NULL AND expires_at > pg_catalog.now()),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.tenant_invitations WHERE accepted_at IS NULL AND expires_at > pg_catalog.now()),
+                               (SELECT pg_catalog.count(*) FROM $quotedSchema.cloud_environments)""",
+                    ).use { rs ->
+                        if (!rs.next()) return@withBuiltinSearchPath null
+                        val tenantCount = rs.readNonNegativeLongOrNull(1) ?: return@withBuiltinSearchPath null
+                        val deletingTenantCount = rs.readNonNegativeLongOrNull(2) ?: return@withBuiltinSearchPath null
+                        val activeUserCount = rs.readNonNegativeLongOrNull(3) ?: return@withBuiltinSearchPath null
+                        val deletingUserCount = rs.readNonNegativeLongOrNull(4) ?: return@withBuiltinSearchPath null
+                        val activeDeviceTokenCount = rs.readNonNegativeLongOrNull(5) ?: return@withBuiltinSearchPath null
+                        val activeSessionCount = rs.readNonNegativeLongOrNull(6) ?: return@withBuiltinSearchPath null
+                        val pendingInvitationCount = rs.readNonNegativeLongOrNull(7) ?: return@withBuiltinSearchPath null
+                        val totalEnvironmentCount = rs.readNonNegativeLongOrNull(8) ?: return@withBuiltinSearchPath null
+                        if (rs.next()) return@withBuiltinSearchPath null
+                        AdminSystemCounts(
+                            schemaVersion = verifiedSchemaVersion,
+                            invitationsEnabled = invitationsEnabled,
+                            tenantCount = tenantCount,
+                            deletingTenantCount = deletingTenantCount,
+                            activeUserCount = activeUserCount,
+                            deletingUserCount = deletingUserCount,
+                            activeDeviceTokenCount = activeDeviceTokenCount,
+                            activeSessionCount = activeSessionCount,
+                            pendingInvitationCount = pendingInvitationCount,
+                            totalEnvironmentCount = totalEnvironmentCount,
+                        )
+                    }
+                }
             }
         }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (handoff: StorageHandoff) {
+        throw handoff
+    } catch (failure: Exception) {
+        adminStoreLogger.warn(credentialFailure("Reading admin system counts", failure)) {
+            "Failed to read admin system counts."
+        }
+        null
     }
 
     public suspend fun listTenants(
@@ -1039,52 +1138,51 @@ public class PostgresAdminStore(
     private suspend fun finishTenantDeletion(
         tenantId: TenantId,
         expectedDeletingAt: Instant,
-    ): AdminTenantDeletionFinishResult? = database.suspendTransaction {
-        val conn = connection.connection as Connection
-        val locked = lockTenantRow(conn, tenantId) ?: return@suspendTransaction null
-        val remainingUsers = conn.prepareStatement("SELECT count(*) FROM users WHERE tenant_id = ?").use { stmt ->
-            stmt.setString(1, tenantId.value)
-            stmt.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
-        }
-        if (locked.second != expectedDeletingAt ||
-            evaluateTenantDeletionStep(locked.second, remainingUsers) != TenantDeletionStep.FinalizeTenant
-        ) {
-            return@suspendTransaction null
-        }
-        val (hadProviders, hadMcp, hadAcp, hadEnvs) = conn.prepareStatement(
-            """SELECT
-                   EXISTS (SELECT 1 FROM cloud_providers WHERE tenant_id = ?),
-                   EXISTS (SELECT 1 FROM cloud_mcp_servers WHERE tenant_id = ?),
-                   EXISTS (SELECT 1 FROM acp_client_configs WHERE tenant_id = ?),
-                   EXISTS (SELECT 1 FROM cloud_environments WHERE tenant_id = ?)""",
-        ).use { stmt ->
-            repeat(4) { stmt.setString(it + 1, tenantId.value) }
-            stmt.executeQuery().use { rs ->
-                check(rs.next())
-                listOf(rs.getBoolean(1), rs.getBoolean(2), rs.getBoolean(3), rs.getBoolean(4))
+    ): AdminTenantDeletionFinishResult? = database.suspendTransaction(
+        isolation = PostgresTransactionIsolation.ReadCommitted,
+    ) {
+        withProjectionChanges {
+            val conn = connection.connection as Connection
+            val locked = lockTenantRow(conn, tenantId) ?: return@withProjectionChanges null
+            val remainingUsers = conn.prepareStatement("SELECT count(*) FROM users WHERE tenant_id = ?").use { stmt ->
+                stmt.setString(1, tenantId.value)
+                stmt.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else 0 }
             }
+            if (locked.second != expectedDeletingAt ||
+                evaluateTenantDeletionStep(locked.second, remainingUsers) != TenantDeletionStep.FinalizeTenant
+            ) {
+                return@withProjectionChanges null
+            }
+            val (hadProviders, hadMcp, hadAcp, hadEnvs) = conn.prepareStatement(
+                """SELECT
+                       EXISTS (SELECT 1 FROM cloud_providers WHERE tenant_id = ?),
+                       EXISTS (SELECT 1 FROM cloud_mcp_servers WHERE tenant_id = ?),
+                       EXISTS (SELECT 1 FROM acp_client_configs WHERE tenant_id = ?),
+                       EXISTS (SELECT 1 FROM cloud_environments WHERE tenant_id = ?)""",
+            ).use { stmt ->
+                repeat(4) { stmt.setString(it + 1, tenantId.value) }
+                stmt.executeQuery().use { rs ->
+                    check(rs.next())
+                    listOf(rs.getBoolean(1), rs.getBoolean(2), rs.getBoolean(3), rs.getBoolean(4))
+                }
+            }
+            if (!deleteFencedTenantAndMarkProjectionDeleted(tenantId, expectedDeletingAt)) {
+                return@withProjectionChanges null
+            }
+            if (hadProviders) hintAfterCommit(ConfigHint.Providers)
+            if (hadAcp) hintAfterCommit(ConfigHint.Acp)
+            insertAdminAuditLogTx(
+                tx = this,
+                sourceIp = "worker",
+                action = AdminAuditActions.TenantDeleteFinish,
+                targetType = AdminAuditTargetType.Tenant.dbValue(),
+                targetId = tenantId.value,
+                outcome = AdminAuditOutcome.Succeeded.dbValue(),
+                rawDetail = mapOf("tenantId" to tenantId.value),
+                now = clock.now(),
+            )
+            AdminTenantDeletionFinishResult(tenantId, hadProviders, hadMcp, hadAcp, hadEnvs)
         }
-        val deleted = conn.prepareStatement(
-            "DELETE FROM tenants WHERE tenant_id = ? AND deleting_at = ?",
-        ).use { stmt ->
-            stmt.setString(1, tenantId.value)
-            stmt.setObject(2, expectedDeletingAt.toOffsetDateTime())
-            stmt.executeUpdate()
-        }
-        if (deleted != 1) return@suspendTransaction null
-        if (hadProviders) hintAfterCommit(ConfigHint.Providers)
-        if (hadAcp) hintAfterCommit(ConfigHint.Acp)
-        insertAdminAuditLogTx(
-            tx = this,
-            sourceIp = "worker",
-            action = AdminAuditActions.TenantDeleteFinish,
-            targetType = AdminAuditTargetType.Tenant.dbValue(),
-            targetId = tenantId.value,
-            outcome = AdminAuditOutcome.Succeeded.dbValue(),
-            rawDetail = mapOf("tenantId" to tenantId.value),
-            now = clock.now(),
-        )
-        AdminTenantDeletionFinishResult(tenantId, hadProviders, hadMcp, hadAcp, hadEnvs)
     }
 
     public suspend fun listUsers(
@@ -1776,28 +1874,36 @@ public class PostgresAdminStore(
         }
     }
 
-    public suspend fun schemaVersionOrNull(): Int? = runCatching {
-        database.suspendTransaction {
-            val conn = connection.connection as Connection
-            conn.createStatement().use { stmt ->
-                stmt.executeQuery("SELECT version FROM schema_version WHERE singleton IS TRUE").use { rs ->
-                    if (rs.next()) rs.getInt(1) else null
-                }
-            }
+    private fun readStrictSingletonInvitationsEnabled(
+        conn: Connection,
+        quotedSchema: String,
+    ): Boolean? = conn.createStatement().use { stmt ->
+        // Full table scan without WHERE so false/null singleton or extra bad rows are never hidden.
+        stmt.executeQuery("SELECT singleton, invitations_enabled FROM $quotedSchema.cloud_system_policy").use { rs ->
+            if (!rs.next()) return null
+            val singletonObj = rs.getObject(1)
+            if (singletonObj == null || rs.wasNull() || singletonObj != true) return null
+            val invitationsObj = rs.getObject(2)
+            if (invitationsObj == null || rs.wasNull()) return null
+            val invitationsEnabled = invitationsObj as? Boolean ?: return null
+            if (rs.next()) return null
+            invitationsEnabled
         }
-    }.getOrNull()
+    }
 
-    public fun expectedSchemaVersion(): Int = PostgresSchemaVersion
+    private fun ResultSet.readNonNegativeLongOrNull(columnIndex: Int): Long? {
+        val value = getObject(columnIndex)
+        if (value == null || wasNull()) return null
+        val number = value as? Long ?: return null
+        return if (number >= 0L) number else null
+    }
 
     /** Runs multi-statement admin reads in a transaction-local REPEATABLE READ, READ ONLY snapshot. */
     private suspend fun <T> readOnlySnapshot(block: JdbcTransaction.() -> T): T =
-        database.suspendTransaction {
-            val conn = connection.connection as Connection
-            conn.createStatement().use { stmt ->
-                stmt.execute(ReadOnlySnapshotSql)
-            }
-            block()
-        }
+        database.physicalSuspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            block = block,
+        )
 
     /**
      * Snapshot of the tenant's active owner retained from a locked roster scan.

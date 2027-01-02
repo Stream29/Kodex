@@ -2,11 +2,14 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStatus
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.agentScopeSql
 import io.github.stream29.kodex.agentstorage.postgres.bindAgentScope
 import io.github.stream29.kodex.agentstorage.postgres.findPendingAsks
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentAccess
+import io.github.stream29.kodex.agentstorage.postgres.parsePostgresTurnStatus
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -274,7 +277,7 @@ private fun Connection.readWaitStates(agents: Set<AgentId>): Map<AgentId, AgentW
     val ids = createArrayOf("integer", agents.map { it.value }.toTypedArray())
     try {
         return prepareStatement(
-            """SELECT a.agent_id, a.revert_clock, a.turn_clock, a.turn_open FROM agents a
+            """SELECT a.agent_id, a.revert_clock, a.turn_clock, a.turn_status FROM agents a
                JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id
                WHERE a.agent_id = ANY(?) AND ${agentScopeSql("a")} AND u.deleting_at IS NULL""",
         ).use { stmt ->
@@ -283,7 +286,10 @@ private fun Connection.readWaitStates(agents: Set<AgentId>): Map<AgentId, AgentW
             stmt.executeQuery().use { rows ->
                 buildMap {
                     while (rows.next()) {
-                        put(AgentId(rows.getInt(1)), AgentWaitState(rows.getLong(2), rows.getLong(3), rows.getBoolean(4)))
+                        val agentId = AgentId(rows.getInt(1))
+                        val turnClock = rows.getLong(3)
+                        val turnStatus = parsePostgresTurnStatus(rows.getString(4), TurnClock(turnClock), agentId)
+                        put(agentId, AgentWaitState(rows.getLong(2), turnClock, turnStatus != TurnStatus.Parked))
                     }
                 }
             }

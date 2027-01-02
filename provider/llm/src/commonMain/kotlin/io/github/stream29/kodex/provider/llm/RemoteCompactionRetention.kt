@@ -1,11 +1,56 @@
 package io.github.stream29.kodex.provider.llm
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
+
+internal const val InboundOriginBusinessIdPrefix: String = "origin:v1:"
+
+/** Branch identity `(agentId, revertClock)` fencing copied inbound original-position metadata. */
+internal data class WindowBranch(val agentId: AgentId, val revertClock: RevertClock)
+
+/** Original commit position of a copied active inbound `Steer` / `Work.Event` on a specific branch. */
+internal data class InboundOrigin(val agentId: AgentId, val revertClock: RevertClock, val position: HistoryPosition) {
+    fun matchesBranch(branch: WindowBranch): Boolean =
+        agentId == branch.agentId && revertClock == branch.revertClock
+
+    fun offsetBy(slotOffset: Int): InboundOrigin? {
+        val shifted = if (slotOffset < 0) -1L else position.partIndex.toLong() + slotOffset.toLong()
+        return if (shifted in 0L..Int.MAX_VALUE.toLong()) copy(position = HistoryPosition(position.commitIndex, shifted.toInt())) else null
+    }
+}
+
+internal fun encodeInboundOrigin(branch: WindowBranch, position: HistoryPosition): String =
+    "$InboundOriginBusinessIdPrefix${branch.agentId.value}:${branch.revertClock.value}:${position.commitIndex}:${position.partIndex}"
+
+/** Strictly decodes a canonical `origin:v1:` [CompactionGroup.businessId]. */
+internal fun decodeInboundOrigin(businessId: String?): InboundOrigin? {
+    if (businessId == null || !businessId.startsWith(InboundOriginBusinessIdPrefix)) return null
+    val parts = businessId.substring(InboundOriginBusinessIdPrefix.length).split(':')
+    if (parts.size != 4) return null
+    fun digits(s: String, positive: Boolean = false): String? =
+        s.takeIf { it.isNotEmpty() && (it.length == 1 || it[0] != '0') && (!positive || it != "0") && it.all { c -> c in '0'..'9' } }
+    val agent = digits(parts[0])?.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+    val revert = digits(parts[1])?.toLongOrNull()?.takeIf { it >= 0L } ?: return null
+    val commit = digits(parts[2], positive = true)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+    val part = digits(parts[3])?.toIntOrNull()?.takeIf { it >= 0 } ?: return null
+    return InboundOrigin(AgentId(agent), RevertClock(revert), HistoryPosition(commit, part))
+}
+
+internal fun resolveCompactionGroupOrigin(
+    group: CompactionGroup,
+    slotIndex: Int,
+    expectedBranch: WindowBranch? = null,
+): InboundOrigin? {
+    if (group.role != CompactionRole.Inbound || group.status == CompactionDelivery.Unknown) return null
+    if (slotIndex !in group.first until group.end) return null
+    val resolved = decodeInboundOrigin(group.businessId)?.offsetBy(slotIndex - group.first) ?: return null
+    return resolved.takeIf { expectedBranch == null || it.matchesBranch(expectedBranch) }
+}
 
 internal data class CompactionSplit(
     val closed: List<AgentCommit>,
@@ -193,36 +238,8 @@ internal fun selectCompactionPrefix(
     return CompactionPrefix(items, anchor, costs, drops)
 }
 
-private fun CompactionRetainedItem.isLegacyLeaf(): Boolean =
-    this is StableUserMessage || this is StableAskUserEvent || this is StableScheduleEvent ||
-        this is IndexEvent.NoSteer.ProgressNote || this is IndexEvent.NoSteer.SubagentCreated
-
-/** Legacy callers supply a closed range only. They cannot encode delivery facts. */
-internal suspend fun KodexAgentStorage.buildCompactionRetainedItems(
-    upToIndex: Long,
-    expectedRevertClock: RevertClock? = null,
-    requiredInbound: List<CompactionRetainedItem> = emptyList(),
-): List<CompactionRetainedItem> {
-    require(requiredInbound.isEmpty()) { "Pending inputs require an active suffix, not retained values" }
-    val head = TimelineHead(expectedRevertClock ?: currentHead().revertClock, upToIndex)
-    val window = modelWindowAt(head, setOf(CommitType.IndexEventSteer, CommitType.IndexEventNoSteer))
-    val previous = window.checkpoint?.let { (it.commit as CompactionPoint).expandWindow() }
-    check(previous == null || (!previous.ambiguous && previous.active.isEmpty() && previous.windowState == null))
-    val old = previous?.history.orEmpty().filter { it.isLegacyLeaf() }
-    val closed = window.suffix.mapNotNull { row ->
-        row.commit.takeIf { it is CompactionRetainedItem && it.isLegacyLeaf() }
-    }
-    return selectCompactionPrefix(old, null, closed, null).retainedItems
-}
-
 internal fun CompactionRetainedItem.checkpointItem(): CompactionRetainedItem =
     if (this is IndexEvent.NoSteer.SubagentCreated && prompt.isNotEmpty()) copy(prompt = "") else this
-
-// A retained Steer is history, never evidence of an unfinished inbound.
-internal fun CompactionPoint.requiredInbound(): List<CompactionRetainedItem> = emptyList()
-
-internal fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> =
-    expandWindow().also { check(!it.ambiguous) }.history.filter { it.isLegacyLeaf() }
 
 internal fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem> =
     filter { it is IndexEvent.NoSteer.ProgressNote && it.formatRetainedProgressNote() != null }
@@ -249,16 +266,15 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
                 batch = rebuild(head) ?: throw failure
                 continue
             }
-            // Legacy Native has no rebuild callback. Preserve the exact remote input
-            // boundary on every retry, appending only the uncovered progress once.
-            val native = commits.filterIsInstance<CompactionPoint>().singleOrNull() as? CompactionPoint.Native
-                ?: throw failure
-            if (native.windowState != null || native.retainedItems.any { !it.isLegacyLeaf() }) throw failure
+            // Without a rebuild callback, preserve the exact remote Native boundary on every
+            // retry, appending only uncovered progress notes once into flat active work.
+            val point = commits.filterIsInstance<CompactionPoint>().singleOrNull()
+                ?.takeIf { it.artifact is CompactionPoint.Native } ?: throw failure
             val window = modelWindowAt(TimelineHead(revertClock, head), setOf(CommitType.IndexEventNoSteer, CommitType.SnapshotAskUser))
             if ((window.checkpoint?.commitIndex ?: 0L) > through) throw failure
             val delta = window.suffix.dropWhile { it.commitIndex <= through }.map { it.commit }
             if (delta.isEmpty() || delta.any { it !is IndexEvent.NoSteer.ProgressNote }) throw failure
-            batch = commits.map { if (it is CompactionPoint.Native) CompactionPoint.Pruned(listOf(it) + delta) else it }
+            batch = commits.map { if (it === point) point.copy(active = point.active + delta) else it }
         }
     }
 }

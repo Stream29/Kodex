@@ -95,6 +95,27 @@ public class OpenAiWebSocketUnknownOutcomeException(
         internal set
 }
 
+/**
+ * Responses WebSocket pre-send degradation to HTTP SSE for the remainder of this turn session.
+ * Never retries inline inside `createResponse`; the caller's retry layer counts this attempt and
+ * the next `createResponse` call dispatches directly over HTTP SSE because
+ * [OpenAiResponsesTurnSession.isWebSocketDisabledForTurn] is now `true`.
+ */
+public class OpenAiWebSocketFallbackException(
+    public val reason: String,
+    public val httpStatus: Int? = null,
+    diagnostic: OpenAiFailureDiagnostic? = null,
+    cause: Throwable? = null,
+) : IOException("OpenAI Responses WebSocket fell back to HTTP SSE ($reason).", cause),
+    OpenAiFailureDiagnosticCarrier {
+    override var failureDiagnostic: OpenAiFailureDiagnostic? = diagnostic
+        internal set
+    override var retries: Int? = null
+        internal set
+    override var operationId: Long? = null
+        internal set
+}
+
 internal sealed interface WebSocketPolicyDecision {
     data object Disabled : WebSocketPolicyDecision
     data class Enabled(
@@ -699,16 +720,11 @@ internal class OpenAiResponsesTurnSessionImpl(
                         context.ensureActive()
                         wsDisabledForTurn = true
                     }
-                    emitAll(
-                        executeHttpSseFallback(
-                            fullRequest = fullRequest.copy(previousResponseId = null),
-                            turnState = turnState,
-                            onResponseHeaders = onResponseHeaders,
-                            target = target,
-                            telemetry = telemetry,
-                            onDispatch = onDispatch,
-                            beforeSend = beforeSend,
-                        ),
+                    throw OpenAiWebSocketFallbackException(
+                        reason = wsResult.reason,
+                        httpStatus = wsResult.httpStatus,
+                        diagnostic = wsResult.diagnostic,
+                        cause = wsResult.cause,
                     )
                 }
             }
@@ -723,7 +739,13 @@ internal class OpenAiResponsesTurnSessionImpl(
 
     private sealed interface WsAttemptOutcome {
         data class Stream(val flow: Flow<ObservedResponseEvent>) : WsAttemptOutcome
-        data class FallbackToSse(val generation: Long) : WsAttemptOutcome
+        data class FallbackToSse(
+            val generation: Long,
+            val reason: String,
+            val cause: Throwable,
+            val httpStatus: Int? = null,
+            val diagnostic: OpenAiFailureDiagnostic? = null,
+        ) : WsAttemptOutcome
     }
 
     private fun checkCurrentAttempt(generation: Long) {
@@ -807,7 +829,13 @@ internal class OpenAiResponsesTurnSessionImpl(
                 )
             ) {
                 is ConnectResult.Connected -> connectOutcome
-                is ConnectResult.FallbackToSse -> return WsAttemptOutcome.FallbackToSse(connectOutcome.generation)
+                is ConnectResult.FallbackToSse -> return WsAttemptOutcome.FallbackToSse(
+                    generation = connectOutcome.generation,
+                    reason = connectOutcome.reason,
+                    cause = connectOutcome.cause,
+                    httpStatus = connectOutcome.httpStatus,
+                    diagnostic = connectOutcome.diagnostic,
+                )
             }
         }
 
@@ -881,17 +909,21 @@ internal class OpenAiResponsesTurnSessionImpl(
         if (wireRawBytes > connection.effectiveMaxMessageBytes ||
             queuedBytes + wireRawBytes > client.webSocketEngineMaxMessageBytes
         ) {
+            val cause = IllegalStateException(
+                "WebSocket message exceeded maximum allowed UTF-8 size ($wireRawBytes > ${connection.effectiveMaxMessageBytes}).",
+            )
             discardConnection(connection, abort = false)
             telemetry?.webSocketFallback(
                 reason = OpenAiWebSocketFallbackReason.MessageTooLarge,
                 requestMode = requestMode.wireName,
                 fullRawBytes = fullRawBytes,
             )
-            telemetry?.endAttempt(
-                IllegalStateException("WebSocket message exceeded maximum allowed UTF-8 size ($wireRawBytes > ${connection.effectiveMaxMessageBytes})."),
-                diagnosticText,
+            telemetry?.endAttempt(cause, diagnosticText)
+            return WsAttemptOutcome.FallbackToSse(
+                generation = connection.generation,
+                reason = OpenAiWebSocketFallbackReason.MessageTooLarge,
+                cause = cause,
             )
-            return WsAttemptOutcome.FallbackToSse(connection.generation)
         }
 
         fun sendRejected(cause: Throwable): WsAttemptOutcome.FallbackToSse {
@@ -904,7 +936,11 @@ internal class OpenAiResponsesTurnSessionImpl(
                 fullRawBytes = fullRawBytes,
             )
             telemetry?.endAttempt(cause, diagnosticText)
-            return WsAttemptOutcome.FallbackToSse(connection.generation)
+            return WsAttemptOutcome.FallbackToSse(
+                generation = connection.generation,
+                reason = OpenAiWebSocketFallbackReason.SendRejected,
+                cause = diagnosticText.cause(cause),
+            )
         }
 
         val requestFrames = connection.attachRequestFrames() ?: return sendRejected(
@@ -957,7 +993,13 @@ internal class OpenAiResponsesTurnSessionImpl(
             val handshakeMetadata: WebSocketHandshakeMetadata?,
         ) : ConnectResult
 
-        data class FallbackToSse(val generation: Long) : ConnectResult
+        data class FallbackToSse(
+            val generation: Long,
+            val reason: String,
+            val cause: Throwable,
+            val httpStatus: Int? = null,
+            val diagnostic: OpenAiFailureDiagnostic? = null,
+        ) : ConnectResult
     }
 
     private suspend fun establishWebSocketConnection(
@@ -1031,29 +1073,41 @@ internal class OpenAiResponsesTurnSessionImpl(
                         throw IllegalStateException("OpenAiResponsesTurnSession connection was reset during WebSocket handshake.")
                     }
                     invalidHeader -> {
+                        val cause = IllegalStateException("Invalid $HeaderCodexWebSocketMaxMessageBytes handshake header.")
                         conn.closeGracefully(client.webSocketCloseScheduler())
                         telemetry?.webSocketFallback(reason = OpenAiWebSocketFallbackReason.InvalidMaxMessageBytes)
-                        telemetry?.endAttempt(
-                            IllegalStateException("Invalid $HeaderCodexWebSocketMaxMessageBytes handshake header."),
-                            diagnosticText,
+                        telemetry?.endAttempt(cause, diagnosticText)
+                        ConnectResult.FallbackToSse(
+                            generation = generation,
+                            reason = OpenAiWebSocketFallbackReason.InvalidMaxMessageBytes,
+                            cause = cause,
+                            httpStatus = 101,
                         )
-                        ConnectResult.FallbackToSse(generation)
                     }
                     decision == WebSocketHandshakeInstallDecision.PreInstallDead -> {
                         val cause = conn.failureCause ?: IOException("WebSocket connection closed before handshake installation.")
                         conn.abortAndCancel()
                         telemetry?.webSocketFallback(reason = OpenAiWebSocketFallbackReason.HandshakeTransportError)
                         telemetry?.endAttempt(cause, diagnosticText)
-                        ConnectResult.FallbackToSse(generation)
+                        ConnectResult.FallbackToSse(
+                            generation = generation,
+                            reason = OpenAiWebSocketFallbackReason.HandshakeTransportError,
+                            cause = diagnosticText.cause(cause),
+                        )
                     }
                     else -> ConnectResult.Connected(conn, outcome.handshakeMetadata)
                 }
             }
 
             is HandshakeOutcome.TransportFailed -> {
-                telemetry?.webSocketFallback(reason = outcome.fallbackReason())
+                val reason = outcome.fallbackReason()
+                telemetry?.webSocketFallback(reason = reason)
                 telemetry?.endAttempt(outcome.cause, diagnosticText)
-                ConnectResult.FallbackToSse(generation)
+                ConnectResult.FallbackToSse(
+                    generation = generation,
+                    reason = reason,
+                    cause = diagnosticText.cause(outcome.cause),
+                )
             }
 
             is HandshakeOutcome.HttpRejected -> {
@@ -1067,9 +1121,16 @@ internal class OpenAiResponsesTurnSessionImpl(
                 )
                 when (val action = classifyHandshakeRejection(outcome, client.clientConfig.retry, diagnosticText)) {
                     is HandshakeRejectionAction.Fallback -> {
+                        val httpFailure = outcome.toHttpStreamException(diagnosticText)
                         telemetry?.webSocketFallback(reason = action.reason)
-                        telemetry?.endAttempt(outcome.toHttpStreamException(diagnosticText), diagnosticText)
-                        ConnectResult.FallbackToSse(generation)
+                        telemetry?.endAttempt(httpFailure, diagnosticText)
+                        ConnectResult.FallbackToSse(
+                            generation = generation,
+                            reason = action.reason,
+                            cause = httpFailure,
+                            httpStatus = outcome.status,
+                            diagnostic = outcome.diagnostic,
+                        )
                     }
 
                     is HandshakeRejectionAction.Fail -> {

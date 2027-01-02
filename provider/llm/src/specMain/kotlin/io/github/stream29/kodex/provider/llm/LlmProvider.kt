@@ -1,225 +1,241 @@
 package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
+import io.github.stream29.kodex.agentstorage.contract.AcpQuestionObligations
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionCursor
+import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
+import io.github.stream29.kodex.agentstorage.contract.ExecutionBoundary
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
-/** Shared application resources. Only an acquired turn receives write capabilities. */
+/** Application resources. A driver receives no queue, writable storage or lifecycle handle. */
 public interface LlmProvider {
     public val admission: ExecutionAdmission
-
-    public fun openTurn(
+    public fun openTurn(agentId: AgentId, specs: List<ToolSpec>, authority: ProviderAuthority): LlmTurn
+    public fun windowPlanner(specs: List<ToolSpec>): LlmWindowPlanner
+    /** Cancellable ACP environment wait for Q Steer prechecks. True when already online; false to reselect. */
+    public suspend fun awaitAcpEnvironmentOnline(
         agentId: AgentId,
-        specs: List<ToolSpec>,
-        writes: RequestWrites,
-        control: RequestControl,
-        remote: RemoteToolWrites,
-    ): LlmTurn
-
+        settings: KodexAgentSettings,
+        verifyAuthority: suspend () -> Unit,
+        currentControlsVersion: suspend () -> Long,
+        observeControlsVersion: () -> Flow<Long>,
+        baselineControlsVersion: Long? = null,
+        observeDirectoryChanges: () -> Flow<Unit> = { emptyFlow() },
+    ): Boolean = true
     public suspend fun retire(agentId: AgentId)
-
     public fun isIsolatedUnavailable(settings: KodexAgentSettings): Boolean =
         settings.runner is AgentRunnerSettings.Gemini || settings.runner is AgentRunnerSettings.Responses
 }
 
-public class ModelResponse(public val finish: RequestFinish, public val batch: LocalToolBatch?)
-
-/** Result of one total manual compaction step on an [LlmTurn]. */
-public sealed interface ManualCompactionStepResult {
-    public data class Compacted(public val commitIndex: Long) : ManualCompactionStepResult
-    public data class Unchanged(public val reason: String) : ManualCompactionStepResult
-}
-
-/** Which unified `TurnRunner` safepoint triggered automatic context maintenance. */
-public enum class AutoMaintenancePoint {
-    /** Confirmed Final reply before exiting the turn (never wakes an already-parked Completed session). */
-    BeforeExitAfterFinal,
-
-    /** Before appending an inbound Steer to history (estimates existing window + incoming Steer cost). */
-    BeforeConsumeSteer,
-
-    /** After settling a tool batch or wait group (preserves complete call/result groups). */
-    AfterWorkSettled,
-}
-
-/** Outcome of one transparent automatic context-maintenance attempt owned by `TurnRunner`. */
-public enum class AutoMaintenanceOutcome {
-    /** No maintenance needed or safely skipped (Disabled, ACP, empty, blocked, offline, budget/no-improvement). */
-    NoOp,
-
-    /** Wrote a transparent top-level checkpoint without `Resume()` or `Completed.Success`. */
-    Compacted,
-}
-
-/** Costs are comparable only within the same model binding and estimation method. */
-public data class MaintenanceCostDomain(
-    public val protocol: String,
-    public val providerId: String,
-    public val generation: String?,
-    public val model: String,
-    public val estimator: String,
-)
-
-/**
- * Minimal cross-refreeze recovery & compaction budget owned by `TurnRunner` per origin group and
- * revert clock. Survives window replacements and sampling yields without resetting on refreeze.
- */
-public class AutoMaintenanceBudget {
-    public var handoffWrites: Int = 0
-    /** Commit index of the most recent local handoff written under this budget, if any. */
-    public var lastHandoffIndex: Long? = null
-    public var primaryCompactionAttempted: Boolean = false
-    public var usingHistoryHandoff: Boolean = false
-    public var cipherRecoveryAttempted: Boolean = false
-    public val rejectedCosts: MutableMap<MaintenanceCostDomain, Long> = mutableMapOf()
-    public var lastNoImprovementKey: String? = null
-}
-
-/**
- * Opaque provider-owned state carried exclusively by `TurnRunner` across bounded steps of one
- * logical sampling operation. Cleared whenever `TurnRunner` handles a control, runs tools, sees
- * unexpected frontier drift, or exits the turn.
- */
-public interface SamplingContinuation
-
-/** Why a single provider sampling step yielded back to the `TurnRunner` safepoint. */
-public enum class SamplingYieldReason {
-    /** Context maintenance replaced the active window (compaction or handoff). */
-    WindowMaintenance,
-
-    /** Protocol recovery retired an invalid cursor or session state before retrying. */
-    ProtocolRecovery,
-
-    /** A retryable failure requested a bounded backoff wait before re-entering the safepoint. */
-    RetryBackoff,
-}
-
-/** Result of one bounded sampling step returned to `TurnRunner` for arbitration and scheduling. */
-public sealed interface SamplingOutcome {
-    /** The attempt finished with a confirmed response, skip, deferral, or cooperative yield. */
-    public data class Finished(public val response: ModelResponse) : SamplingOutcome
-
-    /**
-     * One maintenance, protocol-recovery, or retry-backoff step completed and yields back to the
-     * `TurnRunner` safepoint before any subsequent request may be authorized.
-     */
-    public data class Yield(
-        public val reason: SamplingYieldReason,
-        public val attempted: Boolean = false,
-        public val retryDelayMs: Long? = null,
-        public val continuation: SamplingContinuation? = null,
-    ) : SamplingOutcome {
-        init {
-            require(retryDelayMs == null || retryDelayMs >= 0L) {
-                "retryDelayMs must be non-negative: $retryDelayMs"
-            }
+/** The exact projection used for pricing and one call. No retry or handoff state survives this stack. */
+public data class ModelInput(
+    public val boundary: ExecutionBoundary,
+    public val settings: KodexAgentSettings,
+    public val window: ModelWindow,
+    public val prefix: AgentContextPrefixSource,
+    public val workspacePrefix: AgentContextPrefixSource,
+    public val acpCursor: AcpSessionCursor?,
+) {
+    init {
+        val head = boundary.head
+        val checkpoint = window.checkpoint
+        require(checkpoint == null || (checkpoint.commit is CompactionPoint && head != null && checkpoint.position <= head))
+        var last: HistoryPosition? = checkpoint?.position
+        for (part in window.suffix) {
+            val previous = last
+            require(head != null && part.position <= head && (previous == null || previous < part.position))
+            require(part.commit !is CompactionPoint)
+            last = part.position
+        }
+        if (acpCursor != null) {
+            val runner = settings.runner as AgentRunnerSettings.Acp
+            require(acpCursor.cwd == settings.cwd && acpCursor.clientConfigId == runner.providerConfig.value.clientConfigId)
+            require(head != null && acpCursor.through <= head)
         }
     }
 }
 
-/** Created only after the request confirms its own ordinary calls at the original frontier. */
-public abstract class LocalToolBatch internal constructor() {
-    public abstract val originalBatch: List<PendingRecord>
-    public abstract fun confirmTerminalBinding(original: PendingSpawnTerminal, updatedPending: PendingSpawnTerminal)
+/** Revalidate immediately before the actual send. Callers own cancellation and lease renewal. */
+public interface ProviderAuthority {
+    public suspend fun requireSend(input: ModelInput)
+    public suspend fun requireAcpMutation(input: ModelInput, externalSessionId: String, commandId: String?)
+    public suspend fun inspectAcpQuestions(expected: ExecutionBoundary?, cursor: AcpSessionCursor): AcpQuestionObligations =
+        error("ACP native-ask inspection is unavailable on this authority.")
+    public suspend fun createAcpNativeAsk(
+        questions: RequestUserInputArgs,
+        source: AskUserSource.AcpNative,
+        fence: AcpNativeAskDispatchFence,
+    ): AskUserCreation = error("ACP native-ask creation is unavailable on this authority.")
+    public suspend fun withdrawPendingAcpNativeAsks(fence: AcpNativeAskDispatchFence): Boolean =
+        error("ACP native-ask withdrawal is unavailable on this authority.")
+    public fun observePreemptingControls(): Flow<Unit> = emptyFlow()
+    public suspend fun hasValidPreemptingControl(): Boolean = false
+    public suspend fun holdsTurnLease(): Boolean = true
+}
 
-    /** Records a fenced `PendingPatch` dispatch-state transition (`NotDispatched <-> MayHaveRun`) on this batch. */
-    public open fun confirmPatchTransition(original: PendingPatch, updatedPending: PendingPatch) {}
+public fun interface ProviderStreamSink {
+    public suspend fun emit(event: AgentStreamEvent)
+}
 
-    public abstract suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Long
+/** Raw group returned to the sampling layer, not a durable result or permission to run tools. */
+public data class SampleGroup(
+    public val parts: List<AgentCommit>,
+    public val tools: List<PendingToolDraft>,
+    public val installCursor: AcpSessionCursor? = null,
+) {
+    init { require(parts.isNotEmpty() || tools.isNotEmpty()) }
+}
+
+/** A classified failure of one send. Only the calling retry layer can authorize another attempt. */
+public class SamplingFailure(
+    public val kind: Kind,
+    public val exposed: Boolean,
+    public val retryAfterMs: Long?,
+    cause: Throwable,
+) : Exception(cause) {
+    public enum class Kind { Transient, Rejected, PreviousIdRejected, PrivateDataRejected, ContextLengthExceeded }
+    init { require(retryAfterMs == null || retryAfterMs >= 0L) }
+    public val retryable: Boolean get() = !exposed && kind == Kind.Transient
+}
+
+public data class WindowPrice(
+    public val inputTokens: Long,
+    public val reservedOutputTokens: Long,
+    public val capacity: Long,
+    public val autoCompactThreshold: Long? = null,
+) {
+    init {
+        require(inputTokens >= 0 && reservedOutputTokens >= 0 && capacity > 0)
+        require(autoCompactThreshold == null || autoCompactThreshold > 0)
+    }
+    public val fits: Boolean get() = inputTokens < capacity - reservedOutputTokens
+    public val exceedsAutoThreshold: Boolean
+        get() = autoCompactThreshold != null && inputTokens >= autoCompactThreshold
+}
+
+public enum class LocalCompactionCause { SoftAuto, HardOverflow, Manual, Unreadable }
+
+public sealed interface LocalCompactionPlan {
+    public data class Selected(
+        public val checkpoint: CompactionPoint,
+        public val projectedCost: Long,
+        public val nextPrivateInvalidThrough: HistoryPosition? = null,
+    ) : LocalCompactionPlan
+
+    public data class RevokeOnly(
+        public val dropPreviousId: Boolean,
+        public val nextPrivateInvalidThrough: HistoryPosition?,
+    ) : LocalCompactionPlan
+
+    public data object Unchanged : LocalCompactionPlan
+
+    public data class Refused(
+        public val message: String,
+        public val minimumCapacityExceeded: Boolean = false,
+        public val cause: Throwable? = null,
+    ) : LocalCompactionPlan
+}
+
+public sealed interface SwitchWindowPlan {
+    public data class Apply(
+        public val nextSettings: KodexAgentSettings,
+        public val checkpoint: CompactionPoint? = null,
+        public val continuationReused: Boolean = false,
+        public val revalidate: suspend () -> Unit = {},
+    ) : SwitchWindowPlan
+
+    public data class Rejected(
+        public val code: String,
+        public val message: String,
+        public val unavailable: Boolean = false,
+        public val cause: Throwable? = null,
+    ) : SwitchWindowPlan
+}
+
+/** Pure read-only window selection and switch planning for CompactionLayer; never writes storage or opens turns. */
+public interface LlmWindowPlanner {
+    public suspend fun planLocalCompaction(
+        agentId: AgentId,
+        input: ModelInput,
+        cause: LocalCompactionCause,
+        settled: List<AgentCommit.CompletedTool> = emptyList(),
+        interruptedPending: Boolean = false,
+        incomingEvents: List<AgentCommit.Steerable> = emptyList(),
+        rejectedCost: Long? = null,
+        allowBareHandoff: Boolean = true,
+        pendingEmptyAtGroup: (Long) -> Boolean = { true },
+    ): LocalCompactionPlan
+
+    public suspend fun planFailureDowngrade(
+        agentId: AgentId,
+        input: ModelInput,
+        failure: SamplingFailure,
+        sentCost: Long,
+        priorRejectedCost: Long? = null,
+        revokedOnce: Boolean = false,
+        usedBareHandoff: Boolean = false,
+        pendingEmptyAtGroup: (Long) -> Boolean = { true },
+    ): LocalCompactionPlan
+
+    public suspend fun planSwitch(
+        agentId: AgentId,
+        source: KodexAgentSettings,
+        target: KodexAgentSettings,
+        input: ModelInput,
+        settled: List<AgentCommit.CompletedTool> = emptyList(),
+        interruptedPending: Boolean = false,
+        resolvedPrevious: LlmConfig.Responses? = null,
+        pendingEmptyAtGroup: (Long) -> Boolean = { true },
+    ): SwitchWindowPlan
+}
+
+public sealed interface NativeAcpCompactionResult {
+    public data class RetainedCursor(
+        public val cursor: AcpSessionCursor,
+        public val usageTokens: Long? = null,
+    ) : NativeAcpCompactionResult
+
+    public data object Unsupported : NativeAcpCompactionResult
+    public data object NotAttempted : NativeAcpCompactionResult
+    public data object Unconfirmed : NativeAcpCompactionResult
+}
+
+/** No autonomous retries, lifecycle writes, control selection or local tool launches. */
+public interface LlmTurn : AutoCloseable {
+    public suspend fun price(input: ModelInput): WindowPrice
+    public suspend fun sampleOnce(input: ModelInput, preview: ProviderStreamSink): SampleGroup
+    public suspend fun compactOnce(input: ModelInput, commandId: String?): CompactionPoint.Artifact?
+    public suspend fun compactWindowOnce(input: ModelInput, commandId: String?): CompactionPoint? = null
+    public suspend fun compactNativeAcpOnce(input: ModelInput, commandId: String): NativeAcpCompactionResult =
+        NativeAcpCompactionResult.Unsupported
+    public override fun close()
 }
 
 public expect fun visibleToolSpecs(handlers: List<ToolSpec>): List<ToolSpec>
 
-public interface LlmTurn : AutoCloseable {
-    public suspend fun beforeConsumeSteer(settings: KodexAgentSettings, controlsVersion: Long): SteerPreflightResult
-    public suspend fun requestLlm(
-        settings: KodexAgentSettings,
-        turn: ProviderTurn,
-        prefix: AgentContextPrefixSource,
-        workspacePrefix: AgentContextPrefixSource,
-    ): ModelResponse
+/** Safe summary of a compaction failure for storage and user-visible errors. */
+public class CompactionFailure internal constructor(
+    public val reason: String?,
+    public val message: String,
+)
 
-    /**
-     * Executes at most one bounded sampling step and returns the decision to `TurnRunner`.
-     * Implementations that do not override this delegate once to [requestLlm].
-     */
-    public suspend fun requestLlmStep(
-        settings: KodexAgentSettings,
-        turn: ProviderTurn,
-        prefix: AgentContextPrefixSource,
-        workspacePrefix: AgentContextPrefixSource,
-        continuation: SamplingContinuation? = null,
-    ): SamplingOutcome = SamplingOutcome.Finished(
-        requestLlm(settings, turn, prefix, workspacePrefix),
-    )
+public expect fun Throwable.failureMessage(): String
 
-    public suspend fun requestLlmStep(
-        settings: KodexAgentSettings,
-        turn: ProviderTurn,
-        prefix: AgentContextPrefixSource,
-        workspacePrefix: AgentContextPrefixSource,
-        continuation: SamplingContinuation?,
-        budget: AutoMaintenanceBudget?,
-    ): SamplingOutcome = requestLlmStep(settings, turn, prefix, workspacePrefix, continuation)
+public expect fun Throwable.responsesExitSummary(): String?
 
-    /**
-     * Evaluates and optionally applies one transparent automatic context-maintenance checkpoint
-     * at [point] without writing `Resume()`, `Completed.Success`, or manual compaction receipts.
-     */
-    public suspend fun maintainContext(
-        settings: KodexAgentSettings,
-        prefix: AgentContextPrefixSource,
-        workspacePrefix: AgentContextPrefixSource,
-        point: AutoMaintenancePoint,
-        budget: AutoMaintenanceBudget,
-        incomingEvents: List<AgentCommit.Steerable> = emptyList(),
-    ): AutoMaintenanceOutcome = AutoMaintenanceOutcome.NoOp
-
-    /** Releases or finalizes provider diagnostics when `TurnRunner` drops an unfinished [continuation]. */
-    public suspend fun abandonSampling(continuation: SamplingContinuation) {}
-
-    public suspend fun compact(
-        settings: KodexAgentSettings,
-        prefix: AgentContextPrefixSource,
-        commandId: String,
-        checkpoint: CheckpointCommit,
-    ): Long
-
-    public suspend fun compactManual(
-        settings: KodexAgentSettings,
-        prefix: AgentContextPrefixSource,
-        commandId: String,
-        checkpoint: CheckpointCommit,
-        interruptedPending: Boolean = false,
-        settledPendingCommits: List<AgentCommit.CompletedTool> = emptyList(),
-        compactionResumeIntent: ResumeIntent? = null,
-    ): ManualCompactionStepResult =
-        ManualCompactionStepResult.Compacted(compact(settings, prefix, commandId, checkpoint))
-
-    public suspend fun reconfigure(
-        frontier: MainTrackFrontier,
-        source: KodexAgentSettings,
-        target: KodexAgentSettings,
-        prefixSource: AgentContextPrefixSource,
-        frozenPending: List<PendingRecord>,
-        settled: List<AgentCommit.CompletedTool>,
-        resume: Boolean,
-        commandId: String,
-        revalidateTarget: (suspend () -> Unit)? = null,
-        resolvedPrevious: LlmConfig.Responses? = null,
-        replayThrough: Long? = null,
-    ): SwitchLlmResult
-
-    public fun reset()
-}
+public expect fun Throwable.compactionFailure(): CompactionFailure

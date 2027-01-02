@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentturn.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+
 /**
  * Base semantic exception thrown by [TurnStore] atomic operations.
  */
@@ -62,5 +64,30 @@ public class TurnNotAdmittedException(
  */
 public class TurnStartInvalidatedException(
     message: String = "Turn start eligibility was invalidated before lease acquisition",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)
+
+/**
+ * Thrown fail-closed when a [TurnStore] atomic operation detects corrupted companion state in
+ * `watchdog:turn_phase_seq` (missing entry for a bound positive turn, malformed encoding,
+ * unexpected entry on an unbound/parked-stop/absent turn, clock mismatch, version regression, or
+ * key type mismatch) before mutating core turn state (§3.2, §3.5).
+ */
+public class TurnCompanionCorruptedException(
+    public val agentId: AgentId,
+    public val reason: LiveTurnCompanionCorruption,
+    message: String = "Corrupted live turn companion state for agent ${agentId.value}: $reason",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)
+
+/**
+ * Thrown fail-closed when an issued turn's public `phaseSeq` in `watchdog:turn_phase_seq` has
+ * reached [LiveTurnState.MAX_ACTIVE_SEQ] and cannot advance further without wrapping (§3.2).
+ * Stores must detect exhaustion before mutating core turn state.
+ */
+public class TurnLiveSequenceExhaustedException(
+    public val agentId: AgentId,
+    public val current: LiveTurnCompanionState.Issued,
+    message: String = "Live turn phaseSeq exhausted for agent ${agentId.value} at ${current.encode()}",
     cause: Throwable? = null,
 ) : TurnStoreException(message, cause)

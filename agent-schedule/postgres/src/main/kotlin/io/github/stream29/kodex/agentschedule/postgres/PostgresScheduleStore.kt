@@ -18,10 +18,13 @@ import io.github.stream29.kodex.agentschedule.StoredScheduleTrigger
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.formatZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentDurableSnapshot
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
+import io.github.stream29.kodex.agentstorage.postgres.captureAgentDurableSnapshot
 import io.github.stream29.kodex.agentstorage.postgres.refreshScheduleSessionTypeInTx
+import io.github.stream29.kodex.agentstorage.postgres.settleAgentDurableProjectionInTx
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.agentstorage.postgres.agentScopeSql
@@ -30,6 +33,9 @@ import io.github.stream29.kodex.agentstorage.postgres.lockAgentAccess
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.visibleAgents
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.app.sessioncatalog.contract.InitialScheduleVersion
+import io.github.stream29.kodex.app.sessioncatalog.contract.ProjectionChange
+import io.github.stream29.kodex.app.sessioncatalog.contract.ProjectionOwner
 import io.github.stream29.kodex.eventbus.postgres.FireScheduleJob
 import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
@@ -93,6 +99,7 @@ public class PostgresScheduleStore(
     private val requireAccess: () -> Unit = {},
     scope: CoroutineScope? = null,
     scheduleWakeups: Flow<Unit>? = null,
+    private val projectionWriteSink: ScheduleProjectionWriteSink? = null,
 ) : ScheduleStore, AutoCloseable {
     init {
         require(scheduleWakeups == null || scope != null) {
@@ -134,11 +141,15 @@ public class PostgresScheduleStore(
         currentUser()
         return withContext(NonCancellable) {
             var committedChange = false
-            val result = database.suspendTransactionRetryingDrift(dispatcher) {
+            val result = database.suspendTransactionRetryingDrift(
+                dispatcher = dispatcher,
+                isolationSql = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            ) {
                 requireAccess()
                 committedChange = false
                 val txHandle = PgScheduleWriteTransaction(this, pgClockTimestamp(), schedulerEffect = false)
                 block(txHandle).also {
+                    txHandle.settleAndFlushProjectionChangesInTx(database, projectionWriteSink)
                     committedChange = txHandle.changed
                 }
             }
@@ -174,15 +185,29 @@ public class PostgresScheduleTargetGuard(
     public override fun lockAndInspectCreateTarget(
         tx: ScheduleTxContext,
         agentId: AgentId,
-    ): ScheduleTargetStatus = tx.requirePostgresTransaction().lockAndInspectCreateTargetInTx(agentId)
+    ): ScheduleTargetStatus {
+        val pgTx = tx.requirePgSchedule()
+        val status = pgTx.tx.lockAndInspectCreateTargetInTx(agentId)
+        if (status == ScheduleTargetStatus.Ready) {
+            pgTx.rememberLockedRootBefore(pgTx.tx.captureAgentDurableSnapshot(agentId))
+        }
+        return status
+    }
 
     public override fun lockRootForUpdate(
         tx: ScheduleTxContext,
         rootAgentId: AgentId,
-    ): LockedScheduleRoot? = tx.requirePostgresTransaction().lockRootForUpdateInTx(rootAgentId)
+    ): LockedScheduleRoot? {
+        val pgTx = tx.requirePgSchedule()
+        val locked = pgTx.tx.lockRootForUpdateInTx(rootAgentId) ?: return null
+        pgTx.rememberLockedRootBefore(pgTx.tx.captureAgentDurableSnapshot(rootAgentId))
+        return locked
+    }
 
     public override fun refreshSessionType(tx: ScheduleTxContext, rootAgentId: AgentId) {
-        tx.requirePostgresTransaction().refreshScheduleSessionTypeInTx(rootAgentId)
+        val pgTx = tx.requirePgSchedule()
+        pgTx.tx.refreshScheduleSessionTypeInTx(rootAgentId)
+        pgTx.markRootLifecycleRefreshed(rootAgentId)
     }
 }
 
@@ -211,11 +236,38 @@ public fun PgHandlers.bindScheduleJob(service: ScheduleService) {
 
 /** L0 checks the lease after this effect and rolls back the whole transaction on lease loss. */
 private fun JdbcTransaction.fireScheduleInTx(service: ScheduleService, scheduleId: Long, now: Instant) {
-    service.fireInTransaction(
-        tx = PgScheduleWriteTransaction(this, now, schedulerEffect = true),
-        scheduleId = scheduleId,
-        now = now,
-    )
+    executeScheduleFireEffectInTx(service = service, scheduleId = scheduleId, now = now)
+}
+
+/**
+ * Executes the domain-side `schedule.fire` effect inside [this] transaction without acquiring
+ * `projection_lane` prematurely; callers complete Level 6 `scheduled_jobs` settlement and then
+ * invoke [settlePendingScheduleFireProjectionInTx] before `COMMIT` (§2.3, §2.5).
+ */
+public fun JdbcTransaction.executeScheduleFireEffectInTx(
+    service: ScheduleService,
+    scheduleId: Long,
+    now: Instant,
+): Boolean {
+    check(getUserData(PendingScheduleFireTxKey) == null) {
+        "Pending schedule fire projection already registered on this JdbcTransaction."
+    }
+    val txHandle = PgScheduleWriteTransaction(this, now, schedulerEffect = true)
+    putUserData(PendingScheduleFireTxKey, txHandle)
+    val fired = try {
+        service.fireInTransaction(
+            tx = txHandle,
+            scheduleId = scheduleId,
+            now = now,
+        )
+    } catch (failure: Throwable) {
+        removeUserData(PendingScheduleFireTxKey)
+        throw failure
+    }
+    if (!fired) {
+        removeUserData(PendingScheduleFireTxKey)
+    }
+    return fired
 }
 
 /** Shared with the session catalog, which adds session metadata to the same projection. */
@@ -252,6 +304,24 @@ internal class PgScheduleWriteTransaction(
 ) : ScheduleWriteTransaction {
     var changed: Boolean = false
         private set
+    private val lockedRootsBefore = LinkedHashMap<AgentId, AgentDurableSnapshot>()
+    private val refreshedRoots = LinkedHashSet<AgentId>()
+    private val createdSchedules = LinkedHashMap<Long, AgentId>()
+    private val lockedSchedulesBefore = LinkedHashMap<Long, LockedScheduleProjectionSnapshot>()
+    private val updatedSchedules = LinkedHashSet<Long>()
+    private val deletedSchedules = LinkedHashMap<Long, LockedScheduleProjectionSnapshot>()
+    private var projectionSettled: Boolean = false
+
+    fun rememberLockedRootBefore(snapshot: AgentDurableSnapshot) {
+        lockedRootsBefore.putIfAbsent(snapshot.identity.agentId, snapshot)
+    }
+
+    fun markRootLifecycleRefreshed(rootAgentId: AgentId) {
+        check(rootAgentId in lockedRootsBefore) {
+            "Root Agent $rootAgentId durable snapshot must be captured under lock before refreshing session_type."
+        }
+        refreshedRoots += rootAgentId
+    }
 
     override fun markChanged() {
         if (!changed) {
@@ -271,8 +341,10 @@ internal class PgScheduleWriteTransaction(
         it[SchedulesTable.description] = description
         it[SchedulesTable.message] = message
         it[SchedulesTable.createdAt] = createdAt
+        it[SchedulesTable.version] = InitialScheduleVersion
         it.setTrigger(trigger)
     }.single()[SchedulesTable.scheduleId].also { scheduleId ->
+        createdSchedules[scheduleId] = rootAgentId
         tx.hintCatalogAfterCommit(CatalogHintKeys.schedule(scheduleId))
     }
 
@@ -296,8 +368,16 @@ internal class PgScheduleWriteTransaction(
         return root
     }
 
-    override fun lockSchedule(scheduleId: Long, expectedRootAgentId: AgentId): StoredScheduleRow? =
-        lockScheduleInTx(scheduleId, expectedRootAgentId)
+    override fun lockSchedule(scheduleId: Long, expectedRootAgentId: AgentId): StoredScheduleRow? {
+        val row = lockScheduleInTx(scheduleId, expectedRootAgentId) ?: return null
+        if (scheduleId !in lockedSchedulesBefore) {
+            val snapshot = checkNotNull(
+                tx.readLockedScheduleProjectionInTx(scheduleId, expectedRootAgentId = expectedRootAgentId),
+            ) { "Locked schedule $scheduleId could not be projected inside READ COMMITTED transaction." }
+            lockedSchedulesBefore[scheduleId] = snapshot
+        }
+        return row
+    }
 
     override fun updateScheduleRow(
         scheduleId: Long,
@@ -312,6 +392,7 @@ internal class PgScheduleWriteTransaction(
             it[SchedulesTable.enabled] = enabled
             if (trigger != null) it.setTrigger(trigger)
         }
+        updatedSchedules += scheduleId
         tx.hintCatalogAfterCommit(CatalogHintKeys.schedule(scheduleId))
     }
 
@@ -329,6 +410,8 @@ internal class PgScheduleWriteTransaction(
         }
 
     override fun deleteLockedSchedule(scheduleId: Long) {
+        val before = lockedSchedulesBefore[scheduleId]
+            ?: error("Schedule $scheduleId must be locked and captured before deleteLockedSchedule.")
         val deletedOwner = (tx.connection.connection as Connection).prepareStatement(
             """
             DELETE FROM schedules s
@@ -343,6 +426,11 @@ internal class PgScheduleWriteTransaction(
                 Triple(TenantId(rows.getString(1)), UserId(rows.getString(2)), AgentId(rows.getInt(3)))
             }
         }
+        val actualOwner = ProjectionOwner(tenantId = deletedOwner.first, ownerUserId = deletedOwner.second)
+        check(actualOwner == before.identity.owner && deletedOwner.third == before.identity.rootAgentId) {
+            "Deleted schedule $scheduleId identity drifted from captured snapshot ${before.identity}."
+        }
+        deletedSchedules[scheduleId] = before
         tx.hintCatalogAfterCommit(
             CatalogHintKeys.deletedSchedule(deletedOwner.first, deletedOwner.second, deletedOwner.third),
         )
@@ -365,6 +453,75 @@ internal class PgScheduleWriteTransaction(
 
     override fun failConcurrentMutation(message: String): Nothing =
         throw LockOrderDriftException(message)
+
+    fun settleAndFlushProjectionChangesInTx(
+        database: PostgresDatabase,
+        explicitSink: ScheduleProjectionWriteSink?,
+    ): List<ProjectionChange> {
+        check(!projectionSettled) { "Schedule projection changes were already settled in this transaction." }
+        projectionSettled = true
+        val changes = ArrayList<ProjectionChange>(
+            refreshedRoots.size + createdSchedules.size + lockedSchedulesBefore.size,
+        )
+        for (rootAgentId in refreshedRoots.sortedBy(AgentId::value)) {
+            val beforeRoot = checkNotNull(lockedRootsBefore[rootAgentId]) {
+                "Missing pre-mutation snapshot for refreshed root Agent $rootAgentId."
+            }
+            tx.settleAgentDurableProjectionInTx(
+                agentId = rootAgentId,
+                before = beforeRoot,
+                initialCreation = false,
+            )?.let { delta ->
+                changes += delta.toScheduleCoTransactionalChange()
+            }
+        }
+        for ((scheduleId, rootAgentId) in createdSchedules) {
+            if (scheduleId in deletedSchedules) continue
+            val created = checkNotNull(
+                tx.readLockedScheduleProjectionInTx(scheduleId, expectedRootAgentId = rootAgentId),
+            ) { "Created schedule $scheduleId could not be projected at transaction tail." }
+            check(created.projection.version == InitialScheduleVersion) {
+                "Created schedule $scheduleId must have version=$InitialScheduleVersion (found ${created.projection.version})."
+            }
+            changes += ProjectionChange.ScheduleUpsert(
+                identity = created.identity,
+                previousIndexFacts = null,
+                projection = created.projection,
+            )
+        }
+        for ((scheduleId, before) in deletedSchedules) {
+            if (scheduleId in createdSchedules) {
+                changes += ProjectionChange.ScheduleUpsert(
+                    identity = before.identity,
+                    previousIndexFacts = null,
+                    projection = before.projection,
+                )
+            }
+            changes += ProjectionChange.ScheduleRemoved(
+                identity = before.identity,
+                previousIndexFacts = before.toIndexFacts(),
+            )
+        }
+        val candidateUpdatedIds = LinkedHashSet<Long>(updatedSchedules.size + lockedSchedulesBefore.size)
+        candidateUpdatedIds += updatedSchedules
+        if (schedulerEffect) {
+            candidateUpdatedIds += lockedSchedulesBefore.keys
+        }
+        for (scheduleId in candidateUpdatedIds.sorted()) {
+            if (scheduleId in createdSchedules || scheduleId in deletedSchedules) continue
+            val before = checkNotNull(lockedSchedulesBefore[scheduleId]) {
+                "Updated schedule $scheduleId must be locked and captured before mutation."
+            }
+            val after = checkNotNull(
+                tx.readLockedScheduleProjectionInTx(scheduleId, expectedRootAgentId = before.identity.rootAgentId),
+            ) { "Updated schedule $scheduleId disappeared before transaction tail projection." }
+            tx.settleScheduleProjectionChangeInTx(before, after)?.let { changes += it }
+        }
+        if (changes.isNotEmpty()) {
+            tx.dispatchScheduleProjectionChangesInTx(database, changes, explicitSink)
+        }
+        return changes
+    }
 }
 
 private fun ScheduleTxContext.requirePgSchedule(): PgScheduleWriteTransaction =

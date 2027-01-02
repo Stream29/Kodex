@@ -15,13 +15,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ToolIntentTitle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
-import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -78,21 +78,8 @@ internal fun AgentCommit.containsImageInput(): Boolean = when (this) {
     is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.containsImageContent()
     is StableReadMedia -> result is StableReadMediaResult.Success
     is StableImageGenerationCall -> item.result.isNotBlank()
-    is CompactionPoint.Pruned -> containsImageInExpanded(items)
-    is CompactionPoint.Repaired -> containsImageInExpanded(items)
-    is CompactionPoint -> retainedItems.containsImageRetainedInput()
+    is CompactionPoint -> retainedItems.containsImageRetainedInput() || active.containsImageCommitInput()
     else -> false
-}
-
-private fun CompactionPoint.containsImageInExpanded(items: List<AgentCommit>): Boolean {
-    val window = expandWindow()
-    return if (window.ambiguous) {
-        items.containsImageCommitInput()
-    } else {
-        window.history.containsImageRetainedInput() ||
-            window.artifact?.containsImageInput() == true ||
-            window.active.containsImageCommitInput()
-    }
 }
 
 internal fun Iterable<AgentCommit>.containsImageCommitInput(): Boolean =
@@ -103,3 +90,6 @@ internal fun Iterable<ReplaySlot>.containsImageSlotInput(): Boolean =
 
 internal fun Iterable<IndexedAgentCommit>.containsImageRowInput(): Boolean =
     any { it.commit.containsImageInput() }
+
+internal fun ModelWindow.containsImageInput(): Boolean =
+    checkpoint?.commit?.containsImageInput() == true || suffix.containsImageRowInput()

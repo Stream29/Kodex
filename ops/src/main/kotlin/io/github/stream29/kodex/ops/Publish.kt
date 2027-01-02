@@ -18,8 +18,8 @@ internal fun isGhcrTagAbsent(text: String, ref: String): Boolean = ref.lowercase
 }
 private val jsonTokRe = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[\[\]{}:,]""")
 private val jsonEscRe = Regex("""\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})""")
-private val ossAuxRe = mapOf("Request Id" to Regex("""^(?=.*[0-9])[A-Za-z0-9._-]+\.?$"""), "EC" to Regex("""^(?:[0-9]{4}-[0-9]{8}|(?=.*[0-9])[A-Za-z0-9-]+)\.?$"""), "Request Endpoint" to Regex("""^(?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::[0-9]+)?/?\.?$"""),
-    "Timestamp" to Regex("""^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT)\.?$"""))
+private val ossAuxRe = mapOf("Request Id" to Regex("""^(?=.*[0-9])[A-Za-z0-9._-]+\.?$"""), "EC" to Regex("""^(?:[0-9]{4}-[0-9]{8}|(?=.*[0-9])[A-Za-z0-9-]+)\.?$"""), "Request Endpoint" to Regex("""^(?:HEAD )?(?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::[0-9]+)?(?:/(?!\.\.(?:/|\.|$))(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+)*/?\.?$"""),
+    "Timestamp" to Regex("""^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z| [+-]00:?00 UTC|[+-]\d{2}:?\d{2})?|[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT)\.?$"""))
 private fun String.splitLines(): List<String> = replace("\r\n", "\n").split('\n').map { it.trimEnd(' ', '\t') }
 private fun String.splitTrim(c: Char): List<String> = split(c).map { it.trim(' ', '\t').lowercase() }
 private fun stripElapsed(raw: String): String = raw.splitLines().dropLastWhile(String::isEmpty).let { if (it.lastOrNull()?.matches(Regex("""^\d+(?:\.\d+)?\(s\) elapsed$""")) == true) it.dropLast(1) else it }.joinToString("\n")

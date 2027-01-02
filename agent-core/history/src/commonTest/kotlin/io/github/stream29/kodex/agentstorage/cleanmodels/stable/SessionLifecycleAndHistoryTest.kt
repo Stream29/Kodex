@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.assertEquals
@@ -60,19 +61,35 @@ val sessionLifecycleAndHistoryTest by testSuite {
         }
     }
 
-    test("Continuation.Acp defaults legacy watermark to null and round-trips non-null watermark") {
-        val legacyJson = """{"type":"Continuation.Acp","clientConfigId":"acp-1","cwd":{"environmentId":"env-1","path":"/repo"},"externalSessionId":"ext-1"}"""
-        val decodedLegacy = assertIs<Continuation.Acp>(
-            OpenAiJsonCodec.decodeFromString(Continuation.serializer(), legacyJson),
+    test("Continuation round-trips Gemini and Invalid cursors, validates non-blank fields, and rejects retired cursor types") {
+        val gemini = Continuation.Gemini(
+            interactionId = "interaction-1",
+            scope = "provider-1:gemini-2.5-pro",
+            historyDigest = "sha256:digest",
         )
-        assertNull(decodedLegacy.lastDispatchedCommitIndex)
+        val encodedGemini = OpenAiJsonCodec.encodeToString(Continuation.serializer(), gemini)
+        assertEquals(gemini, OpenAiJsonCodec.decodeFromString(Continuation.serializer(), encodedGemini))
+        assertEquals(gemini, CommitType.Continuation.decodePayloadJson(gemini.encodePayloadJson()))
 
-        val withWatermark = decodedLegacy.copy(lastDispatchedCommitIndex = 42)
-        val encoded = OpenAiJsonCodec.encodeToString(Continuation.serializer(), withWatermark)
-        assertEquals(withWatermark, OpenAiJsonCodec.decodeFromString(Continuation.serializer(), encoded))
+        assertFailsWith<IllegalArgumentException> { gemini.copy(interactionId = " ") }
+        assertFailsWith<IllegalArgumentException> { gemini.copy(scope = "") }
+        assertFailsWith<IllegalArgumentException> { gemini.copy(historyDigest = "\t") }
 
-        assertFailsWith<IllegalArgumentException> {
-            decodedLegacy.copy(lastDispatchedCommitIndex = -1)
+        for (invalid in listOf(Continuation.Invalid(), Continuation.Invalid(SwitchLlmInvalidationReason))) {
+            val encodedInvalid = OpenAiJsonCodec.encodeToString(Continuation.serializer(), invalid)
+            assertEquals(invalid, OpenAiJsonCodec.decodeFromString(Continuation.serializer(), encodedInvalid))
+            assertEquals(invalid, CommitType.Continuation.decodePayloadJson(invalid.encodePayloadJson()))
+        }
+
+        val retiredPayloads = listOf(
+            """{"type":"Continuation.Acp","clientConfigId":"acp-1","cwd":{"environmentId":"env-1","path":"/repo"},"externalSessionId":"ext-1"}""",
+            """{"type":"Continuation.Acp","clientConfigId":"acp-1","cwd":{"environmentId":"env-1","path":"/repo"},"externalSessionId":"ext-1","lastDispatchedCommitIndex":42}""",
+            """{"type":"Continuation.Responses","providerId":"p-1","model":"gpt-5","cwd":{"environmentId":"env-1","path":"/repo"},"previousResponseId":"resp-1"}""",
+        )
+        for (retired in retiredPayloads) {
+            assertFailsWith<SerializationException> {
+                OpenAiJsonCodec.decodeFromString(Continuation.serializer(), retired)
+            }
         }
     }
 

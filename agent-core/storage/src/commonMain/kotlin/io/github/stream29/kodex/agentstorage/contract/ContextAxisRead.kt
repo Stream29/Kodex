@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentstorage.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.expandWindow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -75,11 +74,10 @@ internal suspend fun KodexAgentStorage.readContextAxis(
     )
 }
 
-internal fun CompactionPoint.toContextCompactionCutKind(): ContextCompactionCutKind = when (this) {
+internal fun CompactionPoint.toContextCompactionCutKind(): ContextCompactionCutKind = when (artifact) {
     is CompactionPoint.Native -> ContextCompactionCutKind.Native
     is CompactionPoint.Summary -> ContextCompactionCutKind.Summary
-    is CompactionPoint.Pruned -> ContextCompactionCutKind.Pruned
-    is CompactionPoint.Repaired -> ContextCompactionCutKind.Repaired
+    null -> ContextCompactionCutKind.None
     is CompactionPoint.Handoff -> ContextCompactionCutKind.Handoff
 }
 
@@ -137,37 +135,33 @@ private suspend fun KodexAgentStorage.foldFullContextAxisBody(
         null
     } else {
         val cutPosition = latestCompaction.position
-        val expanded = latestCompaction.payload.expandWindow()
+        val window = latestCompaction.payload
         val cutMetadata = ContextCompactionCut(
             position = cutPosition,
             kind = latestCompaction.payload.toContextCompactionCutKind(),
-            ambiguous = expanded.ambiguous,
+            ambiguous = false,
         )
-        if (!expanded.ambiguous) {
-            for ((slot, retained) in expanded.history.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                val parts = retained.projectContextRetainedParts()
-                if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Retained, slot, parts)) {
-                    return ContextAxisBody.TooManyItems(ContextInspectionContract.MaxHistoryItems)
-                }
-            }
-
+        for ((slot, retained) in window.retainedItems.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val artifactParts = expanded.artifact?.projectContextArtifactParts(
-                agentId = agentId,
-                revertClock = atHead.revertClock.value,
-            ).orEmpty()
-            if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Artifact, slot = 0, artifactParts)) {
+            val parts = retained.projectContextRetainedParts()
+            if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Retained, slot, parts)) {
                 return ContextAxisBody.TooManyItems(ContextInspectionContract.MaxHistoryItems)
             }
-
-            for ((slot, commit) in expanded.active.withIndex()) {
-                currentCoroutineContext().ensureActive()
-                if (commit.commitType !in ContextInspectionDirectPartTypes) continue
-                val parts = commit.projectContextPublicParts()
-                if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Active, slot, parts)) {
-                    return ContextAxisBody.TooManyItems(ContextInspectionContract.MaxHistoryItems)
-                }
+        }
+        currentCoroutineContext().ensureActive()
+        val artifactParts = window.artifact?.projectContextArtifactParts(
+            agentId = agentId,
+            revertClock = atHead.revertClock.value,
+        ).orEmpty()
+        if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Artifact, slot = 0, artifactParts)) {
+            return ContextAxisBody.TooManyItems(ContextInspectionContract.MaxHistoryItems)
+        }
+        for ((slot, commit) in window.active.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (commit.commitType !in ContextInspectionDirectPartTypes) continue
+            val parts = commit.projectContextPublicParts()
+            if (!collector.appendLeafParts(cutPosition, ContextAxisSection.Active, slot, parts)) {
+                return ContextAxisBody.TooManyItems(ContextInspectionContract.MaxHistoryItems)
             }
         }
         cutMetadata

@@ -5,10 +5,13 @@ private val descNullsLastOrder = IndexKeyOrder(descending = true, nullsFirst = f
 private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = true)
 
 /**
- * Hand-written structural contracts for the 9 Agent tables listed in `matrix.md` §5.3,
- * the v33 compact receipts and the optional subagent directory (§5.6):
- * `agents`, `catalog_owner_revision`, `agent_commits`, `agent_frozen_outcomes`,
- * `acp_client_configs`, `scheduled_jobs`, `schedules`, `pending_events`, and `pg_wakeup_outbox`.
+ * Hand-written structural contracts for the 10 Agent tables under the unified 0.24.0 cutover
+ * (R5 §2.1 / M4 + RL33 §3/§7/§8): `agents`, `agent_commits`, `agent_frozen_outcomes`,
+ * `agent_compact_receipts`, `agent_acp_session_cursors`, `acp_client_configs`, `scheduled_jobs`,
+ * `schedules`, `pending_events`, and `pg_wakeup_outbox`.
+ * Legacy projection tables `catalog_owner_revision` and `subagent_directory` are removed from
+ * this contract list (table-level retirement is supplied via `retiredRelations` in
+ * `managedSchemaContract`).
  *
  * Scope boundaries:
  * - Reuses `SchemaContract.kt` and `CatalogProjection.kt` types without modifying them.
@@ -22,10 +25,23 @@ private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = 
  *   (`facts_single_public.json` / `facts_custom_schema.json`), `unblock27/pg17-observed`
  *   PG17.12 observations (`historical.json` from `v0.15.0` `ab7bbd742`, `fresh.json`, and
  *   `memberddl.json`), and `matrix.md` §5.3; never parsed or generated from DDL or facts.
- * - All 11 Agent tables' column defaults, CHECK constraints, and index predicates (including
- *   the v18 12 items confirmed identical across `historical.json`/`fresh.json`/`memberddl.json`
- *   and the 3 optional `subagent_directory` items confirmed across `fresh.json`/`memberddl.json`)
- *   are now exact hand-written expectations (`ExactOneOf`).
+ * - All 10 Agent tables' column defaults, CHECK constraints, and index predicates
+ *   remain exact hand-written expectations (`None` / `ExactOneOf`, zero `PendingObservation`).
+ * - R5 §2.1 / M4 / U03 + RL33 §3/§7/§8 target state on `agents`: the 7 durable projection columns
+ *   (`durable_phase`, `has_pending_ask`, `root_agent_id`, `head_commit_index`, `durable_version`,
+ *   `child_count`, `activity_at`) have explicit no-default expectations
+ *   (`ColumnDefaultExpectation.None`, with only `activity_at` nullable); `cancelling_handoff_pending`
+ *   is `NOT NULL DEFAULT false`; legacy `catalog_frontier` and `agents_catalog_frontier_check` are
+ *   removed (`agents_catalog_frontier_check` is in `retiredConstraints`); RL33 replaces boolean
+ *   `turn_open` / `agents_turn_open_check` / `idx_agents_turn_open` with three-state `turn_status`
+ *   (`'parked'`, `'open'`, `'interrupted'`, `NOT NULL DEFAULT 'parked'`), `agents_turn_status_check`,
+ *   and `idx_agents_turn_non_parked` (retiring `agents_turn_open_check` and `idx_agents_turn_open`),
+ *   and adds private table `agent_acp_session_cursors` (K); all 15 standalone `agents` indexes
+ *   include the 4 M4 root paths, 2 §6.3 direct-subagent partial indexes, `idx_agents_turn_non_parked`,
+ *   and `idx_agents_cancelling_handoff` (moving superseded `idx_agents_owner_unarchived_updated`,
+ *   `idx_agents_roots_owner_env_cwd`, and `idx_agents_turn_open` to `retiredIndexes`); `schedules`
+ *   adds `version int8 NOT NULL` (no default) and `schedules_version_positive`
+ *   (`CHECK ((version >= 1))`). New R5/RL33 CHECK/predicate/default deparses await PG17 runtime confirmation.
  *
  * Historical naming and retirement notes:
  * - Unnamed PK/FK/UNIQUE constraints set `name = null` and bind backing indexes strictly via
@@ -48,11 +64,10 @@ private val descNullsFirstOrder = IndexKeyOrder(descending = true, nullsFirst = 
  */
 internal val agentTableContracts: List<TableStructureContract> = listOf(
     agentsContract(),
-    catalogOwnerRevisionContract(),
     agentCommitsContract(),
     agentFrozenOutcomesContract(),
     agentCompactReceiptsContract(),
-    subagentDirectoryContract(),
+    agentAcpSessionCursorsContract(),
     acpClientConfigsContract(),
     scheduledJobsContract(),
     schedulesContract(),
@@ -190,14 +205,25 @@ private fun agentsContract(): TableStructureContract = TableStructureContract(
         // (0672ae0d1:103, v0.15.0:145) explicitly executes ALTER COLUMN revert_clock SET DEFAULT 0.
         nonTextCol("revert_clock", "int8", notNull = true, default = exactDefault("0")),
         nonTextCol("turn_clock", "int8", notNull = true, default = exactDefault("0")),
-        nonTextCol("turn_open", "bool", notNull = true, default = exactDefault("false")),
+        // RL33 §3/§8 three-state turn_status ('parked', 'open', 'interrupted') replacing boolean turn_open.
+        textCol("turn_status", notNull = true, default = exactDefault("'parked'::text")),
         textCol("cwd_environment", notNull = true),
         textCol("cwd_path", notNull = true),
         nonTextCol("provider_config", "jsonb", notNull = true),
         nonTextCol("ask_clock", "int8", notNull = true, default = exactDefault("0")),
         nonTextCol("terminal_session_clock", "int8", notNull = true, default = exactDefault("0")),
         nonTextCol("terminal_auth_floor", "int8", notNull = true, default = exactDefault("0")),
-        textCol("catalog_frontier", notNull = false),
+        // R5 §2.1 / U03 target columns on `agents` (#11669:457, #3788:37096:1 R5-U03-BASE29):
+        // the 7 durable projection columns declare no column DEFAULT (`ColumnDefaultExpectation.None`),
+        // only `activity_at` is nullable, and `cancelling_handoff_pending` is `NOT NULL DEFAULT false`.
+        textCol("durable_phase", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("has_pending_ask", "bool", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("root_agent_id", "int4", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("head_commit_index", "int8", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("durable_version", "int8", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("child_count", "int8", notNull = true, default = ColumnDefaultExpectation.None),
+        nonTextCol("activity_at", "timestamptz", notNull = false, default = ColumnDefaultExpectation.None),
+        nonTextCol("cancelling_handoff_pending", "bool", notNull = true, default = exactDefault("false")),
     ),
     constraints = listOf(
         pkConstraint(keySlots = listOf(keySlot(1, "agent_id"))),
@@ -240,9 +266,13 @@ private fun agentsContract(): TableStructureContract = TableStructureContract(
             name = "agents_turn_clock_check",
             definition = exactCheck("CHECK ((turn_clock >= 0))"),
         ),
+        // RL33 §3/§8 hand-written CHECK expectation aligned with kodex-fresh-core-tables.sql;
+        // PG17 runtime deparse confirmation has not been executed in this static unit.
         builtinCheck(
-            name = "agents_turn_open_check",
-            definition = exactCheck("CHECK (((NOT turn_open) OR (turn_clock > 0)))"),
+            name = "agents_turn_status_check",
+            definition = exactCheck(
+                "CHECK (((turn_status = ANY (ARRAY['parked'::text, 'open'::text, 'interrupted'::text])) AND ((turn_status = 'parked'::text) OR (turn_clock > 0))))",
+            ),
         ),
         builtinCheck(
             name = "agents_cwd_environment_check",
@@ -264,10 +294,30 @@ private fun agentsContract(): TableStructureContract = TableStructureContract(
                     "END IS TRUE))",
             ),
         ),
+        // R5 §2.1 / U03 hand-written CHECK expectations aligned with kodex-fresh-core-tables.sql
+        // (#11670:456); PG17 runtime deparse confirmation has not been executed in this static unit.
         builtinCheck(
-            name = "agents_catalog_frontier_check",
+            name = "agents_durable_phase_check",
             definition = exactCheck(
-                "CHECK ((((parent_agent_id IS NULL) AND (catalog_frontier IS NOT NULL) AND (catalog_frontier = ANY (ARRAY['tool_pending'::text, 'await_pending'::text, 'empty'::text, 'error'::text, 'completed_success'::text, 'resuming'::text, 'user_message'::text, 'tool_completed'::text, 'assistant_commentary'::text]))) OR ((parent_agent_id IS NOT NULL) AND (catalog_frontier IS NULL))))",
+                "CHECK ((durable_phase = ANY (ARRAY['empty'::text, 'user_message'::text, 'assistant_commentary'::text, 'completed_success'::text, 'completed_failure'::text, 'completed_cancelled'::text, 'tool_pending'::text, 'await_pending'::text, 'tool_completed'::text, 'resuming'::text])))",
+            ),
+        ),
+        builtinCheck(
+            name = "agents_head_commit_index_check",
+            definition = exactCheck("CHECK ((head_commit_index >= 0))"),
+        ),
+        builtinCheck(
+            name = "agents_durable_version_check",
+            definition = exactCheck("CHECK ((durable_version > 0))"),
+        ),
+        builtinCheck(
+            name = "agents_child_count_check",
+            definition = exactCheck("CHECK ((child_count >= 0))"),
+        ),
+        builtinCheck(
+            name = "agents_root_agent_id_check",
+            definition = exactCheck(
+                "CHECK (((root_agent_id >= 0) AND (((parent_agent_id IS NULL) AND (root_agent_id = agent_id)) OR ((parent_agent_id IS NOT NULL) AND (root_agent_id <> agent_id)))))",
             ),
         ),
     ),
@@ -336,19 +386,19 @@ private fun agentsContract(): TableStructureContract = TableStructureContract(
                 "(((provider_config ->> 'type'::text) = 'responses'::text) AND ((provider_config ->> 'providerId'::text) IS NOT NULL))",
             ),
         ),
+        // RL33 §3/§8 partial index replacing idx_agents_turn_open; PG17 runtime deparse unverified in static unit.
         IndexContract(
-            binding = IndexBinding.ByName("idx_agents_turn_open"),
+            binding = IndexBinding.ByName("idx_agents_turn_non_parked"),
             keySlots = listOf(keySlot(1, "agent_id")),
-            predicate = exactPredicate("turn_open"),
+            predicate = exactPredicate("(turn_status <> 'parked'::text)"),
         ),
+        // Staged R5 §2.1 partial index (same active/recovery role as idx_agents_turn_open:
+        // CREATE INDEX idx_agents_cancelling_handoff ON agents(agent_id) WHERE cancelling_handoff_pending);
+        // PG17 runtime observation not executed in this static unit.
         IndexContract(
-            binding = IndexBinding.ByName("idx_agents_owner_unarchived_updated"),
-            keySlots = listOf(
-                keySlot(1, "owner_user_id", CollationKind.Default),
-                keySlot(2, "updated_at", order = descNullsLastOrder),
-                keySlot(3, "agent_id", order = descNullsFirstOrder),
-            ),
-            predicate = exactPredicate("((parent_agent_id IS NULL) AND (archived_at IS NULL))"),
+            binding = IndexBinding.ByName("idx_agents_cancelling_handoff"),
+            keySlots = listOf(keySlot(1, "agent_id")),
+            predicate = exactPredicate("cancelling_handoff_pending"),
         ),
         IndexContract(
             binding = IndexBinding.ByName("idx_agents_tenant_owner_env"),
@@ -358,48 +408,83 @@ private fun agentsContract(): TableStructureContract = TableStructureContract(
                 keySlot(3, "cwd_environment", CollationKind.Default),
             ),
         ),
+        // R5 M4 / §6.3 hand-written index expectations aligned with kodex-fresh-core-tables.sql
+        // (#11670:456); PG17 runtime deparse confirmation has not been executed in this static unit.
         IndexContract(
-            binding = IndexBinding.ByName("idx_agents_roots_owner_env_cwd"),
+            binding = IndexBinding.ByName("idx_agents_roots_owner_updated"),
+            keySlots = listOf(
+                keySlot(1, "tenant_id", CollationKind.Default),
+                keySlot(2, "owner_user_id", CollationKind.Default),
+                keySlot(3, "updated_at", order = descNullsLastOrder),
+                keySlot(4, "agent_id", order = descNullsFirstOrder),
+            ),
+            predicate = exactPredicate("(parent_agent_id IS NULL)"),
+        ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_agents_roots_owner_unarchived_updated"),
+            keySlots = listOf(
+                keySlot(1, "tenant_id", CollationKind.Default),
+                keySlot(2, "owner_user_id", CollationKind.Default),
+                keySlot(3, "updated_at", order = descNullsLastOrder),
+                keySlot(4, "agent_id", order = descNullsFirstOrder),
+            ),
+            predicate = exactPredicate("((parent_agent_id IS NULL) AND (archived_at IS NULL))"),
+        ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_agents_roots_owner_env_cwd_updated"),
             keySlots = listOf(
                 keySlot(1, "tenant_id", CollationKind.Default),
                 keySlot(2, "owner_user_id", CollationKind.Default),
                 keySlot(3, "cwd_environment", CollationKind.Default),
                 keySlot(4, "cwd_path", CollationKind.Default),
+                keySlot(5, "updated_at", order = descNullsLastOrder),
+                keySlot(6, "agent_id", order = descNullsFirstOrder),
             ),
             predicate = exactPredicate("(parent_agent_id IS NULL)"),
         ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_agents_roots_owner_env_cwd_unarchived_updated"),
+            keySlots = listOf(
+                keySlot(1, "tenant_id", CollationKind.Default),
+                keySlot(2, "owner_user_id", CollationKind.Default),
+                keySlot(3, "cwd_environment", CollationKind.Default),
+                keySlot(4, "cwd_path", CollationKind.Default),
+                keySlot(5, "updated_at", order = descNullsLastOrder),
+                keySlot(6, "agent_id", order = descNullsFirstOrder),
+            ),
+            predicate = exactPredicate("((parent_agent_id IS NULL) AND (archived_at IS NULL))"),
+        ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_agents_subagent_await"),
+            keySlots = listOf(
+                keySlot(1, "parent_agent_id"),
+                keySlot(2, "agent_id"),
+            ),
+            predicate = exactPredicate("((parent_agent_id IS NOT NULL) AND (durable_phase = 'await_pending'::text))"),
+        ),
+        IndexContract(
+            binding = IndexBinding.ByName("idx_agents_subagent_history"),
+            keySlots = listOf(
+                keySlot(1, "parent_agent_id"),
+                keySlot(2, "activity_at", order = descNullsLastOrder),
+                keySlot(3, "agent_id", order = descNullsFirstOrder),
+            ),
+            predicate = exactPredicate("((parent_agent_id IS NOT NULL) AND (durable_phase <> 'await_pending'::text))"),
+        ),
     ),
-    retiredConstraints = setOf("agents_turn_barrier_check"),
+    retiredConstraints = setOf(
+        "agents_turn_barrier_check",
+        "agents_catalog_frontier_check",
+        "agents_turn_open_check",
+    ),
     retiredIndexes = setOf(
         "idx_agents_tenant",
         "idx_agents_roots_completion",
         "idx_agents_unclosed_turn",
+        "idx_agents_turn_open",
+        "idx_agents_owner_unarchived_updated",
+        "idx_agents_roots_owner_env_cwd",
     ),
-)
-
-private fun catalogOwnerRevisionContract(): TableStructureContract = TableStructureContract(
-    name = "catalog_owner_revision",
-    columns = setOf(
-        textCol("tenant_id", notNull = true),
-        textCol("owner_user_id", notNull = true),
-        nonTextCol("slot", "int2", notNull = true),
-        nonTextCol("revision", "xid8", notNull = true),
-    ),
-    constraints = listOf(
-        pkConstraint(
-            keySlots = listOf(
-                keySlot(1, "tenant_id", CollationKind.Default),
-                keySlot(2, "owner_user_id", CollationKind.Default),
-                keySlot(3, "slot"),
-            ),
-        ),
-        fkCascade(listOf("owner_user_id", "tenant_id"), "users", listOf("user_id", "tenant_id")),
-        builtinCheck(
-            name = "catalog_owner_revision_slot_check",
-            definition = exactCheck("CHECK (((slot >= 0) AND (slot <= 31)))"),
-        ),
-    ),
-    indexes = emptyList(),
 )
 
 private fun agentCommitsContract(): TableStructureContract = TableStructureContract(
@@ -614,38 +699,64 @@ private fun agentCompactReceiptsContract(): TableStructureContract = TableStruct
     indexes = emptyList(),
 )
 
-private fun subagentDirectoryContract(): TableStructureContract = TableStructureContract(
-    name = "subagent_directory",
-    optional = true,
+private fun agentAcpSessionCursorsContract(): TableStructureContract = TableStructureContract(
+    // Added in RL33 §7/§8: private per-agent ACP external session cursor table (K).
+    // Hand-written expectations aligned with kodex-fresh-core-tables.sql and rl33-up.sql;
+    // PG17 runtime deparse confirmation has not been executed in this static unit.
+    name = "agent_acp_session_cursors",
+    requiredConstraintCounts = mapOf("c" to 6, "p" to 1, "u" to 0, "f" to 1),
     columns = setOf(
         nonTextCol("agent_id", "int4", notNull = true),
-        nonTextCol("parent_agent_id", "int4", notNull = false),
-        nonTextCol("child_count", "int8", notNull = true, default = exactDefault("0")),
-        nonTextCol("activity_at", "timestamptz", notNull = false),
-        nonTextCol("awaiting", "bool", notNull = true, default = exactDefault("false")),
+        textCol("client_config_id", notNull = true),
+        textCol("cwd_environment", notNull = true),
+        textCol("cwd_path", notNull = true),
+        textCol("external_session_id", notNull = true),
+        nonTextCol("through_commit_index", "int8", notNull = true),
+        nonTextCol("through_part_index", "int4", notNull = true),
     ),
     constraints = listOf(
-        pkConstraint(keySlots = listOf(keySlot(1, "agent_id"))),
-        fkCascade(listOf("agent_id"), "agents", listOf("agent_id")),
-        // Unnamed CHECK in subagent-directory.sql:6; confirmed identical on PG17.12 across fresh and memberddl.
-        builtinCheck(name = null, definition = exactCheck("CHECK ((child_count >= 0))")),
-    ),
-    indexes = listOf(
-        IndexContract(
-            binding = IndexBinding.ByName("idx_subagent_waiting"),
-            keySlots = listOf(keySlot(1, "parent_agent_id"), keySlot(2, "agent_id")),
-            predicate = exactPredicate("awaiting"),
-        ),
-        IndexContract(
-            binding = IndexBinding.ByName("idx_subagent_history"),
+        pkConstraint(
+            name = "agent_acp_session_cursors_pkey",
+            backingName = "agent_acp_session_cursors_pkey",
             keySlots = listOf(
-                keySlot(1, "parent_agent_id"),
-                keySlot(2, "activity_at", order = descNullsLastOrder),
-                keySlot(3, "agent_id", order = descNullsFirstOrder),
+                keySlot(1, "agent_id").copy(
+                    requiredOption = 0,
+                    opclass = OpclassExpectation(requireExactInputType = true),
+                ),
             ),
-            predicate = exactPredicate("((NOT awaiting) AND (parent_agent_id IS NOT NULL))"),
+        ),
+        fkCascade(
+            columns = listOf("agent_id"),
+            referencedTable = "agents",
+            referencedColumns = listOf("agent_id"),
+            name = "agent_acp_session_cursors_agent_id_fkey",
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_agent_id_check",
+            definition = exactCheck("CHECK ((agent_id >= 0))"),
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_client_config_id_check",
+            definition = exactCheck("CHECK ((client_config_id ~ '[^[:space:]]'::text))"),
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_cwd_environment_check",
+            definition = exactCheck("CHECK ((cwd_environment ~ '[^[:space:]]'::text))"),
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_cwd_path_check",
+            definition = exactCheck("CHECK ((cwd_path ~ '[^[:space:]]'::text))"),
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_external_session_id_check",
+            definition = exactCheck("CHECK ((external_session_id ~ '[^[:space:]]'::text))"),
+        ),
+        builtinCheck(
+            name = "agent_acp_session_cursors_through_check",
+            definition = exactCheck("CHECK (((through_commit_index > 0) AND (through_part_index >= 0)))"),
         ),
     ),
+    indexes = emptyList(),
 )
 
 private fun acpClientConfigsContract(): TableStructureContract = TableStructureContract(
@@ -782,6 +893,8 @@ private fun schedulesContract(): TableStructureContract = TableStructureContract
         textCol("cron", notNull = false),
         textCol("zone_id", notNull = false),
         nonTextCol("fire_seq", "int8", notNull = true, default = exactDefault("0")),
+        // R5 §2.1 / U03 monotonic schedule projection version: bigint NOT NULL without column DEFAULT.
+        nonTextCol("version", "int8", notNull = true, default = ColumnDefaultExpectation.None),
     ),
     constraints = listOf(
         pkConstraint(keySlots = listOf(keySlot(1, "schedule_id"))),
@@ -805,6 +918,11 @@ private fun schedulesContract(): TableStructureContract = TableStructureContract
             definition = exactCheck(
                 "CHECK ((((trigger_kind = 'one_shot'::text) AND (trigger_at IS NOT NULL) AND isfinite(trigger_at) AND (cron IS NULL) AND (zone_id IS NULL)) OR ((trigger_kind = 'cron'::text) AND (trigger_at IS NULL) AND (cron IS NOT NULL) AND (zone_id IS NOT NULL))))",
             ),
+        ),
+        // R5 §2.1 / U03 positive schedule version constraint; PG17 runtime deparse unverified in this static unit.
+        builtinCheck(
+            name = "schedules_version_positive",
+            definition = exactCheck("CHECK ((version >= 1))"),
         ),
     ),
     indexes = listOf(

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.scheduler.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.scheduler.contract.DeadLetterRecord
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.Firing
 import io.github.stream29.kodex.scheduler.contract.JobDefinition
@@ -29,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration
@@ -44,63 +46,37 @@ internal class PostgresEngine(
     private val handlers: HandlerRegistry,
     private val onStorageHandoff: () -> Unit = {},
 ) : SchedulerEngine {
-    private val stateLock = Any()
     private val running = AtomicBoolean()
-    @Volatile private var draining = false
-    @Volatile private var activeWakeups: Channel<Unit>? = null
+    private val draining = AtomicBoolean()
     private val externalStatus = MutableStateFlow(SchedulerListenerStatus.Stopped)
     val listenerStatus: StateFlow<SchedulerListenerStatus>
         get() = externalStatus.asStateFlow()
-    internal val isRunning: Boolean
-        get() = running.get() && !draining
-
-    internal fun beginDrain() {
-        val wakeups = synchronized(stateLock) {
-            draining = true
-            activeWakeups
-        }
-        wakeups?.trySend(Unit)
-    }
 
     private fun handleStorageHandoff() {
-        beginDrain()
+        draining.set(true)
         runCatching { onStorageHandoff() }
     }
 
     override suspend fun run() {
-        synchronized(stateLock) {
-            if (draining) return
-            check(running.compareAndSet(false, true)) { "This scheduler is already running" }
-        }
+        check(running.compareAndSet(false, true)) { "This scheduler is already running" }
         try {
             coroutineScope {
                 Channel<Unit>(Channel.CONFLATED).useWakeups { wakeups ->
-                    val alreadyDraining = synchronized(stateLock) {
-                        if (draining) {
-                            true
-                        } else {
-                            activeWakeups = wakeups
-                            false
-                        }
-                    }
-                    if (alreadyDraining) return@useWakeups
                     val inFlight = AtomicInteger()
                     val listening = launch {
                         runExternalWakeups(externalWakeups) { wakeups.trySend(Unit) }
                     }
                     try {
                         var expiredFirst = true
-                        while (isActive && !draining) {
+                        while (isActive && !draining.get()) {
                             val available = options.capacity - inFlight.get()
                             val wait = try {
-                                if (draining) break
-                                val dead = transactions.write { JobStore(this).expireExhausted(ExpiredBatchSize) }
+                                val dead = expireExhaustedBatch()
                                 dead.forEach { report(SchedulerDiagnostic.DeadLettered(it)) }
-                                if (draining) break
                                 val claims = if (available == 0) {
                                     emptyList()
                                 } else {
-                                    transactions.write { JobStore(this).claim(available, expiredFirst, options.lease) }.also {
+                                    transactions.write { JobStore(this).scoped { claim(available, expiredFirst, options.lease) } }.also {
                                         expiredFirst = !expiredFirst
                                     }
                                 }
@@ -115,11 +91,10 @@ internal class PostgresEngine(
                                         }
                                     }
                                 }
-                                if (draining) break
                                 when {
                                     dead.size == ExpiredBatchSize -> Duration.ZERO
                                     options.capacity == inFlight.get() -> options.rescan
-                                    else -> transactions.write { JobStore(this).nextWakeIn() }
+                                    else -> transactions.read { JobStore(this).scoped { nextWakeIn() } }
                                         ?.takeIf { it > Duration.ZERO }?.coerceAtMost(options.rescan) ?: options.rescan
                                 }
                             } catch (cancelled: CancellationException) {
@@ -131,13 +106,9 @@ internal class PostgresEngine(
                                 logger.warn { "Could not scan or claim PostgreSQL scheduler jobs; will rescan." }
                                 options.rescan
                             }
-                            if (draining) break
                             if (wait > Duration.ZERO) withTimeoutOrNull(wait) { wakeups.receive() }
                         }
                     } finally {
-                        synchronized(stateLock) {
-                            if (activeWakeups === wakeups) activeWakeups = null
-                        }
                         withContext(NonCancellable) { listening.cancelAndJoin() }
                     }
                 }
@@ -147,8 +118,19 @@ internal class PostgresEngine(
         }
     }
 
+    private fun requiresDomainSettlement(kind: JobKind): Boolean =
+        kind == JobKind.ScheduleFire || handlers.domainSettler(kind) != null
+
     private suspend fun execute(claim: Claim) {
         val handler = handlers[claim.id.kind]
+        val settler = if (requiresDomainSettlement(claim.id.kind)) {
+            handlers.domainSettler(claim.id.kind) ?: run {
+                logger.error { missingDomainSettlerException(claim.id.kind, "execute").message }
+                return
+            }
+        } else {
+            null
+        }
         try {
             try {
                 if (handler == null) throw JobExecutionFailure("UNBOUND_JOB_KIND", permanent = true)
@@ -167,13 +149,22 @@ internal class PostgresEngine(
                     }
                 }
                 withContext(succeedHandoff) {
-                    transactions.write {
-                        try {
-                            JobStore(this).succeed(claim, fencedEffect, context::ensureActive)
-                        } catch (failure: JobExecutionFailure) {
-                            if (effectHandoff.get() || succeedHandoff.observed) throw StorageHandoff()
-                            throw failure
+                    try {
+                        if (settler != null) {
+                            settleDomainTransaction(
+                                settler = settler,
+                                request = JobSettlementRequest.Succeed(claim.id, claim.due),
+                                allowDefer = false,
+                                afterSettler = context::ensureActive,
+                            ) {
+                                JobStore(this).scoped { settleSucceedLocked(claim, fencedEffect, context::ensureActive) }
+                            }
+                        } else {
+                            transactions.write { JobStore(this).scoped { succeedDirect(claim, fencedEffect, context::ensureActive) } }
                         }
+                    } catch (failure: JobExecutionFailure) {
+                        if (effectHandoff.get() || succeedHandoff.observed) throw StorageHandoff()
+                        throw failure
                     }
                 }
             } catch (_: LeaseLost) {
@@ -184,7 +175,11 @@ internal class PostgresEngine(
                 handleStorageHandoff()
                 return
             } catch (failure: JobExecutionFailure) {
-                val record = transactions.write { JobStore(this).fail(claim, handler?.retry, failure) }
+                val record = if (settler != null) {
+                    failDomainManaged(claim, handler?.retry, failure, settler)
+                } else {
+                    transactions.write { JobStore(this).scoped { failDirect(claim, handler?.retry, failure) } }
+                }
                 if (record != null) report(SchedulerDiagnostic.DeadLettered(record))
             }
         } catch (cancelled: CancellationException) {
@@ -197,6 +192,116 @@ internal class PostgresEngine(
         }
     }
 
+    private suspend fun expireExhaustedBatch(): List<DeadLetterRecord> {
+        // Phase 1: bounded read-only candidate key discovery without holding job row locks.
+        val candidates = transactions.read { JobStore(this).scoped { findExpiredExhaustedCandidates(ExpiredBatchSize) } }
+        if (candidates.isEmpty()) return emptyList()
+        val directCandidates = ArrayList<ExpiredExhaustedCandidate>()
+        val domainCandidates = ArrayList<ExpiredExhaustedCandidate>()
+        for (candidate in candidates) {
+            if (requiresDomainSettlement(candidate.id.kind)) {
+                domainCandidates.add(candidate)
+            } else {
+                directCandidates.add(candidate)
+            }
+        }
+        val deadLetters = ArrayList<DeadLetterRecord>(candidates.size)
+        if (directCandidates.isNotEmpty()) {
+            deadLetters.addAll(
+                transactions.write { JobStore(this).scoped { expireExhaustedDirect(directCandidates) } },
+            )
+        }
+        var missingSettlerError: IllegalStateException? = null
+        for (candidate in domainCandidates) {
+            val settler = handlers.domainSettler(candidate.id.kind)
+            if (settler == null) {
+                if (missingSettlerError == null) {
+                    val failure = missingDomainSettlerException(candidate.id.kind, "expireExhausted")
+                    logger.error { failure.message }
+                    missingSettlerError = failure
+                }
+                continue
+            }
+            try {
+                val outcome = settleDomainTransaction(
+                    settler = settler,
+                    request = JobSettlementRequest.ExpireExhausted(
+                        id = candidate.id,
+                        due = candidate.due,
+                        attempt = candidate.attempt,
+                        maxAttempts = candidate.maxAttempts,
+                        errorCode = LeaseExpiredUnknownError,
+                    ),
+                    allowDefer = true,
+                ) {
+                    JobStore(this).scoped { settleExpiredExhaustedLocked(candidate) }
+                }
+                if (outcome is JobTransitionOutcome.DeadLettered) {
+                    deadLetters.add(outcome.record)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (handoff: StorageHandoff) {
+                handleStorageHandoff()
+                throw handoff
+            } catch (_: Exception) {
+                logger.warn {
+                    "Could not settle expired PostgreSQL scheduler job " +
+                        "kind=${candidate.id.kind.value} key=${candidate.id.key.value}; will retry on rescan."
+                }
+            }
+        }
+        if (missingSettlerError != null) {
+            deadLetters.forEach { report(SchedulerDiagnostic.DeadLettered(it)) }
+            throw missingSettlerError
+        }
+        return deadLetters
+    }
+
+    private suspend fun failDomainManaged(
+        claim: Claim,
+        retry: RetryPolicy?,
+        failure: JobExecutionFailure,
+        settler: PgJobDomainSettler,
+    ): DeadLetterRecord? {
+        // Phase 1: bounded read-only ownership check without acquiring scheduled_jobs row locks.
+        val candidate = transactions.read { JobStore(this).scoped { peekOwnedFailCandidate(claim) } } ?: return null
+        val outcome = settleDomainTransaction(
+            settler = settler,
+            request = JobSettlementRequest.Fail(
+                id = candidate.id,
+                due = candidate.due,
+                attempt = candidate.attempt,
+                maxAttempts = candidate.maxAttempts,
+                errorCode = failure.code,
+                permanent = failure.permanent,
+            ),
+            allowDefer = true,
+        ) {
+            JobStore(this).scoped { settleClaimFailureLocked(claim, retry, failure) }
+        }
+        return (outcome as? JobTransitionOutcome.DeadLettered)?.record
+    }
+
+    private suspend fun settleDomainTransaction(
+        settler: PgJobDomainSettler,
+        request: JobSettlementRequest,
+        allowDefer: Boolean,
+        afterSettler: () -> Unit = {},
+        action: JdbcTransaction.() -> JobTransitionOutcome,
+    ): JobTransitionOutcome? = transactions.write {
+        val transition = ScopedJobSettlementTransition(allowDefer = allowDefer) { action() }
+        val outcome = try {
+            val decision = with(settler) { settle(request, transition) }
+            transition.finish(decision)
+        } catch (failure: Throwable) {
+            transition.closeOnFailure()
+            throw failure
+        }
+        afterSettler()
+        outcome
+    }
+
     private suspend fun prepareWithHeartbeat(claim: Claim, handler: BoundHandler): PgEffect = supervisorScope {
         val claimHandoff = StorageHandoffObserver()
         val work = async(claimHandoff) { handler.prepare(claim) }
@@ -205,31 +310,20 @@ internal class PostgresEngine(
             while (isActive) {
                 delay(options.heartbeat)
                 val renewed = try {
-                    transactions.write { JobStore(this).renew(claim, options.lease) }
+                    transactions.write { JobStore(this).scoped { renew(claim, options.lease) } }
                 } catch (cancelled: CancellationException) {
                     if (claimHandoff.observed) handleStorageHandoff()
                     throw cancelled
                 } catch (_: StorageHandoff) {
-                    // Record fence cause BEFORE stopping local preparation so post-join never enters fail().
                     claimHandoff.markObserved()
                     handleStorageHandoff()
                     work.cancel(HeartbeatLost())
                     return@launch
                 } catch (_: Exception) {
-                    if (claimHandoff.observed) {
-                        handleStorageHandoff()
-                        work.cancel(HeartbeatLost())
-                        return@launch
-                    }
                     logger.warn { "Could not renew a PostgreSQL scheduler lease; abandoning local preparation." }
                     false
                 }
                 if (!renewed) {
-                    if (claimHandoff.observed) {
-                        handleStorageHandoff()
-                        work.cancel(HeartbeatLost())
-                        return@launch
-                    }
                     heartbeatLost.set(true)
                     work.cancel(HeartbeatLost())
                     return@launch
@@ -241,10 +335,7 @@ internal class PostgresEngine(
         } catch (failure: Exception) {
             Result.failure(failure)
         } finally {
-            withContext(NonCancellable) {
-                heartbeat.cancelAndJoin()
-                if (!work.isCompleted) work.cancelAndJoin()
-            }
+            withContext(NonCancellable) { heartbeat.cancelAndJoin() }
         }
         if (claimHandoff.observed || prepared.exceptionOrNull() is StorageHandoff) {
             handleStorageHandoff()
@@ -298,18 +389,6 @@ internal class PostgresEngine(
     }
 }
 
-/**
- * Signals a PostgreSQL [SchedulerEngine] to stop new scans and claims via a non-cancellation
- * wakeup so already-claimed in-flight jobs finish heartbeats, effects, and final lease checks.
- */
-public fun SchedulerEngine.beginDrain() {
-    (this as? PostgresEngine)?.beginDrain() ?: error("Not a PostgreSQL scheduler")
-}
-
-/** Returns whether this PostgreSQL [SchedulerEngine] has entered its active loop and is not draining. */
-public fun SchedulerEngine.isRunning(): Boolean =
-    (this as? PostgresEngine)?.isRunning == true
-
 private inline fun <T> Channel<Unit>.useWakeups(block: (Channel<Unit>) -> T): T =
     try {
         block(this)
@@ -319,6 +398,7 @@ private inline fun <T> Channel<Unit>.useWakeups(block: (Channel<Unit>) -> T): T 
 
 internal class HandlerRegistry : PgHandlers {
     private val handlers = mutableMapOf<JobKind, BoundHandler>()
+    private val settlers = mutableMapOf<JobKind, PgJobDomainSettler>()
 
     override fun <P : Any> bind(def: JobDefinition<P>, prepare: suspend (Firing<P>) -> PgEffect) {
         check(def.kind !in handlers) { "Duplicate scheduler job kind" }
@@ -343,8 +423,109 @@ internal class HandlerRegistry : PgHandlers {
         }
     }
 
+    override fun bindDomainSettler(kind: JobKind, settler: PgJobDomainSettler) {
+        check(kind !in settlers) { "Duplicate scheduler domain settler for job kind '${kind.value}'" }
+        settlers[kind] = settler
+    }
+
+    fun validate() {
+        if (JobKind.ScheduleFire in handlers && JobKind.ScheduleFire !in settlers) {
+            throw missingDomainSettlerException(JobKind.ScheduleFire, "postgresScheduler")
+        }
+    }
+
     operator fun get(kind: JobKind): BoundHandler? = handlers[kind]
+
+    fun domainSettler(kind: JobKind): PgJobDomainSettler? = settlers[kind]
 }
+
+internal class ScopedJobSettlementDecision(
+    val transition: ScopedJobSettlementTransition,
+    val outcome: JobTransitionOutcome?,
+) : JobSettlementDecision
+
+internal class ScopedJobSettlementTransition(
+    private val allowDefer: Boolean,
+    private val action: () -> JobTransitionOutcome,
+) : JobSettlementTransition {
+    private val ownerThread: Thread = Thread.currentThread()
+    private var open: Boolean = true
+    private var executed: Boolean = false
+    private var deferred: Boolean = false
+    private var executedOutcome: JobTransitionOutcome? = null
+    private var thrown: Throwable? = null
+    private var completedDecision: ScopedJobSettlementDecision? = null
+
+    private fun checkScope() {
+        check(Thread.currentThread() === ownerThread && open) {
+            "JobSettlementTransition is local to its JDBC transaction block."
+        }
+    }
+
+    override fun execute(): JobTransitionOutcome {
+        checkScope()
+        check(!executed) { "JobSettlementTransition.execute() may only be invoked once per transaction." }
+        check(!deferred) { "JobSettlementTransition.execute() cannot be called after defer()." }
+        executed = true
+        return try {
+            action().also { executedOutcome = it }
+        } catch (failure: Throwable) {
+            thrown = failure
+            throw failure
+        }
+    }
+
+    override fun complete(outcome: JobTransitionOutcome): JobSettlementDecision {
+        checkScope()
+        check(executed) { "JobSettlementTransition.complete() requires execute() to succeed first." }
+        check(thrown == null) { "JobSettlementTransition.complete() cannot be called after execute() failed." }
+        check(executedOutcome === outcome) {
+            "JobSettlementTransition.complete() must receive the exact JobTransitionOutcome returned by execute()."
+        }
+        val decision = ScopedJobSettlementDecision(this, outcome)
+        completedDecision = decision
+        return decision
+    }
+
+    override fun defer(): JobSettlementDecision {
+        checkScope()
+        check(allowDefer) { "JobSettlementTransition.defer() is not permitted for this settlement request." }
+        check(!executed) { "JobSettlementTransition.defer() cannot be called after execute()." }
+        deferred = true
+        val decision = ScopedJobSettlementDecision(this, outcome = null)
+        completedDecision = decision
+        return decision
+    }
+
+    fun finish(decision: JobSettlementDecision): JobTransitionOutcome? {
+        checkScope()
+        open = false
+        thrown?.let { throw it }
+        val scoped = decision as? ScopedJobSettlementDecision
+        check(scoped != null && scoped.transition === this && scoped === completedDecision) {
+            "PgJobDomainSettler returned an unrecognized or stale JobSettlementDecision."
+        }
+        if (executed) {
+            check(!deferred && scoped.outcome === executedOutcome) {
+                "PgJobDomainSettler must complete with the exact outcome produced by execute()."
+            }
+            return executedOutcome
+        }
+        check(deferred && scoped.outcome == null) {
+            "PgJobDomainSettler must call execute() + complete(outcome) or defer()."
+        }
+        return null
+    }
+
+    fun closeOnFailure() {
+        open = false
+    }
+}
+
+private fun missingDomainSettlerException(kind: JobKind, phase: String): IllegalStateException = IllegalStateException(
+    "No PgJobDomainSettler is registered for job kind '${kind.value}' during $phase; " +
+        "refusing to settle without canonical domain lock order and atomic projection update.",
+)
 
 internal class BoundHandler(val retry: RetryPolicy, val prepare: suspend (Claim) -> PgEffect)
 

@@ -9,6 +9,9 @@ import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceSubscribeRequest
+import io.github.stream29.kodex.app.sessioncatalog.contract.isValidWorkspaceCursor
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -38,9 +41,11 @@ import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -219,8 +224,21 @@ private class HttpGlobalBusiness(
         call(G.deleteEnvironmentShell, DeleteEnvironmentShellWireRequest.fromDomain(request))
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope?): EnvironmentShellCatalog =
         call(G.refreshEnvironmentShells, RefreshEnvironmentShellsRequest(environmentId = environmentId, scope = scope))
-    override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
-    override fun sessionCatalogInvalidations() = watch(G.sessionCatalogInvalidations)
+    override fun workspaceStateChanges(request: WorkspaceSubscribeRequest): Flow<WorkspaceFrame> {
+        request.cursor?.let { cursor ->
+            require(isValidWorkspaceCursor(cursor)) {
+                "G168 WorkspaceSubscribeRequest.cursor is invalid."
+            }
+        }
+        val singleAttempt = Mutex()
+        return flow {
+            check(singleAttempt.tryLock()) {
+                "G168 workspaceStateChanges Flow allows strictly one subscription round; " +
+                    "construct a new WorkspaceSubscribeRequest from the reducer's confirmed cursor to reconnect."
+            }
+            emitAll(http.snapshots(G.workspaceStateChanges, Unit, request))
+        }
+    }
     override suspend fun readCatalog(query: CatalogReadQuery) = call(G.readCatalog, query)
     override suspend fun readTabs(query: TabsQuery) = call(G.readTabs, query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)

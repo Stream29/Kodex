@@ -4,16 +4,13 @@ import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFilesRootKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogManualFolds
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogManualFolds
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
-import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentReads
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogManualFolds
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegistry
@@ -56,9 +53,6 @@ public expect fun createApplicationViewModel(
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     summaryStore: AgentSummaryStore,
-    sessionGroups: SessionGroupReads? = null,
-    schedules: SchedulesCatalogPort? = null,
-    subagents: SubagentReads? = null,
     turnErrors: Flow<AgentTurnError> = emptyFlow(),
     toastHost: FrontendToastHost? = null,
     environmentFilesPort: EnvironmentFilesPort? = null,

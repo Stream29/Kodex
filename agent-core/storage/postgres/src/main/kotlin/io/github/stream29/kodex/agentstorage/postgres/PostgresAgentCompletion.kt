@@ -42,7 +42,7 @@ private fun completionPayload(
 )
 
 internal fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
-    this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
+    this is CompactionPoint
 
 internal fun AgentCommit.isExecutionResult(): Boolean = isExecutionCompletion()
 

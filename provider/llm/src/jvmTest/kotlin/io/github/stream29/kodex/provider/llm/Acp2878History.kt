@@ -8,12 +8,17 @@ import io.github.stream29.kodex.utils.applypatch.Patch
 
 /** Synthetic PG33 shape. No native Responses receipt and no real tool execution. */
 internal suspend fun InMemoryKodexAgentStorage.appendAcp2878History() {
-    appendTestCommits(CompactionPoint.Pruned(listOf(testUserMessage("legacy"))))
-    val cwd = AgentCwd("test-env", ".")
+    appendTestCommits(
+        CompactionPoint(
+            retainedItems = emptyList(),
+            artifact = null,
+            active = listOf(testUserMessage("legacy")),
+            windowState = CompactionWindowState(v = 1),
+        ),
+    )
     val payload = "old ".repeat(256)
     repeat(512) { i ->
-        val input = appendTestCommits(testUserMessage("task-$i"))
-        appendTestCommits(Continuation.Acp("client", cwd, "session", input, emptySet()))
+        appendTestCommits(testUserMessage("task-$i"))
         appendTestCommits(
             StableSpawnTerminal(
                 "spawn-$i",

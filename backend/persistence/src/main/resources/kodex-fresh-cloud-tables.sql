@@ -1,12 +1,12 @@
--- Final-state PostgreSQL v33 fresh-initialization DDL: cloud extension/business tables,
+-- Final-state PostgreSQL 0.24.0 fresh-initialization DDL: cloud extension/business tables,
 -- terminal_ref_seq, and required singleton seed rows (cloud_backend_metadata, cloud_system_policy).
 --
--- Orchestration contract (#11550 / PostgresSchema.kt):
+-- Orchestration contract (#11550 / PostgresSchema.kt / R5 M4 / RL33):
 -- - Runs inside the fresh-initialization transaction under the trusted
 --   SET LOCAL search_path = <quoted_schema>, pg_catalog, pg_temp.
 -- - Runs AFTER backend identity (tenants, users), :agent-core-storage-postgres core tables
---   (agents, agent_commits, pending_events, pg_wakeup_outbox, catalog_owner_revision,
---   agent_frozen_outcomes, agent_compact_receipts), and :scheduler-postgres tables
+--   (agents, agent_commits, pending_events, pg_wakeup_outbox, agent_frozen_outcomes,
+--   agent_compact_receipts, agent_acp_session_cursors), and :scheduler-postgres tables
 --   (scheduler_ticket_seq, scheduled_jobs).
 -- - Runs BEFORE core/cloud functions, views, triggers, RLS policies, and PUBLIC REVOKE.
 -- - Contains no retired tables/columns/indexes, no DROP/RENAME/legacy ALTER TABLE,
@@ -48,6 +48,7 @@ CREATE TABLE schedules (
     cron TEXT,
     zone_id TEXT,
     fire_seq BIGINT NOT NULL DEFAULT 0 CONSTRAINT schedules_fire_seq_check CHECK (fire_seq >= 0),
+    version BIGINT NOT NULL CONSTRAINT schedules_version_positive CHECK (version >= 1),
     CONSTRAINT schedules_trigger_shape_check CHECK (
         (trigger_kind = 'one_shot' AND trigger_at IS NOT NULL AND pg_catalog.isfinite(trigger_at) AND cron IS NULL AND zone_id IS NULL)
         OR (trigger_kind = 'cron' AND trigger_at IS NULL AND cron IS NOT NULL AND zone_id IS NOT NULL)

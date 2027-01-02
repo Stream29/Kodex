@@ -5,10 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateFrame
 import io.github.stream29.kodex.rpc.models.AgentCommitsPage
 import io.github.stream29.kodex.rpc.models.AgentCommitsQuery
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -63,10 +62,25 @@ public interface AgentBusiness {
     /** Durable/live status and configuration projection (`A77`); compaction status stays on `A71` (`compactResult`). */
     public suspend fun statusSnapshot(query: AgentStatusSnapshotQuery = AgentStatusSnapshotQuery()): AgentStatusSnapshotProjection
 
-    /** The first three streams send a current snapshot before live changes. An equal head invalidates live ACP options. */
-    public fun observeHead(agentId: AgentId): Flow<TimelineHead>
-    public fun observeTurnState(agentId: AgentId): Flow<TurnState>
-    public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot>
+    /**
+     * Personal-only A52 atomic detail stream (`GET /api/agents/{agentId}/controls/changes`, §4.4).
+     *
+     * Upgrades legacy `ControlsSnapshot` to [AgentDetailFrame]: the first four fields (`controls`,
+     * `queueVersion`, `internalActiveOrReserved`, `retainedOrClaimed`) come from one indivisible
+     * store read, paired with an independent explicit three-state `acpOptionsRevision`
+     * (`Available(bridgeId, configRev)` / `Unbound` / `Unavailable`). Rejects zero-frame EOF and
+     * regressed `queueVersion` within an observation round.
+     */
+    public fun observeControlsSnapshot(agentId: AgentId): Flow<AgentDetailFrame>
+
+    /**
+     * Target-scoped A72 observation stream (`GET /api/agents/{agentId}/state/changes`, `AgentState`/S →
+     * `AgentAction.Observe`). Opens strictly with a target-matched [AgentStateFrame.Snapshot] before
+     * emitting incremental target `D`/`L` updates, proven target deletion, or (when independent
+     * `AgentAction.ListAgents` is authorized) `ChildrenChanged(parentAgentId)`. Never carries owner `H`
+     * or personal `ActiveSet`.
+     */
+    public fun observeAgentState(agentId: AgentId): Flow<AgentStateFrame>
 
     /**
      * One subscription attempt for a single flow. On a gap or transport loss, resume from
@@ -136,14 +150,11 @@ public interface AgentBusiness {
     public fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): Flow<RequestUserInputResponse>
 }
 
-/** Session lifecycle and catalog operations remain independent of the session kernel. */
+/** Session lifecycle operations remain independent of the session kernel. */
 public interface StatelessSessionBusiness {
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun forkAgent(agentId: AgentId): AgentId
     public suspend fun forkAgentHistory(agentId: AgentId, boundary: BusinessRequests.HistoryBoundary): AgentId
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
-
-    /** Existing G87 invalidation signal for group, page, task, and subagent catalog queries. */
-    public fun observeSessionCatalog(): Flow<Long>
 }

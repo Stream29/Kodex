@@ -1,9 +1,15 @@
 package io.github.stream29.kodex.provider.llm.deepseek
 
-import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
+
+private const val DeepSeekOpaqueNativeFallbackSummary: String =
+    "Your context window has been compacted. The preceding messages are selected excerpts from your conversation history.\n\n" +
+        "Earlier private checkpoint content cannot be replayed on this target."
 
 internal fun ResponseItem.ToolCall.checkDeepSeekCall(position: Int) {
     val supported = when (this) {
@@ -48,47 +54,68 @@ internal fun projectDeepSeekHistory(
     model: OpenAiModelId,
     boundaries: Set<Int> = emptySet(),
     retainedProgress: Boolean = false,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
+    checkpointPosition: HistoryPosition? = null,
 ): List<ResponseItem.HistoryItem> = buildList {
-    val writer = DeepSeekProjectionWriter(this, model)
+    val writer = DeepSeekProjectionWriter(this, model, agentId, revertClock, checkpointPosition)
     commits.forEachIndexed { index, commit ->
         if (index in boundaries) writer.closeSegment()
-        writer.append(commit, index, retainedProgress)
+        if (commit is CompactionPoint) {
+            if (index != 0) {
+                throw ReplayProjectionFailure(index, "CompactionPoint is only permitted as the sole top-level window checkpoint.")
+            }
+            writer.appendWindow(commit, fixedPosition = index)
+        } else {
+            writer.append(commit, index, retainedProgress)
+        }
     }
     writer.closeSegment()
 }
 
-/** Project a checkpoint-separated window; [boundaries] and [groups] index [active] only. */
+/** Project one strict top-level [ModelWindow] (at most one [CompactionPoint] + strict suffix). */
 internal fun projectDeepSeekHistory(
-    history: List<CompactionRetainedItem>,
-    artifact: CompactionPoint?,
-    active: List<AgentCommit>,
+    window: ModelWindow,
     model: OpenAiModelId,
     boundaries: Set<Int> = emptySet(),
-    groups: List<CompactionGroup> = emptyList(),
+    retainedProgress: Boolean = false,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
 ): List<ResponseItem.HistoryItem> {
-    require(artifact == null || (artifact !is CompactionPoint.Pruned && artifact !is CompactionPoint.Repaired)) {
-        "Checkpoint artifact must already be expanded."
+    val cpRow = window.checkpoint
+    val point = cpRow?.commit as? CompactionPoint
+    if (cpRow != null && point == null) {
+        throw ReplayProjectionFailure(0, "ModelWindow checkpoint must be a single CompactionPoint.")
     }
-    require(artifact == null || artifact.retainedItems.isEmpty()) {
-        "Checkpoint artifact must not carry retainedItems separately from history."
-    }
-    require(active.none { it is CompactionPoint }) {
-        "Active suffix cannot contain checkpoints."
-    }
-    var previousEnd = 0
-    for (group in groups) {
-        require(group.first >= previousEnd && group.end <= active.size)
-        previousEnd = group.end
+    var prev: HistoryPosition? = cpRow?.position
+    for ((index, row) in window.suffix.withIndex()) {
+        if (row.commit is CompactionPoint) {
+            throw ReplayProjectionFailure(index, "CompactionPoint is only permitted as the sole top-level window checkpoint.")
+        }
+        if (prev != null && row.position <= prev) {
+            throw ReplayProjectionFailure(index, "ModelWindow suffix parts must be strictly ordered after checkpoint.")
+        }
+        prev = row.position
     }
     return buildList {
-        val writer = DeepSeekProjectionWriter(this, model)
-        writer.appendExpanded(history, artifact, active, fixedPosition = null, boundaries = boundaries, groups = groups)
+        val writer = DeepSeekProjectionWriter(this, model, agentId, revertClock, cpRow?.position)
+        if (point != null) {
+            writer.appendWindow(point, fixedPosition = 0)
+        }
+        window.suffix.forEachIndexed { index, row ->
+            if (index in boundaries) writer.closeSegment()
+            writer.append(row.commit, index, retainedProgress)
+        }
+        writer.closeSegment()
     }
 }
 
 private class DeepSeekProjectionWriter(
     private val out: MutableList<ResponseItem.HistoryItem>,
     private val model: OpenAiModelId,
+    private val agentId: AgentId?,
+    private val revertClock: Long,
+    private val checkpointPosition: HistoryPosition?,
 ) {
     private val outputs = mutableListOf<ResponseItem.ToolCallOutput>()
     private val ids = mutableSetOf<String>()
@@ -109,47 +136,46 @@ private class DeepSeekProjectionWriter(
         leading = false
     }
 
-    fun appendExpanded(
-        history: List<CompactionRetainedItem>,
-        artifact: CompactionPoint?,
-        active: List<AgentCommit>,
-        fixedPosition: Int?,
-        boundaries: Set<Int>,
-        groups: List<CompactionGroup>,
-    ) {
+    fun appendWindow(point: CompactionPoint, fixedPosition: Int) {
         closeSegment()
-        for (item in history) appendRetained(item)
-        if (artifact != null) appendArtifact(artifact, fixedPosition ?: 0)
+        for (item in point.retainedItems) out.addAll(item.toDeepSeekHistoryItems())
+        point.artifact?.let(::appendArtifact)
         val generationStarts = mutableSetOf<Int>()
         val generationEnds = mutableSetOf<Int>()
-        for (group in groups) {
+        for (group in point.windowState.groups) {
             if (group.role == CompactionRole.Generation) {
                 generationStarts += group.first
                 generationEnds += group.end
             }
         }
-        active.forEachIndexed { index, commit ->
-            if (index in boundaries || index in generationEnds || (index in generationStarts && outputs.isNotEmpty())) {
+        point.active.forEachIndexed { index, commit ->
+            if (index in generationEnds || (index in generationStarts && outputs.isNotEmpty())) {
                 closeSegment()
             }
-            append(commit, fixedPosition ?: index, retainedProgress = false)
+            append(commit, fixedPosition, retainedProgress = false)
         }
         closeSegment()
     }
 
-    private fun appendRetained(item: CompactionRetainedItem) {
-        out.addAll(item.toDeepSeekHistoryItems())
-    }
-
-    private fun appendArtifact(artifact: CompactionPoint, position: Int) {
-        when (artifact) {
-            is CompactionPoint.Handoff -> error("Render Handoff with the current agent before projection")
-            is CompactionPoint.Native -> throw ReplayProjectionFailure(
-                position, "DeepSeek cannot read a native checkpoint.",
-            )
-            is CompactionPoint.Summary ->
-                out.addAll(artifact.copy(retainedItems = emptyList(), windowState = null).toResponseHistoryItems())
-            is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
+    private fun appendArtifact(artifact: CompactionPoint.Artifact) {
+        val summary = when (artifact) {
+            is CompactionPoint.Handoff -> {
+                val id = agentId ?: throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
+                CompactionPoint.Summary(artifact.render(id, revertClock))
+            }
+            is CompactionPoint.Native -> {
+                val pos = checkpointPosition
+                val text = if (pos != null && agentId != null) {
+                    CompactionPoint.Handoff(pos.commitIndex, pos.partIndex).render(agentId, revertClock)
+                } else {
+                    DeepSeekOpaqueNativeFallbackSummary
+                }
+                CompactionPoint.Summary(text)
+            }
+            is CompactionPoint.Summary -> artifact
+        }
+        if (summary.summary.isNotBlank()) {
+            out.addAll(CompactionPoint(emptyList(), summary, emptyList(), CompactionWindowState(v = 1)).toResponseHistoryItems())
         }
     }
 
@@ -206,18 +232,7 @@ private class DeepSeekProjectionWriter(
                     }
                 }
             }
-            is CompactionPoint -> {
-                val window = commit.expandWindow()
-                if (window.ambiguous) reject("Ambiguous legacy checkpoint boundaries.")
-                appendExpanded(
-                    window.history,
-                    window.artifact,
-                    window.active,
-                    fixedPosition = position,
-                    boundaries = emptySet(),
-                    groups = window.windowState?.groups.orEmpty(),
-                )
-            }
+            is CompactionPoint -> reject("Unexpected checkpoint inside active work.")
             else -> {
                 closeSegment()
                 when (commit) {
@@ -237,14 +252,18 @@ private class DeepSeekProjectionWriter(
 }
 
 /** A suffix can start inside a segment. Its cost is additive and needs no pairing/boundary checks. */
-internal fun estimateDeepSeekSuffix(prepared: List<AgentCommit>): Long {
+internal fun estimateDeepSeekSuffix(
+    prepared: List<AgentCommit>,
+    agentId: AgentId? = null,
+    revertClock: Long = 0L,
+): Long {
     var total = 0L
     for (commit in prepared) {
         if (commit.commitType !in CommitType.IndexCommitTypes && commit.commitType !in CommitType.WorkCommitTypes ||
             commit is Resume
         ) continue
         val cost = when (commit) {
-            is CompactionPoint -> estimateDeepSeekCheckpoint(commit)
+            is CompactionPoint -> estimateDeepSeekCheckpoint(commit, agentId, revertClock)
             is StableReasoning -> estimateHistoryItemsTokens(listOfNotNull(commit.plaintext()))
             is IndexEvent.NoSteer.SubagentCreated -> estimateHistoryItemsTokens(listOf(commit.userEvent()))
             is StableAgentMessage -> estimateHistoryItemsTokens(
@@ -276,27 +295,30 @@ private fun CompactionRetainedItem.toDeepSeekHistoryItems(): List<ResponseItem.H
         -> toCompactionRetainedResponseHistoryItems()
     }
 
-private fun estimateDeepSeekCheckpoint(point: CompactionPoint): Long {
-    val window = point.expandWindow()
-    if (window.ambiguous) {
-        throw ReplayProjectionFailure(0, "Ambiguous legacy checkpoint boundaries.")
-    }
+private fun estimateDeepSeekCheckpoint(point: CompactionPoint, agentId: AgentId?, revertClock: Long): Long {
     var total = 0L
     fun addCost(cost: Long) {
         total = if (cost > Long.MAX_VALUE - total) Long.MAX_VALUE else total + cost
     }
-    for (item in window.history) {
+    for (item in point.retainedItems) {
         addCost(estimateHistoryItemsTokens(item.toDeepSeekHistoryItems()))
     }
-    when (val boundary = window.artifact) {
+    val state = CompactionWindowState(v = 1)
+    when (val boundary = point.artifact) {
         is CompactionPoint.Native -> addCost(
-            estimateHistoryItemsTokens(listOf(ResponseItem.Compaction(id = boundary.id, encryptedContent = boundary.encryptedContent))),
+            estimateHistoryItemsTokens(
+                CompactionPoint(emptyList(), CompactionPoint.Summary(DeepSeekOpaqueNativeFallbackSummary), emptyList(), state).toResponseHistoryItems(),
+            ),
         )
-        is CompactionPoint.Summary, is CompactionPoint.Handoff ->
-            addCost(estimateHistoryItemsTokens(boundary.toResponseHistoryItems()))
-        is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
+        is CompactionPoint.Summary -> if (boundary.summary.isNotBlank()) {
+            addCost(estimateHistoryItemsTokens(CompactionPoint(emptyList(), boundary, emptyList(), state).toResponseHistoryItems()))
+        }
+        is CompactionPoint.Handoff -> if (agentId != null) {
+            val rendered = CompactionPoint.Summary(boundary.render(agentId, revertClock))
+            addCost(estimateHistoryItemsTokens(CompactionPoint(emptyList(), rendered, emptyList(), state).toResponseHistoryItems()))
+        }
         null -> Unit
     }
-    addCost(estimateDeepSeekSuffix(window.active))
+    addCost(estimateDeepSeekSuffix(point.active, agentId, revertClock))
     return total
 }

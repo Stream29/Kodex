@@ -120,10 +120,10 @@ internal class XaOracleModel {
                 if (item is IndexEvent || item is WorkCommit || item is AssistantMessage || item is CompactionPoint) replay += item
                 when (item) {
                     is Snapshot.PendingTools -> pending = item.items
-                    is Continuation -> cursor = item.takeUnless { it is Continuation.Invalid || it is Continuation.Responses }
+                    is Continuation -> cursor = item as? Continuation.Gemini
                     is IndexEvent.Steer, is Work.Event -> phase = AgentState.UserMessage
                     is AssistantMessage.Commentary, is StableReasoning -> phase = AgentState.AssistantCommentary
-                    is AssistantMessage.Final, is CompactionPoint.Native, is CompactionPoint.Summary -> phase = AgentState.Completed.Success
+                    is AssistantMessage.Final -> phase = AgentState.Completed.Success
                     is AgentCommit.CompletedTool -> phase = AgentState.ToolCompleted
                     else -> Unit
                 }
@@ -151,9 +151,9 @@ internal fun generateXaTrace(random: Random): List<XaAction> = buildList {
             1 -> listOf(testAssistantMessage("answer $step"))
             2 -> listOf(AssistantMessage.Commentary(listOf(ContentItem.OutputText("part $step"))))
             3 -> listOf(StableRetry(1, "retry"))
-            4 -> listOf(Continuation.Acp("client", CwdA, "session", 1L))
-            5 -> listOf(Continuation.Invalid("switch_llm", 1L))
-            6 -> listOf(CompactionPoint.Summary("window $step"), Resume())
+            4 -> listOf(Continuation.Gemini("interaction-$step", "scope-$step", "digest-$step"))
+            5 -> listOf(Continuation.Invalid("switch_llm"))
+            6 -> listOf(testCompactionPoint(CompactionPoint.Summary("window $step")), Resume())
             7 -> listOf(Completed.Failure("failed", TurnAbortReason.Cancelled))
             8 -> listOf(IndexEvent.NoSteer.ProgressNote("note $step"))
             9 -> listOf(Work.Event.AwaitTimedOut())

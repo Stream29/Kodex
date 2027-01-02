@@ -19,9 +19,13 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
 import io.github.stream29.kodex.frontend.component.history.viewmodel.HistoryProjectionPort
 import io.github.stream29.kodex.frontend.rpc.cache.ContextAxisCachePort
 import io.github.stream29.kodex.frontend.rpc.cache.HistorySummaryCachePort
+import io.github.stream29.kodex.frontend.rpc.projection.PersonalAcpOptionsState
+import io.github.stream29.kodex.frontend.rpc.projection.WorkspaceAgentRecord
+import io.github.stream29.kodex.frontend.rpc.projection.WorkspaceProjectionState
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -121,6 +125,16 @@ internal class RpcSessionBinding private constructor(
         }
     }
     val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
+    internal val detailFrame: StateFlow<AgentDetailFrame?> = core.detailFrame
+    internal val acpOptionsState: StateFlow<PersonalAcpOptionsState> = core.acpOptionsState
+    internal val unifiedAgentRecord: StateFlow<WorkspaceAgentRecord?> = core.unifiedAgentRecord
+    internal val displayRunning: StateFlow<Boolean> = core.displayRunning
+    internal val isInternallyBusy: Boolean get() = core.isInternallyBusy
+    internal fun setForeground(foreground: Boolean) = core.setForeground(foreground)
+    internal fun attachWorkspaceProjection(source: StateFlow<WorkspaceProjectionState>?) =
+        core.attachWorkspaceProjection(source)
+    internal fun attachUnifiedProjection(source: StateFlow<WorkspaceAgentRecord?>?) =
+        core.attachUnifiedProjection(source)
 
     internal val isActive: Boolean get() = owner.isActive
     fun ensureActive(): Unit = owner.ensureActive()
@@ -193,6 +207,9 @@ internal class RpcSessionBinding private constructor(
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
             historyCache: HistorySummaryCachePort? = null,
             contextAxisCache: ContextAxisCachePort? = null,
+            workspaceProjection: StateFlow<WorkspaceProjectionState>? = null,
+            unifiedProjection: StateFlow<WorkspaceAgentRecord?>? = null,
+            initialForeground: Boolean = true,
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)
@@ -207,6 +224,9 @@ internal class RpcSessionBinding private constructor(
                 notifications = reconnectNotifications,
                 historyCache = historyCache,
                 contextAxisCache = contextAxisCache,
+                workspaceProjection = workspaceProjection,
+                unifiedProjection = unifiedProjection,
+                initialForeground = initialForeground,
             )
             val core = httpBinding.core
             val terminals = MutableStateFlow(TerminalSnapshot())

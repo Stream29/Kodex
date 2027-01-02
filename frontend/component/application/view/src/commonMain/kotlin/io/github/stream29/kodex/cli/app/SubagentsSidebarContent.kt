@@ -11,6 +11,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.structuralEqualityPolicy
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentRow
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentsObservationMode
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentsSidebarState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentsSidebarViewModel
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.pageControls
@@ -19,6 +20,7 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.LocalAgentSummaryR
 import io.github.stream29.kodex.frontend.component.widgets.ui.formatCopiedAgentId
 import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 
@@ -34,15 +36,24 @@ public actual fun SubagentsSidebarContent(
         viewModel.setVisible(true)
         onDispose { viewModel.setVisible(false) }
     }
-    val state by viewModel.state.collectAsState()
-    val target by viewModel.queryState.collectAsState()
-    val environments by viewModel.environments.collectAsState(initial = emptyList())
+    val (state, target) = remember(viewModel) {
+        combine(viewModel.state, viewModel.queryState) { currentState, currentTarget ->
+            currentState to currentTarget
+        }
+    }.collectAsState(initial = viewModel.state.value to viewModel.queryState.value).value
     val reader = LocalAgentSummaryReader.current
     val ready = state as? SubagentsSidebarState.Ready
-    val rows by remember(ready, reader) {
+    val workspace = (reader as? ApplicationWorkspaceSnapshot)
+        ?.takeIf { it.viewModel.subagentsSidebar === viewModel }
+    val environmentsState = if (workspace != null && ready?.mode != SubagentsObservationMode.Manager) {
+        workspace.environmentsState
+    } else {
+        viewModel.environments.collectAsState(initial = emptyList())
+    }
+    val rows by remember(ready, target, reader, environmentsState) {
         derivedStateOf(structuralEqualityPolicy<List<SubagentRow>>()) {
             if (ready == null) emptyList()
-            else projectSubagentRows(ready, target, environments, reader::readSummary)
+            else projectSubagentRows(ready, target, environmentsState.value, reader::readSummary)
         }
     }
     val controls = ready?.pageControls(target)

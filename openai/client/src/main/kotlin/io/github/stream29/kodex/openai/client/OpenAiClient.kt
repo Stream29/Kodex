@@ -776,10 +776,7 @@ public class OpenAiClient internal constructor(
         var finalFailure: Throwable? = null
         try {
             return retryOpenAiStreamingTransportWithBudget(
-                retry = config.retry.copy(maxRetries = minOf(
-                    config.remoteCompactionMaxRetries,
-                    if (purpose == RemoteCompactionPurpose.Manual) 1 else 0,
-                )),
+                retry = config.retry.copy(maxRetries = 0),
             ) { budget ->
                 budget.text = diagnosticText
                 val attempt = CompactionAttempt(purpose, prepared, clock.markNow())
@@ -1800,6 +1797,7 @@ internal fun Throwable.isRetryableOpenAiException(
     if (cause is CancellationException) return false
     if (cause is OpenAiModerationBlockedException) return false
     if (cause is OpenAiWebSocketUnknownOutcomeException) return false
+    if (cause is OpenAiWebSocketFallbackException) return false
     if (findResponseEncodingException() != null) return false
     if (cause is OpenAiRemoteCompactionV2StreamFailureException && !cause.allowTransportRetryFallback &&
         (cause.failureDiagnostic?.termination != OpenAiFailureTermination.ResponseFailed ||

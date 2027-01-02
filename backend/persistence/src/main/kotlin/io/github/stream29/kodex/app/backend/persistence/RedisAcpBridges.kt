@@ -2,20 +2,26 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpConfigProjection
+import io.github.stream29.kodex.acp.backend.AcpVersionedConfigProjection
 import io.github.stream29.kodex.acp.backend.AcpLocalCallClient
 import io.github.stream29.kodex.acp.backend.AcpProcessRetirement
 import io.github.stream29.kodex.acp.backend.AcpProjectionWrite
 import io.github.stream29.kodex.acp.backend.RemoteAcpBridgeTransport
 import io.github.stream29.kodex.acp.backend.projectionHash
 import io.github.stream29.kodex.acp.backend.AcpLaunchKey
+import io.github.stream29.kodex.acp.contract.AcpCallPin
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
-import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
+import io.github.stream29.kodex.acp.contract.acpCompactWriteStepSha256
+import io.github.stream29.kodex.acp.contract.acpConfigWriteStepSha256
 import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
 import io.github.stream29.kodex.agentruntime.contract.AcpTurn
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ParkedStopLeasePrefix
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnExecutionKeyPrefix
 import io.github.stream29.kodex.auth.AgentCliCredentialRegistry
 import io.github.stream29.kodex.env.protocol.AcpCallBinding
 import io.github.stream29.kodex.env.protocol.AcpCallIdentity
@@ -38,6 +44,7 @@ import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalProbeTimeoutMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalStagePayloadBytes
 import io.github.stream29.kodex.env.protocol.encodeAcpRawChunks
+import io.github.stream29.kodex.environment.host.AcpFormalWriteAdmission
 import io.github.stream29.kodex.environment.host.CommandClaim
 import io.github.stream29.kodex.environment.host.CommandPeek
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
@@ -57,10 +64,12 @@ import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
 import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentSkipListMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -69,6 +78,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -106,6 +116,11 @@ private const val CtrlRecheckIntervalMillis: Long = 500L
 private const val CtrlDrainBatchLimit: Int = 64
 private const val CtrlMaxConcurrentStageChunks: Int = 32
 private const val RemoteStageIdleTimeoutNanos: Long = 30_000_000_000L
+private const val MaxRetiredBridgeIdsPerObserver: Int = 256
+private const val VersionedProjectionStaleOwnerMarker: String = "stale_owner"
+
+private fun acpSha256Hex(bytes: ByteArray): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
 @Serializable
 internal data class AcpCtrlEnvelope(
@@ -182,12 +197,17 @@ internal sealed interface AcpCtrlRequest {
     data class AuthorizePrompt(
         val binding: AcpCallBinding,
         val stageId: String,
-        val commit: AcpPromptCommit,
+        val step: AcpWriteStep,
         val writeTimeoutMs: Long,
-        val isCompact: Boolean,
     ) : AcpCtrlRequest {
+        init {
+            require(stageId.isNotBlank())
+            require(step.kind != AcpWriteKind.Configure && step.matchesPurpose(binding.call.pin))
+            require(writeTimeoutMs in 1L..MaxAcpLocalOperationTimeoutMillis)
+        }
+
         override fun toString(): String =
-            "AuthorizePrompt(binding=$binding, stageId=$stageId, commitIndex=${commit.commitIndex}, compact=$isCompact)"
+            "AuthorizePrompt(binding=$binding, stageId=$stageId, step=${step.index}, kind=${step.kind})"
     }
 
     @Serializable
@@ -210,9 +230,17 @@ internal sealed interface AcpCtrlRequest {
         val opId: String,
         val configId: String,
         val value: String,
+        val step: AcpWriteStep,
         val timeoutMs: Long,
     ) : AcpCtrlRequest {
-        override fun toString(): String = "WriteConfig(binding=$binding, opId=$opId, configId=$configId)"
+        init {
+            require(opId.isNotBlank() && configId.isNotBlank())
+            require(step.kind == AcpWriteKind.Configure && step.matchesPurpose(binding.call.pin))
+            require(timeoutMs in 1L..MaxAcpLocalOperationTimeoutMillis)
+        }
+
+        override fun toString(): String =
+            "WriteConfig(binding=$binding, opId=$opId, configId=$configId, step=${step.index})"
     }
 
     @Serializable
@@ -316,10 +344,24 @@ public class RedisAcpBridges(
     namespace: String,
     private val replicaId: String,
     private val backendUrlProvider: () -> String = { "" },
-    turnKeyPrefix: String = "kodex:turn",
+    turnKeyPrefix: String = DefaultTurnExecutionKeyPrefix,
 ) : RemoteAcpBridgeTransport {
     private val prefix = "${namespace.trimEnd(':')}:acp"
-    @Volatile private var turns = turnKeyPrefix.trimEnd(':')
+    @Volatile private var turns = normalizeTurnKeyPrefix(turnKeyPrefix)
+
+    private fun normalizeTurnKeyPrefix(raw: String): String {
+        val normalized = raw.trimEnd(':')
+        require(normalized == DefaultTurnExecutionKeyPrefix) {
+            "v0.24.0 Redis ACP bridge turnKeyPrefix is fixed to '$DefaultTurnExecutionKeyPrefix' " +
+                "(refusing legacy or custom prefix '$normalized')."
+        }
+        require(
+            normalized != prefix &&
+                !normalized.startsWith("$prefix:") &&
+                !prefix.startsWith("$normalized:"),
+        ) { "Redis ACP prefix ('$prefix') and turnKeyPrefix ('$normalized') must not overlap." }
+        return normalized
+    }
     private val listening = AtomicBoolean()
     private val eventStreams = RedisAcpEventStream(redis, bus, prefix, AcpStreamCreditWindowChunks)
     private val sameReplicaEventStreams =
@@ -395,8 +437,7 @@ public class RedisAcpBridges(
 
     /** Install before accepting sockets so retirement wakeups, cross-replica controls, and Terminated receipts converge. */
     public fun bind(turnKeyPrefix: String) {
-        require(turnKeyPrefix.trimEnd(':').isNotBlank())
-        turns = turnKeyPrefix.trimEnd(':')
+        turns = normalizeTurnKeyPrefix(turnKeyPrefix)
         if (!listening.compareAndSet(false, true)) return
         channel().onAcpTerminated = { env, generation, bridgeId ->
             scope.launch { cleanup(bridgeId) { settleTermination(env, generation, bridgeId) } }
@@ -482,13 +523,19 @@ public class RedisAcpBridges(
         }
     }
 
-    private suspend fun claimCtrlPayload(reqId: String): String? =
-        redis.connectStrings().evalLuaScript<String, String, String>(
+    private data class ClaimedCtrlPayload(val payload: String, val remainingTtlMs: Long)
+
+    private suspend fun claimCtrlPayload(reqId: String): ClaimedCtrlPayload? {
+        val parts = redis.connectStrings().evalLuaScript<String, String, List<String>>(
             claimCtrlRequest,
-            ScriptOutputType.VALUE,
+            ScriptOutputType.MULTI,
             arrayOf(ctrlRequestKey(replicaId, reqId), ctrlQueueKey(replicaId), ctrlPriorityQueueKey(replicaId)),
             arrayOf(reqId),
-        )
+        ) ?: return null
+        val payload = parts.getOrNull(0)?.takeIf { it.isNotEmpty() } ?: return null
+        val remainingTtlMs = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+        return ClaimedCtrlPayload(payload, remainingTtlMs)
+    }
 
     private suspend fun writeCtrlReply(callerReplicaId: String, reqId: String, reply: AcpCtrlReply) {
         val encoded = Json.encodeToString(AcpCtrlReply.serializer(), reply)
@@ -501,7 +548,7 @@ public class RedisAcpBridges(
     }
 
     private suspend fun handleCtrlMessage(reqId: String) {
-        val raw = try {
+        val claimed = try {
             claimCtrlPayload(reqId) ?: return
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
@@ -509,13 +556,13 @@ public class RedisAcpBridges(
             return
         }
         val envelope = try {
-            Json.decodeFromString(AcpCtrlEnvelope.serializer(), raw)
+            Json.decodeFromString(AcpCtrlEnvelope.serializer(), claimed.payload)
         } catch (failure: Exception) {
             logger.warn { "Dropping malformed ACP control request '$reqId': ${failure::class.simpleName}" }
             return
         }
         val reply = try {
-            dispatchCtrlEnvelope(envelope)
+            dispatchCtrlEnvelope(envelope, claimed.remainingTtlMs)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -542,7 +589,7 @@ public class RedisAcpBridges(
         is AcpCtrlRequest.PublishProjection -> AcpCtrlReply.PublishResult(false)
     }
 
-    private suspend fun dispatchCtrlEnvelope(envelope: AcpCtrlEnvelope): AcpCtrlReply {
+    private suspend fun dispatchCtrlEnvelope(envelope: AcpCtrlEnvelope, remainingQueueTtlMs: Long): AcpCtrlReply {
         val expected = envelope.expectedOwner
         if (expected.replicaId != replicaId) {
             return ownerMismatchReply(envelope.request, disconnected = true)
@@ -558,10 +605,11 @@ public class RedisAcpBridges(
             }
             is AcpCtrlRequest.Release -> {
                 remoteStageDeadlines.keys.removeIf { it.callId == req.call.callId }
+                sealCallLedger(req.call, req.attachmentGeneration)
                 channel().releaseAcpLocal(live, req.call, req.attachmentGeneration, req.retireAfterUse)
                 if (req.retireAfterUse) {
                     withContext(NonCancellable) {
-                        captureProcess(req.call.agentId)?.action?.retire()
+                        retireMatchingBridge(req.call)
                     }
                 }
                 AcpCtrlReply.Ack
@@ -614,8 +662,16 @@ public class RedisAcpBridges(
             is AcpCtrlRequest.StageChunk -> ctrlStagePermits.withPermit {
                 val caller = envelope.caller ?: return@withPermit AcpCtrlReply.StageResult(AcpLocalStageOutcome.Stale(req.stageId))
                 if (!expected.permits(caller)) return@withPermit AcpCtrlReply.StageResult(AcpLocalStageOutcome.Stale(req.stageId))
+                if (req.binding.call.pin.compactCommandId != null) {
+                    remoteStageDeadlines.remove(RemoteStageKey(req.binding.call.callId, req.stageId))
+                    return@withPermit AcpCtrlReply.StageResult(
+                        AcpLocalStageOutcome.Rejected(
+                            req.stageId, "purpose_mismatch", "Native /compact call must not stage prompt parts.", retryable = false,
+                        ),
+                    )
+                }
                 val authorized = withContext(userContextElement(caller)) {
-                    callLedgerOp("check_send", expected, req.binding, req.binding.call, allowCancelling = false) == "ok"
+                    isStageAllowedOnRedis(expected, req.binding)
                 }
                 if (!authorized) {
                     remoteStageDeadlines.remove(RemoteStageKey(req.binding.call.callId, req.stageId))
@@ -643,15 +699,16 @@ public class RedisAcpBridges(
             is AcpCtrlRequest.AuthorizePrompt -> {
                 val caller = envelope.caller ?: return AcpCtrlReply.AuthorizeResult(false, "unauthorized")
                 if (!expected.permits(caller)) return AcpCtrlReply.AuthorizeResult(false, "unauthorized")
+                val effectiveTimeoutMs = minOf(req.writeTimeoutMs, remainingQueueTtlMs)
+                if (effectiveTimeoutMs <= 0L) return AcpCtrlReply.AuthorizeResult(false, "timeout")
                 val ok = withContext(userContextElement(caller)) {
                     authorizePromptOnOwner(
                         owner = expected,
                         live = live,
                         binding = req.binding,
                         stageId = req.stageId,
-                        commit = req.commit,
-                        writeTimeoutMs = req.writeTimeoutMs,
-                        isCompact = req.isCompact,
+                        step = req.step,
+                        writeTimeoutMs = effectiveTimeoutMs,
                         sameReplica = false,
                     )
                 }
@@ -675,6 +732,12 @@ public class RedisAcpBridges(
             is AcpCtrlRequest.WriteConfig -> {
                 val caller = envelope.caller ?: return AcpCtrlReply.ConfigResult(AcpLocalConfigOutcome.Stale)
                 if (!expected.permits(caller)) return AcpCtrlReply.ConfigResult(AcpLocalConfigOutcome.Stale)
+                val effectiveTimeoutMs = minOf(req.timeoutMs, remainingQueueTtlMs)
+                if (effectiveTimeoutMs <= 0L) {
+                    return AcpCtrlReply.ConfigResult(
+                        AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired in relay queue.", retryable = false),
+                    )
+                }
                 val outcome = withContext(userContextElement(caller)) {
                     writeConfigOnOwner(
                         owner = expected,
@@ -683,7 +746,8 @@ public class RedisAcpBridges(
                         opId = req.opId,
                         configId = req.configId,
                         value = req.value,
-                        timeoutMs = req.timeoutMs,
+                        step = req.step,
+                        timeoutMs = effectiveTimeoutMs,
                     )
                 }
                 AcpCtrlReply.ConfigResult(outcome)
@@ -733,12 +797,14 @@ public class RedisAcpBridges(
         request: AcpCtrlRequest,
         timeoutMs: Long,
         caller: UserContext? = currentUserOrNull(),
+        requestTtlMs: Long = timeoutMs,
     ): CtrlForwardResult {
         val targetReplica = expectedOwner.replicaId
         if (targetReplica.isBlank() || ':' in targetReplica) {
             return CtrlForwardResult.Failed("Invalid WS owner replica ID.", claimed = false)
         }
         val boundedTimeout = timeoutMs.coerceAtLeast(1L)
+        val boundedRequestTtl = requestTtlMs.coerceIn(1L, boundedTimeout)
         val reqId = UUID.randomUUID().toString()
         val envelope = AcpCtrlEnvelope(reqId, envId, expectedOwner, replicaId, caller, request)
         val encoded = Json.encodeToString(AcpCtrlEnvelope.serializer(), envelope)
@@ -775,7 +841,7 @@ public class RedisAcpBridges(
                     Json.encodeToString(expectedOwner),
                     reqId,
                     encoded,
-                    boundedTimeout.toString(),
+                    boundedRequestTtl.toString(),
                     ctrlInboxChannel(targetReplica),
                     queueTtl.toString(),
                 ),
@@ -940,13 +1006,18 @@ public class RedisAcpBridges(
         }
         val pendingKey = "$prefix:call:${pin.call.agentId.value}"
         val values = redis.connectStrings().async()
-            .hmget(pendingKey, "command", "lease", "caller")
+            .hmget(pendingKey, "command", "lease", "caller", "pin", "call")
             .awaitRedisCancellable()
             .orEmpty()
         val storedCommand = values.getOrNull(0)?.takeIf { it.hasValue() }?.value
         val storedLease = values.getOrNull(1)?.takeIf { it.hasValue() }?.value
         val storedCaller = values.getOrNull(2)?.takeIf { it.hasValue() }?.value
-        if (storedCommand != key || storedLease != Json.encodeToString(owner) || storedCaller == null) {
+        val storedPin = values.getOrNull(3)?.takeIf { it.hasValue() }?.value
+        val storedCall = values.getOrNull(4)?.takeIf { it.hasValue() }?.value
+        val expectedCall = Json.encodeToString(AcpCallIdentity.serializer(), pin.call)
+        if (storedCommand != key || storedLease != Json.encodeToString(owner) ||
+            storedCaller == null || storedPin != payload || storedCall != expectedCall
+        ) {
             return unknown
         }
         val caller = try {
@@ -995,8 +1066,9 @@ public class RedisAcpBridges(
                 activeLocalRelays.remove(callId, entry)
                 continue
             }
-            val stillValid = callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = true) == "ok"
+            val stillValid = checkMonitorOnRedis(owner, binding)
             if (!stillValid) {
+                sealCallLedger(binding.call, binding.attachmentGeneration)
                 channel().releaseAcpLocal(live, binding.call, binding.attachmentGeneration, retireAfterUse = true)
                 job.cancel()
                 activeLocalRelays.remove(callId, entry)
@@ -1017,7 +1089,9 @@ public class RedisAcpBridges(
             return false
         }
         if (pin.call.turnLeaseId != expiredTurnLeaseId) return false
-        return clearSettledCallInternal(pin.call)
+        sealCallLedger(pin.call, pin.expected?.attachmentGeneration)
+        isolateOriginalAttachment(pin.call, pin.expected?.attachmentGeneration)
+        return clearSettledCallInternal(pin.call, requireTurnClosed = true)
     }
 
     /**
@@ -1142,13 +1216,42 @@ public class RedisAcpBridges(
         return job
     }
 
+    private suspend fun matchingRawBridgeOwner(call: AcpCallIdentity): String? {
+        val raw = rawOwner(call.agentId) ?: return null
+        return matchingBridgeOwnerRaw(raw, call)
+    }
+
+    private suspend fun verifyTurnMatchesPinOnRedis(call: AcpCallIdentity): Boolean {
+        if (call.turnLeaseId.startsWith(ParkedStopLeasePrefix)) return false
+        val agent = call.agentId.value.toString()
+        return redis.connectStrings().evalLuaScript<String, String, String>(
+            verifyTurnPinCommand,
+            ScriptOutputType.VALUE,
+            arrayOf(
+                "$turns:{$agent}:turn",
+                "$turns:watchdog:active_turns",
+                "$turns:{$agent}:controls",
+            ),
+            arrayOf(
+                agent,
+                call.turnLeaseId,
+                call.pin.revertClock.toString(),
+                call.pin.turnClock.toString(),
+                call.pin.compactCommandId.orEmpty(),
+            ),
+        ) == "ok"
+    }
+
     private suspend fun callLedgerOp(
         op: String,
         owner: EnvironmentOwner?,
+        rawProcess: String?,
         binding: AcpCallBinding?,
         call: AcpCallIdentity,
         payload: String = "",
         extra: String = "",
+        extra2: String = "",
+        remainingTimeoutMs: Long = 0L,
         allowCancelling: Boolean = false,
     ): String? {
         val agent = call.agentId.value.toString()
@@ -1157,26 +1260,144 @@ public class RedisAcpBridges(
             ScriptOutputType.VALUE,
             arrayOf(
                 owners.key(call.environmentId),
+                ownerKey(call.agentId),
                 "$turns:{$agent}:turn",
                 "$turns:watchdog:active_turns",
+                "$turns:{$agent}:controls",
                 "$prefix:call:$agent",
             ),
             arrayOf(
                 op,
                 owner?.let { Json.encodeToString(it) }.orEmpty(),
+                rawProcess.orEmpty(),
                 call.turnLeaseId,
-                call.callId.value,
+                Json.encodeToString(AcpCallIdentity.serializer(), call),
                 binding?.attachmentGeneration?.toString().orEmpty(),
                 binding?.externalSessionId.orEmpty(),
+                call.pin.revertClock.toString(),
+                call.pin.turnClock.toString(),
+                call.pin.compactCommandId.orEmpty(),
                 payload,
                 extra,
+                extra2,
+                remainingTimeoutMs.toString(),
                 if (allowCancelling) "1" else "0",
             ),
         )
     }
 
-    private suspend fun clearSettledCallInternal(call: AcpCallIdentity): Boolean {
-        val cleared = callLedgerOp("clear_settled", owner = null, binding = null, call = call, allowCancelling = true) == "ok"
+    private suspend fun isStageAllowedOnRedis(owner: EnvironmentOwner, binding: AcpCallBinding): Boolean {
+        if (binding.call.pin.compactCommandId != null) return false
+        val rawProcess = matchingRawBridgeOwner(binding.call) ?: return false
+        return callLedgerOp(
+            op = "stage_allowed",
+            owner = owner,
+            rawProcess = rawProcess,
+            binding = binding,
+            call = binding.call,
+        ) == "ok"
+    }
+
+    private suspend fun checkMonitorOnRedis(owner: EnvironmentOwner, binding: AcpCallBinding): Boolean {
+        val rawProcess = matchingRawBridgeOwner(binding.call) ?: return false
+        return callLedgerOp(
+            op = "check_monitor",
+            owner = owner,
+            rawProcess = rawProcess,
+            binding = binding,
+            call = binding.call,
+            allowCancelling = true,
+        ) == "ok"
+    }
+
+    private suspend fun admitStepOnRedis(
+        owner: EnvironmentOwner,
+        binding: AcpCallBinding,
+        step: AcpWriteStep,
+        remainingTimeoutMs: Long,
+    ): Boolean {
+        if (remainingTimeoutMs !in 1L..MaxAcpLocalOperationTimeoutMillis) return false
+        if (!step.matchesPurpose(binding.call.pin)) return false
+        val rawProcess = matchingRawBridgeOwner(binding.call) ?: return false
+        return callLedgerOp(
+            op = "admit_step",
+            owner = owner,
+            rawProcess = rawProcess,
+            binding = binding,
+            call = binding.call,
+            payload = step.index.toString(),
+            extra = step.kind.name,
+            extra2 = step.contentSha256,
+            remainingTimeoutMs = remainingTimeoutMs,
+        ) == "ok"
+    }
+
+    private suspend fun sealCallLedger(call: AcpCallIdentity, attachmentGeneration: Long?) {
+        callLedgerOp(
+            op = "seal_call",
+            owner = null,
+            rawProcess = null,
+            binding = null,
+            call = call,
+            payload = attachmentGeneration?.takeIf { it > 0L }?.toString().orEmpty(),
+            allowCancelling = true,
+        )
+    }
+
+    private suspend fun retireMatchingBridge(call: AcpCallIdentity) {
+        val raw = matchingRawBridgeOwner(call) ?: return
+        val owner = try {
+            Json.decodeFromString<BridgeOwner>(raw)
+        } catch (_: SerializationException) {
+            return
+        }
+        val result = command(
+            ownerKey(call.agentId),
+            owner.envId,
+            "retire",
+            raw,
+            "",
+            "ACP bridge retired for call=${call.callId.value}",
+            call.agentId,
+            expected = "",
+        )
+        if (result == "retiring") {
+            revokeStoredCredential(call.agentId)
+            signalTermination(call.agentId, owner)
+        }
+    }
+
+    private suspend fun isolateOriginalAttachment(call: AcpCallIdentity, attachmentGeneration: Long?) {
+        val owner = owners.current(call.environmentId)?.takeIf { it.generation == call.generation }
+        if (owner != null) {
+            if (owner.replicaId == replicaId) {
+                val live = channel().currentLiveSession(call.environmentId)?.takeIf { it.owner(replicaId) == owner }
+                if (live != null) {
+                    channel().releaseAcpLocal(live, call, attachmentGeneration, retireAfterUse = true)
+                }
+            } else {
+                forwardCtrl(
+                    envId = call.environmentId,
+                    expectedOwner = owner,
+                    request = AcpCtrlRequest.Release(call, attachmentGeneration, retireAfterUse = true),
+                    timeoutMs = CtrlCleanupTimeoutMillis,
+                    caller = currentUserOrNull(),
+                )
+            }
+        }
+        retireMatchingBridge(call)
+    }
+
+    private suspend fun clearSettledCallInternal(call: AcpCallIdentity, requireTurnClosed: Boolean = false): Boolean {
+        val cleared = callLedgerOp(
+            op = "clear_settled",
+            owner = null,
+            rawProcess = null,
+            binding = null,
+            call = call,
+            extra = if (requireTurnClosed) "1" else "0",
+            allowCancelling = true,
+        ) == "ok"
         if (cleared) {
             sameReplicaEventStreams.remove(call.callId)?.close()
             crossReplicaEntryIds.remove(call.callId)
@@ -1206,10 +1427,13 @@ public class RedisAcpBridges(
         digest.update(0)
         val extId = when (mode) {
             is AcpLocalAcquireMode.Reuse -> "reuse:${mode.attachmentGeneration}:${mode.externalSessionId}"
-            is AcpLocalAcquireMode.Open -> "open:${mode.externalSessionId.orEmpty()}"
+            is AcpLocalAcquireMode.Open -> {
+                val historyHash = mode.newSessionHistory?.let { acpSha256Hex(it.encodeToByteArray()) }.orEmpty()
+                "open:${mode.externalSessionId.orEmpty()}:$historyHash"
+            }
         }
         digest.update(extId.encodeToByteArray())
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return HexFormat.of().formatHex(digest.digest())
     }
 
     private fun isAdmittedPreparationState(state: String?): Boolean? {
@@ -1278,7 +1502,10 @@ public class RedisAcpBridges(
         val call = target.call
         val activeTurn = currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == call.agentId }
             ?: return AcpLocalAcquireOutcome.Stale
-        if (activeTurn.lease.value != call.turnLeaseId) return AcpLocalAcquireOutcome.Stale
+        if (activeTurn.lease.value != call.turnLeaseId || call.turnLeaseId.startsWith(ParkedStopLeasePrefix)) {
+            return AcpLocalAcquireOutcome.Stale
+        }
+        if (!verifyTurnMatchesPinOnRedis(call)) return AcpLocalAcquireOutcome.Stale
         if (!listening.get()) bind(turns)
 
         if (mode is AcpLocalAcquireMode.Reuse) {
@@ -1402,15 +1629,24 @@ public class RedisAcpBridges(
         live: LiveAgentSession,
         binding: AcpCallBinding,
         stageId: String,
-        commit: AcpPromptCommit,
+        step: AcpWriteStep,
         writeTimeoutMs: Long,
-        isCompact: Boolean,
         sameReplica: Boolean,
     ): Boolean {
-        if (callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = false) != "ok") return false
+        if (stageId.isBlank() || step.kind == AcpWriteKind.Configure || !step.matchesPurpose(binding.call.pin)) {
+            return false
+        }
+        if (step.kind == AcpWriteKind.Compact && step.contentSha256 != acpCompactWriteStepSha256(binding.externalSessionId)) {
+            return false
+        }
+        if (writeTimeoutMs <= 0L) return false
+        val boundedTimeoutMs = minOf(writeTimeoutMs, MaxAcpLocalOperationTimeoutMillis)
         val relay = startLocalCallEventRelay(live, binding, sameReplica = sameReplica) ?: return false
+        val formalAdmission = AcpFormalWriteAdmission { _, admitBinding, admitStep, remainingTimeoutMs ->
+            admitStepOnRedis(owner, admitBinding, admitStep, remainingTimeoutMs)
+        }
         val ok = try {
-            channel().authorizeAcpPrompt(live, binding, stageId, commit, writeTimeoutMs, isCompact)
+            channel().authorizeAcpPrompt(live, binding, stageId, step, boundedTimeoutMs, formalAdmission)
         } catch (failure: Throwable) {
             relay.cancel()
             throw failure
@@ -1433,8 +1669,14 @@ public class RedisAcpBridges(
         cancelUnfencedConfirmed: Boolean,
         allowCancellingPhase: Boolean,
     ): AcpLocalCancelStatus {
+        if (cancelSeq < 1) return AcpLocalCancelStatus.Stale
+        val rawProcess = matchingRawBridgeOwner(binding.call) ?: return AcpLocalCancelStatus.Stale
         val recorded = callLedgerOp(
-            "record_cancel", owner, binding, binding.call,
+            op = "record_cancel",
+            owner = owner,
+            rawProcess = rawProcess,
+            binding = binding,
+            call = binding.call,
             payload = cancelSeq.toString(),
             extra = if (cancelUnfencedConfirmed) "1" else "0",
             allowCancelling = allowCancellingPhase,
@@ -1445,7 +1687,19 @@ public class RedisAcpBridges(
             "dup" -> return AcpLocalCancelStatus.IgnoredDuplicate
             else -> return AcpLocalCancelStatus.Stale
         }
-        return channel().cancelAcpPrompt(live, binding, cancelSeq, cancelUnfencedConfirmed)
+        val status = channel().cancelAcpPrompt(live, binding, cancelSeq, cancelUnfencedConfirmed)
+        if (status == AcpLocalCancelStatus.IgnoredNotReady) {
+            callLedgerOp(
+                op = "revert_cancel_not_ready",
+                owner = null,
+                rawProcess = null,
+                binding = binding,
+                call = binding.call,
+                payload = cancelSeq.toString(),
+                allowCancelling = true,
+            )
+        }
+        return status
     }
 
     private suspend fun writeConfigOnOwner(
@@ -1455,12 +1709,25 @@ public class RedisAcpBridges(
         opId: String,
         configId: String,
         value: String,
+        step: AcpWriteStep,
         timeoutMs: Long,
     ): AcpLocalConfigOutcome {
-        if (callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = false) != "ok") {
-            return AcpLocalConfigOutcome.Stale
+        if (opId.isBlank() || configId.isBlank() || step.kind != AcpWriteKind.Configure ||
+            !step.matchesPurpose(binding.call.pin)
+        ) {
+            return AcpLocalConfigOutcome.Rejected("invalid_step", "ACP config write step or target is invalid.", retryable = false)
         }
-        return channel().writeAcpConfig(live, binding, opId, configId, value, timeoutMs)
+        if (step.contentSha256 != acpConfigWriteStepSha256(binding.externalSessionId, configId, value)) {
+            return AcpLocalConfigOutcome.Rejected("digest_mismatch", "ACP config write digest does not match step.", retryable = false)
+        }
+        if (timeoutMs <= 0L) {
+            return AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before send.", retryable = false)
+        }
+        val boundedTimeoutMs = minOf(timeoutMs, MaxAcpLocalOperationTimeoutMillis)
+        val formalAdmission = AcpFormalWriteAdmission { _, admitBinding, admitStep, remainingTimeoutMs ->
+            admitStepOnRedis(owner, admitBinding, admitStep, remainingTimeoutMs)
+        }
+        return channel().writeAcpConfig(live, binding, opId, configId, value, step, boundedTimeoutMs, formalAdmission)
     }
 
     private inner class LocalCallClientImpl : AcpLocalCallClient {
@@ -1477,7 +1744,9 @@ public class RedisAcpBridges(
             val envOwner = requireBoundOwner(call) ?: return AcpLocalAcquireOutcome.Disconnected
             val activeTurn = currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == call.agentId }
                 ?: return AcpLocalAcquireOutcome.Stale
-            if (activeTurn.lease.value != call.turnLeaseId) return AcpLocalAcquireOutcome.Stale
+            if (activeTurn.lease.value != call.turnLeaseId || call.turnLeaseId.startsWith(ParkedStopLeasePrefix)) {
+                return AcpLocalAcquireOutcome.Stale
+            }
             if (envOwner.replicaId == replicaId) {
                 val live = localLive(call, envOwner) ?: return AcpLocalAcquireOutcome.Disconnected
                 return acquireLocalOnOwner(envOwner, live, target, mode)
@@ -1535,8 +1804,13 @@ public class RedisAcpBridges(
             stageId: String,
             payloadBytes: ByteArray,
         ): AcpLocalStageOutcome {
+            if (binding.call.pin.compactCommandId != null) {
+                return AcpLocalStageOutcome.Rejected(
+                    stageId, "purpose_mismatch", "Native /compact call must not stage prompt parts.", retryable = false,
+                )
+            }
             val owner = requireBoundOwner(binding.call) ?: return AcpLocalStageOutcome.Stale(stageId)
-            val authorized = callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = false) == "ok"
+            val authorized = isStageAllowedOnRedis(owner, binding)
             if (!authorized) return AcpLocalStageOutcome.Stale(stageId)
             if (owner.replicaId == replicaId) {
                 val live = localLive(binding.call, owner) ?: return AcpLocalStageOutcome.Stale(stageId)
@@ -1632,39 +1906,32 @@ public class RedisAcpBridges(
             }
         }
 
-        override suspend fun recordCommitIntent(binding: AcpCallBinding, intent: AcpPromptCommitIntent): Boolean {
-            val owner = requireBoundOwner(binding.call) ?: return false
-            return callLedgerOp("record_intent", owner, binding, binding.call, Json.encodeToString(intent)) == "ok"
-        }
-
-        override suspend fun recordCommitted(binding: AcpCallBinding, commit: AcpPromptCommit): Boolean {
-            val owner = requireBoundOwner(binding.call) ?: return false
-            return callLedgerOp(
-                "record_committed", owner, binding, binding.call,
-                Json.encodeToString(commit.intent), Json.encodeToString(commit),
-            ) == "ok"
-        }
-
         override suspend fun authorizePrompt(
             binding: AcpCallBinding,
             stageId: String,
-            commit: AcpPromptCommit,
+            step: AcpWriteStep,
             writeTimeoutMs: Long,
-            isCompact: Boolean,
         ): Boolean {
+            if (stageId.isBlank() || step.kind == AcpWriteKind.Configure || !step.matchesPurpose(binding.call.pin)) {
+                return false
+            }
+            if (step.kind == AcpWriteKind.Compact && step.contentSha256 != acpCompactWriteStepSha256(binding.externalSessionId)) {
+                return false
+            }
+            if (writeTimeoutMs <= 0L) return false
+            val boundedTimeout = minOf(writeTimeoutMs, MaxAcpLocalOperationTimeoutMillis)
             val owner = requireBoundOwner(binding.call) ?: return false
             if (owner.replicaId == replicaId) {
                 val live = localLive(binding.call, owner) ?: return false
-                return authorizePromptOnOwner(owner, live, binding, stageId, commit, writeTimeoutMs, isCompact, sameReplica = true)
+                return authorizePromptOnOwner(owner, live, binding, stageId, step, boundedTimeout, sameReplica = true)
             }
-            if (callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = false) != "ok") return false
-            val boundedTimeout = writeTimeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
             return when (
                 val forwarded = forwardCtrl(
                     envId = binding.call.environmentId,
                     expectedOwner = owner,
-                    request = AcpCtrlRequest.AuthorizePrompt(binding, stageId, commit, boundedTimeout, isCompact),
+                    request = AcpCtrlRequest.AuthorizePrompt(binding, stageId, step, boundedTimeout),
                     timeoutMs = boundedTimeout + CtrlReplyGraceMillis,
+                    requestTtlMs = boundedTimeout,
                 )
             ) {
                 is CtrlForwardResult.Replied ->
@@ -1740,23 +2007,33 @@ public class RedisAcpBridges(
             opId: String,
             configId: String,
             value: String,
+            step: AcpWriteStep,
             timeoutMs: Long,
         ): AcpLocalConfigOutcome {
+            if (opId.isBlank() || configId.isBlank() || step.kind != AcpWriteKind.Configure ||
+                !step.matchesPurpose(binding.call.pin)
+            ) {
+                return AcpLocalConfigOutcome.Rejected("invalid_step", "ACP config write step or target is invalid.", retryable = false)
+            }
+            if (step.contentSha256 != acpConfigWriteStepSha256(binding.externalSessionId, configId, value)) {
+                return AcpLocalConfigOutcome.Rejected("digest_mismatch", "ACP config write digest does not match step.", retryable = false)
+            }
+            if (timeoutMs <= 0L) {
+                return AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before send.", retryable = false)
+            }
             val owner = requireBoundOwner(binding.call) ?: return AcpLocalConfigOutcome.Disconnected
-            val boundedTimeout = timeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
+            val boundedTimeout = minOf(timeoutMs, MaxAcpLocalOperationTimeoutMillis)
             if (owner.replicaId == replicaId) {
                 val live = localLive(binding.call, owner) ?: return AcpLocalConfigOutcome.Disconnected
-                return writeConfigOnOwner(owner, live, binding, opId, configId, value, boundedTimeout)
-            }
-            if (callLedgerOp("check_send", owner, binding, binding.call, allowCancelling = false) != "ok") {
-                return AcpLocalConfigOutcome.Stale
+                return writeConfigOnOwner(owner, live, binding, opId, configId, value, step, boundedTimeout)
             }
             return when (
                 val forwarded = forwardCtrl(
                     envId = binding.call.environmentId,
                     expectedOwner = owner,
-                    request = AcpCtrlRequest.WriteConfig(binding, opId, configId, value, boundedTimeout),
+                    request = AcpCtrlRequest.WriteConfig(binding, opId, configId, value, step, boundedTimeout),
                     timeoutMs = boundedTimeout + CtrlReplyGraceMillis,
+                    requestTtlMs = boundedTimeout,
                 )
             ) {
                 is CtrlForwardResult.Replied ->
@@ -1845,6 +2122,7 @@ public class RedisAcpBridges(
         }
 
         override suspend fun release(call: AcpCallIdentity, attachmentGeneration: Long?, retireAfterUse: Boolean) {
+            sealCallLedger(call, attachmentGeneration)
             val owner = owners.current(call.environmentId)?.takeIf { it.generation == call.generation }
             if (owner != null) {
                 if (owner.replicaId == replicaId) {
@@ -1866,7 +2144,7 @@ public class RedisAcpBridges(
                 }
             }
             if (retireAfterUse) {
-                captureProcess(call.agentId)?.action?.retire()
+                retireMatchingBridge(call)
             }
         }
 
@@ -1878,8 +2156,14 @@ public class RedisAcpBridges(
             cwd: String,
             launchHash: String,
             externalSessionId: String?,
+            pin: AcpCallPin,
         ): Pair<AcpCallIdentity, AcpCallBinding>? {
             val turn = currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == agentId } ?: return null
+            if (turn.lease.value.startsWith(ParkedStopLeasePrefix)) return null
+            val environmentId = EnvironmentId(envId)
+            val envOwner = owners.current(environmentId)?.takeIf { it.generation.value == generation } ?: return null
+            val caller = currentUserOrNull()
+            if (caller != null && !envOwner.permits(caller)) return null
             val rawOwnerJson = rawOwner(agentId) ?: return null
             val owner = try {
                 Json.decodeFromString<BridgeOwner>(rawOwnerJson)
@@ -1887,37 +2171,48 @@ public class RedisAcpBridges(
                 return null
             }
             val invocation = owner.invocationId?.takeIf(String::isNotBlank) ?: return null
-            if (owner.envId.value != envId || owner.gen != generation) return null
-            val values = redis.connectStrings().async()
-                .hmget(ownerKey(agentId), "state", "attachment", "config")
-                .awaitRedisCancellable()
-                .orEmpty()
-            val state = values.getOrNull(0)?.takeIf { it.hasValue() }?.value ?: return null
-            val attachmentGen = values.getOrNull(1)?.takeIf { it.hasValue() }?.value?.toLongOrNull() ?: return null
-            val rawConfig = values.getOrNull(2)?.takeIf { it.hasValue() }?.value ?: return null
-            if (state != "ready" || attachmentGen <= 0L) return null
-            val projection = try {
-                Json.decodeFromString<AcpConfigProjection>(rawConfig)
-            } catch (_: SerializationException) {
-                return null
-            }
-            if (projection.clientConfigId != clientId ||
-                projection.cwd != cwd ||
-                projection.launchHash != launchHash ||
-                (externalSessionId != null && projection.externalSessionId != externalSessionId)
-            ) return null
+            if (owner.envId != environmentId || owner.gen != generation) return null
+            val agent = agentId.value.toString()
+            val verified = redis.connectStrings().evalLuaScript<String, String, List<String>>(
+                lookupLiveBindingCommand,
+                ScriptOutputType.MULTI,
+                arrayOf(
+                    owners.key(environmentId),
+                    ownerKey(agentId),
+                    "$turns:{$agent}:turn",
+                    "$turns:watchdog:active_turns",
+                    "$turns:{$agent}:controls",
+                ),
+                arrayOf(
+                    Json.encodeToString(envOwner),
+                    rawOwnerJson,
+                    agent,
+                    turn.lease.value,
+                    pin.revertClock.toString(),
+                    pin.turnClock.toString(),
+                    pin.compactCommandId.orEmpty(),
+                    clientId,
+                    cwd,
+                    launchHash,
+                    externalSessionId.orEmpty(),
+                ),
+            ) ?: return null
+            val attachmentGen = verified.getOrNull(0)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+            val actualExternalSessionId = verified.getOrNull(1)?.takeIf(String::isNotBlank) ?: return null
+            if (externalSessionId != null && actualExternalSessionId != externalSessionId) return null
             val call = AcpCallIdentity(
                 agentId = agentId,
                 turnLeaseId = turn.lease.value,
                 callId = ExecutionCallId(UUID.randomUUID().toString()),
-                environmentId = EnvironmentId(envId),
-                generation = io.github.stream29.kodex.env.protocol.ConnectionGeneration(generation),
+                environmentId = environmentId,
+                generation = ConnectionGeneration(generation),
                 invocationId = invocation,
                 bridgeId = owner.bridgeId,
                 clientId = clientId,
                 cwd = cwd,
+                pin = pin,
             )
-            return call to AcpCallBinding(call, attachmentGen, projection.externalSessionId)
+            return call to AcpCallBinding(call, attachmentGen, actualExternalSessionId)
         }
 
         override suspend fun clearSettledCall(call: AcpCallIdentity): Boolean = clearSettledCallInternal(call)
@@ -2091,6 +2386,125 @@ public class RedisAcpBridges(
         true
     }
 
+    override fun observeVersionedProjection(
+        agentId: AgentId,
+        environmentId: String,
+    ): Flow<AcpVersionedConfigProjection?> = flow {
+        val envId = EnvironmentId(environmentId)
+        val guard = VersionedProjectionGuard()
+        while (currentCoroutineContext().isActive) {
+            try {
+                val caller = currentUserOrNull()
+                if (caller == null || channel().inventory.bindEnvironment(caller, envId) == null) {
+                    emit(null)
+                    return@flow
+                }
+                val signals = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                val disconnected = AtomicBoolean(false)
+                val disconnectEpoch = AtomicLong(0L)
+                bus.withSubscription(
+                    channelName = "${ownerKey(agentId)}:changes",
+                    onEvent = { event ->
+                        if (event is RedisPubSubEvent.Reconnected) {
+                            disconnected.set(false)
+                        }
+                        signals.trySend(Unit)
+                    },
+                    onClose = { signals.close() },
+                    onDisconnected = {
+                        disconnected.set(true)
+                        disconnectEpoch.incrementAndGet()
+                        signals.trySend(Unit)
+                    },
+                ) {
+                    while (currentCoroutineContext().isActive) {
+                        if (disconnected.get()) {
+                            emit(null)
+                        } else {
+                            val epochBefore = disconnectEpoch.get()
+                            val candidate = lookupVersionedProjection(agentId, environmentId, caller)
+                            if (disconnected.get() || disconnectEpoch.get() != epochBefore) {
+                                emit(null)
+                            } else {
+                                emit(guard.acceptOrNull(candidate))
+                            }
+                        }
+                        val received = withTimeoutOrNull(5.seconds) { signals.receiveCatching() }
+                        if (received != null && received.isClosed) {
+                            throw IllegalStateException("ACP projection subscription closed.")
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                emit(null)
+                delay(1.seconds)
+            }
+        }
+    }
+
+    private suspend fun lookupVersionedProjection(
+        agentId: AgentId,
+        environmentId: String,
+        caller: UserContext,
+    ): AcpVersionedConfigProjection? {
+        repeat(2) {
+            val raw = rawOwner(agentId) ?: return null
+            val owner = try {
+                Json.decodeFromString<BridgeOwner>(raw)
+            } catch (_: SerializationException) {
+                return null
+            }
+            if (owner.bridgeId.isBlank() || owner.envId.value != environmentId) return null
+            val environment = owners.current(owner.envId)?.takeIf { it.generation.value == owner.gen } ?: return null
+            if (!environment.permits(caller)) return null
+            val row = redis.connectStrings().evalLuaScript<String, String, List<String>>(
+                readVersionedProjectionScript,
+                ScriptOutputType.MULTI,
+                arrayOf(
+                    ownerKey(agentId),
+                    owners.key(owner.envId),
+                    "$turns:{${agentId.value}}:turn",
+                    "$turns:watchdog:active_turns",
+                ),
+                arrayOf(raw, Json.encodeToString(environment), agentId.value.toString()),
+            ).orEmpty()
+            if (row.size == 1 && row[0] == VersionedProjectionStaleOwnerMarker) {
+                return@repeat
+            }
+            if (row.size != 3) return null
+            val returnedOwnerRaw = row[0]
+            val rawConfigRev = row[1]
+            val rawConfig = row[2]
+            if (returnedOwnerRaw != raw) return null
+            val verifiedOwner = try {
+                Json.decodeFromString<BridgeOwner>(returnedOwnerRaw)
+            } catch (_: SerializationException) {
+                return null
+            }
+            if (verifiedOwner != owner ||
+                verifiedOwner.bridgeId.isBlank() ||
+                verifiedOwner.envId.value != environmentId
+            ) {
+                return null
+            }
+            val configRev = rawConfigRev.toLongOrNull()?.takeIf { it > 0L } ?: return null
+            val projection = try {
+                Json.decodeFromString<AcpConfigProjection>(rawConfig)
+            } catch (_: SerializationException) {
+                return null
+            }
+            return AcpVersionedConfigProjection(
+                bridgeId = verifiedOwner.bridgeId,
+                configRev = configRev,
+                projection = projection,
+            )
+        }
+        return null
+    }
+
     override suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement? {
         val raw = rawOwner(agentId) ?: return null
         val owner = Json.decodeFromString<BridgeOwner>(raw)
@@ -2245,61 +2659,236 @@ private val bridgeCommand = RedisLuaScript(
     """.trimIndent(),
 )
 
-private val callLedgerCommand = RedisLuaScript(
+// Atomically read owner, configRev, and config in one Lua evaluation as raw decimal/JSON strings
+// (never via Lua tonumber/double) so bridgeId cannot splice across bridges and 64-bit Long configRev
+// never loses precision; never returns lease, credId, openingTurn, or attachment.
+private val readVersionedProjectionScript = RedisLuaScript(
     """
-    local env, turn, watchdog, pending = unpack(KEYS)
-    local op, lease, original, callId, attachment, externalId, payload, extra, allowCancelling = unpack(ARGV)
+    local k, env, turn, watchdog = unpack(KEYS)
+    local expectedOwner, expectedLease, agent = unpack(ARGV)
+    local fields = redis.call('HMGET', k, 'owner', 'env', 'lease', 'state', 'openingTurn', 'attachment', 'configRev', 'config')
+    local currentOwner, storedEnv, storedLease, state, opening, attachment, configRev, config =
+        fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8]
+    if not currentOwner or storedEnv ~= env then return {} end
+    if currentOwner ~= expectedOwner then return { '$VersionedProjectionStaleOwnerMarker' } end
+    if redis.call('GET', env) ~= expectedLease or storedLease ~= expectedLease then return {} end
+    if state ~= 'ready' then return {} end
+    if opening then
+        if opening == '' then return {} end
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+        local rawTurn = redis.call('GET', turn)
+        local deadline = redis.call('ZSCORE', watchdog, agent)
+        if not rawTurn or not deadline or tonumber(deadline) <= now then return {} end
+        local ok, active = pcall(cjson.decode, rawTurn)
+        if not ok or type(active) ~= 'table' or active.type ~= 'active' or active.leaseId ~= opening
+            or type(active.phase) ~= 'table' or type(active.phase.type) ~= 'string'
+            or active.phase.type == 'cancelling' then
+            return {}
+        end
+    end
+    local function isPositiveInt64(raw)
+        if not raw or raw == '' or not string.match(raw, '^[1-9]%d*$') then return false end
+        return #raw < 19 or (#raw == 19 and raw <= '9223372036854775807')
+    end
+    if not isPositiveInt64(attachment) or not isPositiveInt64(configRev) then return {} end
+    if not config or config == '' then return {} end
+    return { currentOwner, configRev, config }
+    """.trimIndent(),
+)
+
+private class VersionedProjectionGuard {
+    private var activeBridgeId: String? = null
+    private var highestRevOnActiveBridge: Long = 0L
+    private var highestProjectionOnActiveBridge: AcpConfigProjection? = null
+    private val retiredBridgeIds = LinkedHashSet<String>()
+
+    fun acceptOrNull(candidate: AcpVersionedConfigProjection?): AcpVersionedConfigProjection? {
+        if (candidate == null) return null
+        if (candidate.bridgeId in retiredBridgeIds) return null
+        val currentBridge = activeBridgeId
+        if (currentBridge == null) {
+            activeBridgeId = candidate.bridgeId
+            highestRevOnActiveBridge = candidate.configRev
+            highestProjectionOnActiveBridge = candidate.projection
+            return candidate
+        }
+        if (candidate.bridgeId == currentBridge) {
+            if (candidate.configRev < highestRevOnActiveBridge) return null
+            if (candidate.configRev == highestRevOnActiveBridge &&
+                highestProjectionOnActiveBridge != null &&
+                candidate.projection != highestProjectionOnActiveBridge
+            ) {
+                return null
+            }
+            highestRevOnActiveBridge = candidate.configRev
+            highestProjectionOnActiveBridge = candidate.projection
+            return candidate
+        }
+        retiredBridgeIds.add(currentBridge)
+        if (retiredBridgeIds.size > MaxRetiredBridgeIdsPerObserver) {
+            val oldest = retiredBridgeIds.iterator()
+            if (oldest.hasNext()) {
+                oldest.next()
+                oldest.remove()
+            }
+        }
+        activeBridgeId = candidate.bridgeId
+        highestRevOnActiveBridge = candidate.configRev
+        highestProjectionOnActiveBridge = candidate.projection
+        return candidate
+    }
+}
+
+private val verifyTurnPinCommand = RedisLuaScript(
+    """
+    $AcpLuaTurnMatchesPinPredicate
+    local turn, watchdog, controls = unpack(KEYS)
+    local agent, original, revertClock, turnClock, compactCmdId = unpack(ARGV)
     local t = redis.call('TIME')
     local now = t[1] * 1000 + math.floor(t[2] / 1000)
-    local function turnAuthorized()
-        local raw = redis.call('GET', turn)
-        local deadline = tonumber(redis.call('ZSCORE', watchdog, string.match(pending, ':(%d+)$') or '') or '0')
-        if not raw or not deadline or deadline <= now then return false end
-        local ok, active = pcall(cjson.decode, raw)
-        if not ok or type(active) ~= 'table' or active.type ~= 'active' or active.leaseId ~= original then
-            return false
-        end
-        if type(active.phase) ~= 'table' or type(active.phase.type) ~= 'string' then return false end
-        return allowCancelling == '1' or active.phase.type ~= 'cancelling'
+    if turnMatchesPin(turn, watchdog, controls, agent, original, revertClock, turnClock, compactCmdId, now, '0') then
+        return 'ok'
     end
-    local p = redis.call('HMGET', pending, 'lease', 'pin', 'phase', 'intent', 'committed', 'attachment', 'externalSessionId', 'cancelSeq')
-    if not p[1] or not p[2] then return nil end
-    local okPin, pin = pcall(cjson.decode, p[2])
-    if not okPin or type(pin) ~= 'table' or type(pin.call) ~= 'table' then return nil end
-    if pin.call.turnLeaseId ~= original or pin.call.callId ~= callId then return nil end
+    return nil
+    """.trimIndent(),
+)
+
+private val lookupLiveBindingCommand = RedisLuaScript(
+    """
+    $AcpLuaTurnMatchesPinPredicate
+    local env, bridge, turn, watchdog, controls = unpack(KEYS)
+    local lease, process, agent, original, revertClock, turnClock, compactCmdId,
+        clientId, cwd, launchHash, expectedExternalId = unpack(ARGV)
+    if redis.call('GET', env) ~= lease then return nil end
+    local t = redis.call('TIME')
+    local now = t[1] * 1000 + math.floor(t[2] / 1000)
+    if not turnMatchesPin(turn, watchdog, controls, agent, original, revertClock, turnClock, compactCmdId, now, '0') then
+        return nil
+    end
+    local b = redis.call('HMGET', bridge, 'owner', 'env', 'lease', 'state', 'attachment', 'config')
+    if b[1] ~= process or b[2] ~= env or b[3] ~= lease or b[4] ~= 'ready' then return nil end
+    if not b[5] or not b[5]:match('^[1-9][0-9]*$') or not b[6] then return nil end
+    local ok, cfg = pcall(cjson.decode, b[6])
+    if not ok or type(cfg) ~= 'table' then return nil end
+    if cfg.clientConfigId ~= clientId or cfg.cwd ~= cwd or cfg.launchHash ~= launchHash then return nil end
+    if type(cfg.externalSessionId) ~= 'string' or cfg.externalSessionId == '' then return nil end
+    if expectedExternalId ~= '' and cfg.externalSessionId ~= expectedExternalId then return nil end
+    return { b[5], cfg.externalSessionId }
+    """.trimIndent(),
+)
+
+private val callLedgerCommand = RedisLuaScript(
+    """
+    $AcpLuaTurnMatchesPinPredicate
+    local env, bridge, turn, watchdog, controls, pending = unpack(KEYS)
+    local op, lease, process, original, callJson, attachment, externalId,
+        revertClock, turnClock, compactCmdId, payload, extra, extra2, remainingTimeoutMsStr, allowCancelling = unpack(ARGV)
+    local agent = string.match(pending, ':(%d+)$') or ''
+    if agent == '' then return nil end
+    local t = redis.call('TIME')
+    local now = t[1] * 1000 + math.floor(t[2] / 1000)
+    local p = redis.call('HMGET', pending,
+        'lease', 'process', 'call', 'phase', 'revertClock', 'turnClock', 'compactCommandId',
+        'attachment', 'externalSessionId', 'sealed',
+        'lastStepIndex', 'lastStepKind', 'lastStepSha', 'promptAdmitted', 'cancelSeq')
+    if not p[1] or not p[3] then return nil end
+    if p[3] ~= callJson or p[5] ~= revertClock or p[6] ~= turnClock or (p[7] or '') ~= compactCmdId then
+        return nil
+    end
+    if op == 'seal_call' then
+        if payload ~= '' and p[8] and p[8] ~= '' and p[8] ~= payload then return nil end
+        redis.call('HSET', pending, 'sealed', '1')
+        return 'ok'
+    end
     if op == 'clear_settled' then
+        local rawTurn = redis.call('GET', turn)
+        local deadline = tonumber(redis.call('ZSCORE', watchdog, agent) or '0')
+        local stillLive = false
+        if rawTurn and deadline and deadline > now then
+            local okTurn, activeTurn = pcall(cjson.decode, rawTurn)
+            if okTurn and type(activeTurn) == 'table' and activeTurn.type == 'active' and activeTurn.leaseId == original then
+                stillLive = true
+            end
+        end
+        if extra == '1' then
+            if p[10] ~= '1' or stillLive then return nil end
+        else
+            if p[10] ~= '1' and stillLive then return nil end
+        end
         redis.call('DEL', pending)
         return 'ok'
     end
-    if redis.call('GET', env) ~= lease or p[1] ~= lease or not turnAuthorized() then return nil end
-    if op == 'record_intent' then
-        if p[3] ~= 'running' and p[3] ~= 'reserved' and p[3] ~= 'committing' then return nil end
-        if p[3] == 'committing' then
-            return (p[4] == payload and p[6] == attachment and p[7] == externalId) and 'ok' or 'conflict'
-        end
-        redis.call('HSET', pending, 'phase', 'committing', 'intent', payload, 'attachment', attachment, 'externalSessionId', externalId)
+    if op == 'revert_cancel_not_ready' then
+        if (p[8] or '') ~= attachment or (p[9] or '') ~= externalId then return nil end
+        local seq = tonumber(payload)
+        local cur = tonumber(p[15] or '0')
+        if not seq or seq < 1 or cur ~= seq then return nil end
+        redis.call('HSET', pending, 'cancelSeq', string.format('%.0f', seq - 1))
         return 'ok'
     end
-    if op == 'record_committed' then
-        if p[6] ~= attachment or p[7] ~= externalId or p[4] ~= payload then return 'conflict' end
-        if p[3] == 'authorized' then
-            return p[5] == extra and 'ok' or 'conflict'
-        end
-        if p[3] ~= 'committing' then return nil end
-        redis.call('HSET', pending, 'phase', 'authorized', 'committed', extra)
+    if redis.call('GET', env) ~= lease or p[1] ~= lease or p[2] ~= process then return nil end
+    if p[4] ~= 'running' then return nil end
+    if (p[8] or '') ~= attachment or (p[9] or '') ~= externalId or attachment == '' or externalId == '' then
+        return nil
+    end
+    local b = redis.call('HMGET', bridge, 'owner', 'env', 'lease', 'state', 'attachment', 'config')
+    if b[1] ~= process or b[2] ~= env or b[3] ~= lease or b[4] ~= 'ready' or b[5] ~= attachment or not b[6] then
+        return nil
+    end
+    local okCfg, cfg = pcall(cjson.decode, b[6])
+    if not okCfg or type(cfg) ~= 'table' or cfg.externalSessionId ~= externalId then return nil end
+    if not turnMatchesPin(turn, watchdog, controls, agent, original, revertClock, turnClock, compactCmdId, now, allowCancelling) then
+        return nil
+    end
+    if op == 'stage_allowed' then
+        if p[10] == '1' or compactCmdId ~= '' then return nil end
+        if p[12] and p[12] ~= '' and p[12] ~= 'Configure' then return nil end
         return 'ok'
     end
-    if op == 'check_send' then
-        if p[6] and p[6] ~= '' and p[6] ~= attachment then return nil end
-        if p[7] and p[7] ~= '' and p[7] ~= externalId then return nil end
-        return (p[3] == 'running' or p[3] == 'committing' or p[3] == 'authorized') and 'ok' or nil
+    if op == 'check_monitor' then
+        if p[10] == '1' or p[14] ~= '1' then return nil end
+        return 'ok'
+    end
+    if op == 'admit_step' then
+        if p[10] == '1' then return nil end
+        local remainingMs = tonumber(remainingTimeoutMsStr)
+        if not remainingMs or remainingMs < 1 or remainingMs > $MaxAcpLocalOperationTimeoutMillis then return nil end
+        local stepIndex, stepKind, stepSha = payload, extra, extra2
+        if not stepIndex:match('^0$') and not stepIndex:match('^[1-9][0-9]*$') then return nil end
+        if #stepSha ~= 64 or not stepSha:match('^[0-9a-f]+$') then return nil end
+        if stepKind == 'Configure' then
+            -- Configure is valid for either Prompt or native Compact purpose.
+        elseif stepKind == 'Prompt' then
+            if compactCmdId ~= '' then return 'conflict' end
+        elseif stepKind == 'Compact' then
+            if compactCmdId == '' then return 'conflict' end
+        else
+            return nil
+        end
+        local prevIdx, prevKind, prevSha = p[11], p[12], p[13]
+        if not prevIdx or prevIdx == '' then
+            if stepIndex ~= '0' then return 'out_of_order' end
+        else
+            if prevIdx == stepIndex then
+                return (prevKind == stepKind and prevSha == stepSha) and 'duplicate' or 'conflict'
+            end
+            if prevKind ~= 'Configure' then return 'out_of_order' end
+            local prevNum, nextNum = tonumber(prevIdx), tonumber(stepIndex)
+            if not prevNum or not nextNum or nextNum ~= prevNum + 1 then return 'out_of_order' end
+        end
+        redis.call('HSET', pending, 'lastStepIndex', stepIndex, 'lastStepKind', stepKind, 'lastStepSha', stepSha)
+        if stepKind == 'Prompt' or stepKind == 'Compact' then
+            redis.call('HSET', pending, 'promptAdmitted', '1')
+        end
+        return 'ok'
     end
     if op == 'record_cancel' then
-        if p[3] ~= 'authorized' or p[6] ~= attachment or p[7] ~= externalId then return nil end
+        if p[14] ~= '1' then return nil end
         local seq = tonumber(payload)
         if not seq or seq < 1 then return nil end
         if seq >= 2 and extra ~= '1' then return 'needs_fence' end
-        local prev = tonumber(p[8] or '0')
+        local prev = tonumber(p[15] or '0')
         if seq <= prev then return 'dup' end
         redis.call('HSET', pending, 'cancelSeq', string.format('%.0f', seq))
         return 'ok'
@@ -2332,10 +2921,15 @@ private val claimCtrlRequest = RedisLuaScript(
     local reqKey, queueKey, prioQueueKey = unpack(KEYS)
     local reqId = ARGV[1]
     local payload = redis.call('GET', reqKey)
-    if payload then redis.call('DEL', reqKey) end
+    local pttl = 0
+    if payload then
+        pttl = redis.call('PTTL', reqKey)
+        redis.call('DEL', reqKey)
+    end
     redis.call('ZREM', queueKey, reqId)
     redis.call('ZREM', prioQueueKey, reqId)
-    return payload
+    if not payload then return nil end
+    return { payload, tostring(pttl) }
     """.trimIndent(),
 )
 

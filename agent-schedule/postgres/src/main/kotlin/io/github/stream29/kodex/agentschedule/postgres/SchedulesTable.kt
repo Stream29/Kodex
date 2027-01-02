@@ -18,6 +18,7 @@ internal object SchedulesTable : Table("schedules") {
     val cron = text("cron").nullable()
     val zoneId = text("zone_id").nullable()
     val fireSeq = long("fire_seq").default(0L)
+    val version = long("version")
 
     override val primaryKey: PrimaryKey = PrimaryKey(scheduleId)
 }

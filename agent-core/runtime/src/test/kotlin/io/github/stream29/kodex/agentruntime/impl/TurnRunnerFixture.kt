@@ -1,27 +1,25 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentruntime.composition.BoundTerminalInspector
+import io.github.stream29.kodex.agentruntime.composition.BoundTerminalReadOnlyState
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
-import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -29,16 +27,19 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.provider.llm.CheckpointCommit
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.LlmProvider
 import io.github.stream29.kodex.provider.llm.LlmTurn
-import io.github.stream29.kodex.provider.llm.ModelResponse
-import io.github.stream29.kodex.provider.llm.ProviderTurn
-import io.github.stream29.kodex.provider.llm.RemoteToolWrites
-import io.github.stream29.kodex.provider.llm.RequestControl
-import io.github.stream29.kodex.provider.llm.RequestWrites
-import io.github.stream29.kodex.provider.llm.SteerPreflightResult
+import io.github.stream29.kodex.provider.llm.LlmWindowPlanner
+import io.github.stream29.kodex.provider.llm.LocalCompactionCause
+import io.github.stream29.kodex.provider.llm.LocalCompactionPlan
+import io.github.stream29.kodex.provider.llm.ModelInput
+import io.github.stream29.kodex.provider.llm.ProviderAuthority
+import io.github.stream29.kodex.provider.llm.ProviderStreamSink
+import io.github.stream29.kodex.provider.llm.SampleGroup
+import io.github.stream29.kodex.provider.llm.SamplingFailure
+import io.github.stream29.kodex.provider.llm.SwitchWindowPlan
+import io.github.stream29.kodex.provider.llm.WindowPrice
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
@@ -46,9 +47,9 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-import kotlinx.coroutines.flow.MutableStateFlow
 
 internal val testAgent = AgentId(101)
 internal val testSettings = KodexAgentSettings(
@@ -58,19 +59,16 @@ internal val testSettings = KodexAgentSettings(
     ),
 )
 
-internal suspend fun MutableKodexAgentStorage.append(vararg commits: AgentCommit): Long {
-    val at = currentMainTrackFrontier()
-    return commitIfAt(at.revertClock, at.turnClock, at.mainTrackIndex, commits.toList())
-}
-
-internal fun steer(id: String) = TurnControl.Steer(id, events = listOf(
-    StableUserMessage(listOf(ContentItem.InputText(id))),
-))
+internal fun steer(id: String) = TurnControl.Steer(
+    id,
+    events = listOf(StableUserMessage(listOf(ContentItem.InputText(id)))),
+)
 
 internal val testNow = Instant.parse("2026-12-11T00:00:00Z")
 
 internal fun pendingAwait(id: String) = PendingAwait(
-    id, arguments = AwaitEventArguments(message = "Wait for event input", timeoutSeconds = 1),
+    id,
+    arguments = AwaitEventArguments(message = "Wait for event input", timeoutSeconds = 1),
     timeoutAt = testNow + 1.seconds,
 )
 
@@ -82,16 +80,22 @@ internal fun pendingSpawnTerminalAwait(callId: String) = PendingSpawnTerminalAwa
     timeoutAt = testNow + 10.seconds,
 )
 
+internal fun finalReplyGroup(text: String = "done"): SampleGroup = SampleGroup(
+    parts = listOf(AssistantMessage.Final(listOf(ContentItem.OutputText(text)))),
+    tools = emptyList(),
+)
+
 internal fun runtimeForTest(
     storage: MutableKodexAgentStorage,
     store: TurnStore,
     provider: LlmProvider,
     turnNotificationCallbacks: TurnNotificationCallbacks,
     recoverInterruptedTurns: Boolean = false,
-) = buildMasterAgentRuntime(
+): AgentRuntime = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
         llm = provider,
+        inspectBoundTerminal = BoundTerminalInspector { _, _ -> BoundTerminalReadOnlyState.MissingEvidence },
         contextSources = AgentContextSourceSettings(),
         cwdEnvironmentName = { "test" },
         loadAgentPath = { emptyList() },
@@ -101,7 +105,10 @@ internal fun runtimeForTest(
     recoverInterruptedTurns = recoverInterruptedTurns,
     executionReconfigureHooks = object : ExecutionReconfigureHooks {
         override suspend fun onReconfigured(
-            agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+            agentId: AgentId,
+            previous: KodexAgentSettings,
+            applied: KodexAgentSettings,
+            continuationReused: Boolean,
         ) = Unit
 
         override suspend fun onEnvironmentReverted(agentId: AgentId) = Unit
@@ -119,83 +126,160 @@ internal val scriptedAdmission = ExecutionAdmission(
     },
     resolveGemini = { error("Unexpected Gemini configuration.") },
     acpDefaultModel = { _, _ -> error("Unexpected ACP configuration.") },
-    guardDirectory = { _, _ -> error("Unexpected directory change.") },
+    guardDirectory = { _, target -> target to {} },
 )
 
 internal class ScriptedProvider(
-    private val sample: suspend RequestWrites.(ProviderTurn) -> RequestFinish,
+    private val sample: suspend (ModelInput, ProviderStreamSink) -> SampleGroup,
 ) : LlmProvider {
-    override val admission = scriptedAdmission
+    override val admission: ExecutionAdmission = scriptedAdmission
+
     override suspend fun retire(agentId: AgentId) = Unit
 
     override fun openTurn(
         agentId: AgentId,
         specs: List<ToolSpec>,
-        writes: RequestWrites,
-        control: RequestControl,
-        remote: RemoteToolWrites,
+        authority: ProviderAuthority,
     ): LlmTurn = object : LlmTurn {
-        override suspend fun beforeConsumeSteer(settings: KodexAgentSettings, controlsVersion: Long) =
-            SteerPreflightResult.Ready
+        override suspend fun price(input: ModelInput): WindowPrice = WindowPrice(
+            inputTokens = 100L,
+            reservedOutputTokens = 100L,
+            capacity = 10_000L,
+        )
 
-        override suspend fun requestLlm(
-            settings: KodexAgentSettings, turn: ProviderTurn,
-            prefix: AgentContextPrefixSource, workspacePrefix: AgentContextPrefixSource,
-        ) = ModelResponse(writes.sample(turn), batch = null)
+        override suspend fun sampleOnce(
+            input: ModelInput,
+            preview: ProviderStreamSink,
+        ): SampleGroup = sample(input, preview)
 
-        override suspend fun compact(
-            settings: KodexAgentSettings, prefix: AgentContextPrefixSource, commandId: String, checkpoint: CheckpointCommit,
-        ): Long = error("Unexpected compaction.")
+        override suspend fun compactOnce(
+            input: ModelInput,
+            commandId: String?,
+        ): CompactionPoint.Artifact? = null
 
-        override suspend fun reconfigure(
-            frontier: MainTrackFrontier, source: KodexAgentSettings, target: KodexAgentSettings,
-            prefixSource: AgentContextPrefixSource, frozenPending: List<PendingRecord>,
-            settled: List<AgentCommit.CompletedTool>, resume: Boolean, commandId: String,
-            revalidateTarget: (suspend () -> Unit)?,
-            resolvedPrevious: LlmConfig.Responses?,
-            replayThrough: Long?,
-        ): SwitchLlmResult {
-            // Safepoint traces only change the Codex model and park without resuming.
-            val runner = source.runner as? AgentRunnerSettings.Responses
-            val next = target.runner as? AgentRunnerSettings.Responses
-            val sourceConfig = (runner?.providerConfig as? Recorded.Current)?.value as? LlmConfig.Codex
-            val nextConfig = (next?.providerConfig as? Recorded.Current)?.value as? LlmConfig.Codex
-            val plannedPauseIndex = writes.storage.currentHead().headIndex + 1L
-            val validPause = target.pausedThrough == null ||
-                target.pausedThrough == source.pausedThrough ||
-                target.pausedThrough == plannedPauseIndex
-            if (resume || runner == null || next == null || sourceConfig == null || nextConfig == null ||
-                !validPause ||
-                target.copy(pausedThrough = source.pausedThrough) !=
-                source.copy(runner = runner.copy(providerConfig = Recorded.Current(sourceConfig.copy(model = nextConfig.model))))
-            ) return SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
-            require(frozenPending.all { it is PendingAwait } && settled.size == frozenPending.size)
-            val commits = buildList<AgentCommit> {
-                if (frozenPending.isNotEmpty()) {
-                    add(Snapshot.PendingTools(emptyList()))
-                    addAll(settled)
-                }
-                add(target)
-            }
-            revalidateTarget?.invoke()
-            val index = writes.commit(
-                frontier, commits, replayThrough = checkNotNull(replayThrough),
-                expectedPending = frozenPending,
-            )
-            return SwitchLlmResult.Applied(index, compacted = false, continuationReused = false)
-        }
-
-        override fun reset() = Unit
         override fun close() = Unit
+    }
+
+    override fun windowPlanner(specs: List<ToolSpec>): LlmWindowPlanner = object : LlmWindowPlanner {
+        override suspend fun planLocalCompaction(
+            agentId: AgentId,
+            input: ModelInput,
+            cause: LocalCompactionCause,
+            settled: List<AgentCommit.CompletedTool>,
+            interruptedPending: Boolean,
+            incomingEvents: List<AgentCommit.Steerable>,
+            rejectedCost: Long?,
+            allowBareHandoff: Boolean,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): LocalCompactionPlan = LocalCompactionPlan.Unchanged
+
+        override suspend fun planFailureDowngrade(
+            agentId: AgentId,
+            input: ModelInput,
+            failure: SamplingFailure,
+            sentCost: Long,
+            priorRejectedCost: Long?,
+            revokedOnce: Boolean,
+            usedBareHandoff: Boolean,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): LocalCompactionPlan = LocalCompactionPlan.Unchanged
+
+        override suspend fun planSwitch(
+            agentId: AgentId,
+            source: KodexAgentSettings,
+            target: KodexAgentSettings,
+            input: ModelInput,
+            settled: List<AgentCommit.CompletedTool>,
+            interruptedPending: Boolean,
+            resolvedPrevious: LlmConfig.Responses?,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): SwitchWindowPlan = SwitchWindowPlan.Apply(nextSettings = target)
+    }
+}
+
+internal fun scriptedProvider(
+    admission: ExecutionAdmission = scriptedAdmission,
+    priceInput: suspend (ModelInput) -> WindowPrice = {
+        WindowPrice(
+            inputTokens = 100L,
+            reservedOutputTokens = 100L,
+            capacity = 10_000L,
+        )
+    },
+    planLocal: suspend (ModelInput, LocalCompactionCause) -> LocalCompactionPlan = { _, _ ->
+        LocalCompactionPlan.Unchanged
+    },
+    sampleGroup: suspend (ModelInput, ProviderStreamSink) -> SampleGroup,
+): LlmProvider = object : LlmProvider {
+    override val admission: ExecutionAdmission = admission
+
+    override suspend fun retire(agentId: AgentId) = Unit
+
+    override fun openTurn(
+        agentId: AgentId,
+        specs: List<ToolSpec>,
+        authority: ProviderAuthority,
+    ): LlmTurn = object : LlmTurn {
+        override suspend fun price(input: ModelInput): WindowPrice = priceInput(input)
+
+        override suspend fun sampleOnce(
+            input: ModelInput,
+            preview: ProviderStreamSink,
+        ): SampleGroup = sampleGroup(input, preview)
+
+        override suspend fun compactOnce(
+            input: ModelInput,
+            commandId: String?,
+        ): CompactionPoint.Artifact? = null
+
+        override fun close() = Unit
+    }
+
+    override fun windowPlanner(specs: List<ToolSpec>): LlmWindowPlanner = object : LlmWindowPlanner {
+        override suspend fun planLocalCompaction(
+            agentId: AgentId,
+            input: ModelInput,
+            cause: LocalCompactionCause,
+            settled: List<AgentCommit.CompletedTool>,
+            interruptedPending: Boolean,
+            incomingEvents: List<AgentCommit.Steerable>,
+            rejectedCost: Long?,
+            allowBareHandoff: Boolean,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): LocalCompactionPlan = planLocal(input, cause)
+
+        override suspend fun planFailureDowngrade(
+            agentId: AgentId,
+            input: ModelInput,
+            failure: SamplingFailure,
+            sentCost: Long,
+            priorRejectedCost: Long?,
+            revokedOnce: Boolean,
+            usedBareHandoff: Boolean,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): LocalCompactionPlan = LocalCompactionPlan.Unchanged
+
+        override suspend fun planSwitch(
+            agentId: AgentId,
+            source: KodexAgentSettings,
+            target: KodexAgentSettings,
+            input: ModelInput,
+            settled: List<AgentCommit.CompletedTool>,
+            interruptedPending: Boolean,
+            resolvedPrevious: LlmConfig.Responses?,
+            pendingEmptyAtGroup: (Long) -> Boolean,
+        ): SwitchWindowPlan = SwitchWindowPlan.Apply(nextSettings = target)
     }
 }
 
 internal object NoopSpawnTerminalClient : SpawnTerminalClient {
     override val activeSessions = MutableStateFlow<Map<ScriptRunRef, SpawnTerminalProcessSession>>(emptyMap())
+
     override suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
         terminalId: ScriptRunRef,
         dispatchTicket: String,
     ): SpawnTerminalStart = error("Unexpected terminal execution.")
+
     override fun close() = Unit
 }

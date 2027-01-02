@@ -1,6 +1,40 @@
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.language.jvm.tasks.ProcessResources
+
 plugins {
     id("kodex.jvm")
     alias(libs.plugins.kotlin.serialization)
+}
+
+val releaseVersion = kodexReleaseVersion
+val maintenanceToEntriesSnapshot = kodexMaintenanceToEntriesSnapshot()
+val generateKodexPersistenceVersions = tasks.register<GenerateKodexPersistenceVersions>(
+    "generateKodexPersistenceVersions",
+) {
+    applicationVersion.set(releaseVersion)
+    trackedToEntryNames.set(kodexMaintenanceToEntryNames(maintenanceToEntriesSnapshot))
+    trackedToEntryDescriptors.set(maintenanceToEntriesSnapshot)
+    edgeFiles.from(
+        objects.fileTree().from(layout.settingsDirectory.dir("scripts/maintenance")).matching {
+            include("to-*/edge.sql")
+        },
+    )
+    kotlinOutputDirectory.set(layout.buildDirectory.dir("generated/persistence-version/kotlin"))
+    resourceOutputDirectory.set(layout.buildDirectory.dir("generated/persistence-version/resources"))
+}
+
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir(generateKodexPersistenceVersions.flatMap { it.kotlinOutputDirectory })
+}
+
+sourceSets.named("main") {
+    resources.srcDir(generateKodexPersistenceVersions.flatMap { it.resourceOutputDirectory })
+}
+
+tasks.named<ProcessResources>("processResources") {
+    filesMatching("kodex-postgres-version.txt") {
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
 }
 
 dependencies {

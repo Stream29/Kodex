@@ -16,8 +16,8 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.utils.sqlite.SqlRow
 
 internal const val ContextAxisManifestProjectionKind: String = "context_inspection.axis_manifest"
-internal const val ContextAxisManifestFormatVersion: Int = 1
-private const val ContextAxisPayloadVersionTag: String = "v1"
+internal const val ContextAxisManifestFormatVersion: Int = 2
+private const val ContextAxisPayloadVersionTag: String = "v2"
 
 internal sealed interface ContextAxisRowDecodeResult {
     data class Valid(val manifest: CachedContextAxisManifest) : ContextAxisRowDecodeResult
@@ -307,16 +307,14 @@ private fun decodeItemLine(line: String): ContextAxisItem? {
 private fun encodeCutKind(kind: ContextCompactionCutKind): String = when (kind) {
     ContextCompactionCutKind.Native -> "n"
     ContextCompactionCutKind.Summary -> "s"
-    ContextCompactionCutKind.Pruned -> "p"
-    ContextCompactionCutKind.Repaired -> "r"
+    ContextCompactionCutKind.None -> "0"
     ContextCompactionCutKind.Handoff -> "h"
 }
 
 private fun decodeCutKind(code: String): ContextCompactionCutKind? = when (code) {
     "n" -> ContextCompactionCutKind.Native
     "s" -> ContextCompactionCutKind.Summary
-    "p" -> ContextCompactionCutKind.Pruned
-    "r" -> ContextCompactionCutKind.Repaired
+    "0" -> ContextCompactionCutKind.None
     "h" -> ContextCompactionCutKind.Handoff
     else -> null
 }

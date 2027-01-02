@@ -40,7 +40,7 @@ val agentCommitSerializationTest by testSuite {
             user, AssistantMessage.Commentary(emptyList()), AssistantMessage.Final(emptyList()),
             ToolIntentTitle("sample"), ask, StableSubagentCompletedEvent(AgentId(2)), user,
         )
-        val boundary = CompactionPoint.Handoff(9, 7, prefix)
+        val boundary = CompactionPoint.Handoff(9, 7)
         val active = listOf<AgentCommit>(user, ask, StableAcpToolCall("b", "x"), StableAcpToolCall("a", "y"))
         val state = CompactionWindowState(
             v = 1, anchor = 0,
@@ -49,38 +49,76 @@ val agentCommitSerializationTest by testSuite {
                 CompactionGroup(2, 4, CompactionRole.Generation, CompactionDelivery.Unknown,
                     callIds = listOf("b", "a"), providerId = "original", requestedModel = "m"),
             ),
-            privateBinding = CompactionPrivateBinding("responses", "current", "n", cwd, "epoch"),
-            acp = CompactionAcpState("client", cwd, "session", CompactionAcpState.Origin.Handover,
-                false, true, false, setOf(AskId(3)), Resume(ResumeReason.Recovery)),
+            privateBinding = CompactionPrivateBinding(
+                protocol = "responses",
+                providerId = "current",
+                model = "n",
+                cwd = cwd,
+                generation = "epoch",
+                agentId = AgentId(1),
+                revertClock = 0L,
+            ),
         )
-        val point = CompactionPoint.Pruned(listOf(boundary) + active, state)
-        val decoded = assertIs<CompactionPoint.Pruned>(CommitType.CompactionPoint.decodePayloadJson(point.encodePayloadJson()))
+        val point = CompactionPoint(prefix, boundary, active, state)
+        val decoded = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(point.encodePayloadJson()))
         assertEquals(point, decoded)
-        assertEquals(ExpandedCompaction(prefix, CompactionPoint.Handoff(9, 7), active, state, false), decoded.expandWindow())
+        assertEquals(prefix, decoded.retainedItems)
+        assertEquals(boundary, decoded.artifact)
+        assertEquals(active, decoded.active)
+        assertEquals(state, decoded.windowState)
+        assertEquals(CompactionCut.Handoff(9, 7), decoded.cut)
         val historicalAsk = assertIs<ResponseItem.Message>(ask.toCompactionRetainedResponseHistoryItems().single())
         assertFalse(ask.askAddress in assertIs<ContentItem.InputText>(historicalAsk.content.single()).text)
-        val legacy = CompactionPoint.Repaired(listOf(user, CompactionPoint.Pruned(listOf(boundary, user))))
-        assertEquals(listOf(user) + prefix, legacy.expandWindow().history)
-        assertEquals(listOf<AgentCommit>(user), legacy.expandWindow().active)
-        assertTrue(CompactionPoint.Pruned(listOf(boundary, boundary)).expandWindow().ambiguous)
+
+        val artifactless = CompactionPoint(prefix, null, active, state)
+        val decodedArtifactless = assertIs<CompactionPoint>(
+            CommitType.CompactionPoint.decodePayloadJson(artifactless.encodePayloadJson()),
+        )
+        assertEquals(artifactless, decodedArtifactless)
+        assertEquals(CompactionCut.None, decodedArtifactless.cut)
+        assertFalse("artifact" in artifactless.encodePayloadJsonElement().jsonObject)
+
+        assertFailsWith<IllegalArgumentException> {
+            CompactionPoint(prefix, boundary, active, state.copy(anchor = 1))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CompactionPoint(prefix, boundary, active, state.copy(anchor = prefix.size))
+        }
     }
 
     test("window versions and slot coordinates reject malformed values rather than falling back to legacy") {
         val user = """{"type":"IndexEvent.Steer.UserMessage","content":[]}"""
         fun group(end: Int) = """{"first":0,"end":$end,"role":"inbound","status":"pending"}"""
         for (state in listOf(
-            """{}""", """{"v":2}""", """{"v":1,"anchor":0}""",
+            """{}""", """{"v":2}""", """{"v":1,"anchor":-1}""", """{"v":1,"anchor":0}""",
             """{"v":1,"groups":[${group(1)},${group(1)}]}""",
             """{"v":1,"groups":[${group(2)}]}""",
         )) {
             assertFailsWith<IllegalArgumentException> {
                 CommitType.CompactionPoint.decodePayloadJson(
-                    """{"type":"CompactionPoint.Pruned","items":[$user],"window_state":$state}""",
+                    """{"type":"CompactionPoint.Window","retained_items":[],"active":[$user],"window_state":$state}""",
                 )
             }
         }
+        assertFailsWith<SerializationException> {
+            CommitType.CompactionPoint.decodePayloadJson(
+                """{"type":"CompactionPoint.Window","retained_items":[],"active":[$user]}""",
+            )
+        }
+        for (retired in listOf(
+            """{"type":"CompactionPoint.Native","encrypted_content":"opaque"}""",
+            """{"type":"CompactionPoint.Summary","summary":"x"}""",
+            """{"type":"CompactionPoint.Handoff","through_commit_index":3,"through_part_index":1}""",
+            """{"type":"CompactionPoint.Pruned","items":[$user],"window_state":{"v":1}}""",
+            """{"type":"CompactionPoint.Repaired","items":[$user]}""",
+        )) {
+            assertFailsWith<SerializationException> {
+                CommitType.CompactionPoint.decodePayloadJson(retired)
+            }
+        }
+        val nested = CompactionPoint(emptyList(), CompactionPoint.Summary("x"), emptyList(), CompactionWindowState(v = 1))
         assertFailsWith<IllegalArgumentException> {
-            CompactionPoint.Pruned(listOf(CompactionPoint.Summary("x", windowState = CompactionWindowState(1))))
+            CompactionPoint(emptyList(), null, listOf(nested), CompactionWindowState(v = 1))
         }
     }
 
@@ -105,10 +143,13 @@ val agentCommitSerializationTest by testSuite {
 
     test("commit families and payloads agree, including snapshots and lifecycle records") {
         assertEquals(
-            CommitType.IndexCommitTypes - CommitType.NonMainTrackCommitTypes + CommitType.WorkCommitTypes +
-                CommitType.entries.filter { it.isLifecycleDecision },
+            CommitType.IndexCommitTypes - CommitType.NonMainTrackCommitTypes - CommitType.CompactionPoint +
+                CommitType.WorkCommitTypes + CommitType.entries.filter { it.isLifecycleDecision },
             CommitType.StateHistoryCommitTypes,
         )
+        assertFalse(CommitType.CompactionPoint in CommitType.StateHistoryCommitTypes)
+        assertTrue(CommitType.CompactionPoint in CommitType.IndexCommitTypes)
+        assertTrue(CommitType.CompactionPoint in CommitType.DisplayStreamInvalidatingTypes)
         assertEquals(CommitType.entries.toSet(), CommitType.DisplayStreamInvalidatingTypes + CommitType.NonMainTrackCommitTypes)
         assertTrue(CommitType.DisplayStreamInvalidatingTypes.intersect(CommitType.NonMainTrackCommitTypes).isEmpty())
         for (type in CommitType.entries) {
@@ -118,7 +159,8 @@ val agentCommitSerializationTest by testSuite {
         val records = listOf(
             StableUserMessage(emptyList()), IndexEvent.NoSteer.ProgressNote("note"),
             AssistantMessage.Commentary(emptyList()), AssistantMessage.Final(listOf(ContentItem.OutputText("ok"))),
-            CompactionPoint.Summary("summary"), Continuation.Invalid("revert", 0L), Completed.Success,
+            CompactionPoint(emptyList(), CompactionPoint.Summary("summary"), emptyList(), CompactionWindowState(v = 1)),
+            Continuation.Invalid("revert"), Completed.Success,
             Completed.Failure("failure"), Resume(ResumeReason.Handoff), StableAcpToolCall("id", "title"),
             StableScriptRunExitedEvent(37, "Run fixture", "fixture", 7), StableReasoning(ResponseItem.Reasoning()),
             UnknownWork(JsonObject(emptyMap())), KodexAgentSettings(cwd = AgentCwd("env", "/"),
@@ -148,10 +190,15 @@ val agentCommitSerializationTest by testSuite {
 
     test("coordinates and explicit continuation compare both parts, including past Int capacity") {
         val head = Int.MAX_VALUE + 1L
-        val cp = IndexedAgentCommit(head, CompactionPoint.Summary("summary"))
-        val cursor = Continuation.Acp("client", AgentCwd("env", "/"), "session", head)
+        val cp = IndexedAgentCommit(
+            head,
+            CompactionPoint(emptyList(), CompactionPoint.Summary("summary"), emptyList(), CompactionWindowState(v = 1)),
+        )
+        val cursor = Continuation.Gemini("interaction-1", "provider-1:gemini-2.5-pro", "sha256:digest")
         val row = IndexedAgentCommit(head, cursor, partIndex = 1)
+        assertEquals(cursor, row.activeContinuationAfter(null))
         assertEquals(cursor, row.activeContinuationAfter(cp.position))
+        assertEquals(null, row.activeContinuationAfter(row.position))
         assertEquals(null, row.activeContinuationAfter(HistoryPosition(head, 2)))
         assertEquals(null, row.copy(commit = Continuation.Invalid()).activeContinuationAfter(cp.position))
         assertFailsWith<IllegalArgumentException> { row.copy(commitIndex = 0) }
@@ -479,8 +526,8 @@ val agentCommitSerializationTest by testSuite {
             IndexEvent.NoSteer.ProgressNote("note"),
             AssistantMessage.Commentary(listOf(ContentItem.OutputText("thinking"))),
             AssistantMessage.Final(listOf(ContentItem.OutputText("done"))),
-            CompactionPoint.Summary("summary"),
-            Continuation.Invalid("revert", 0L),
+            CompactionPoint(emptyList(), CompactionPoint.Summary("summary"), emptyList(), CompactionWindowState(v = 1)),
+            Continuation.Invalid("revert"),
             Completed.Success,
             Completed.Failure("failure"),
             Resume(ResumeReason.Handoff),
@@ -514,7 +561,8 @@ val agentCommitSerializationTest by testSuite {
         assertFalse("promptCacheKey" in runnerObj)
         assertFalse("installationId" in runnerObj)
         assertFalse("sessionId" in runnerObj)
-        assertEquals(JsonPrimitive(false), runnerObj["parallelToolCalls"])
+        assertFalse("parallelToolCalls" in runnerObj)
+        assertEquals(JsonPrimitive(true), runnerObj["allowParallelToolCalls"])
         val providerObj = runnerObj.getValue("providerConfig").jsonObject
         assertEquals(JsonPrimitive("codex"), providerObj["family"])
         assertEquals(JsonPrimitive("medium"), providerObj["effort"])
@@ -630,5 +678,54 @@ val agentCommitSerializationTest by testSuite {
         assertTrue(progressNoteProblem("   \t\n ") != null)
         assertTrue(progressNoteProblem("a\u0000b") != null)
         assertTrue(progressNoteProblem("a".repeat(64 * 1024 + 1)) != null)
+    }
+
+    test("responses settings decode missing and legacy parallelToolCalls as true while writing only allowParallelToolCalls") {
+        val model = OpenAiModelId("gpt-5")
+        val samples = listOf<Pair<String, Recorded<LlmConfig.Responses, FixedLegacyResponses>>>(
+            """{"family":"codex","providerId":"p-codex","model":"gpt-5","effort":"medium"}""" to
+                Recorded.Current(LlmConfig.Codex("p-codex", model, ReasoningEffort.Medium)),
+            """{"family":"deepseek","providerId":"p-ds","model":"deepseek-flash","effort":"high"}""" to
+                Recorded.Current(LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)),
+            """{"providerId":"p-legacy","model":"gpt-5","reasoningEffort":"high","serviceTier":"priority"}""" to
+                Recorded.Legacy(FixedLegacyResponses("p-legacy", model, ReasoningEffort.High, ServiceTier.Fast)),
+        )
+        for ((providerJson, expectedProvider) in samples) {
+            for ((extraRunnerField, expectedParallel) in listOf(
+                "" to true,
+                ""","parallelToolCalls":false""" to true,
+                ""","parallelToolCalls":true""" to true,
+                ""","allowParallelToolCalls":true""" to true,
+                ""","allowParallelToolCalls":false""" to false,
+            )) {
+                val raw = """{"type":"Snapshot.LlmSettings","cwd":{"environmentId":"env-1","path":"/repo"},"runner":{"type":"responses","providerConfig":$providerJson$extraRunnerField}}"""
+                val fromCommit = assertIs<KodexAgentSettings>(CommitType.SnapshotLlmSettings.decodePayloadJson(raw))
+                val fromDirect = OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), raw)
+                assertEquals(fromCommit, fromDirect)
+                val runner = assertIs<AgentRunnerSettings.Responses>(fromCommit.runner)
+                assertEquals(expectedProvider, runner.providerConfig)
+                assertEquals(expectedParallel, runner.parallelToolCalls)
+
+                val payloadObj = fromCommit.encodePayloadJsonElement().jsonObject
+                val payloadRunner = payloadObj.getValue("runner").jsonObject
+                assertFalse("parallelToolCalls" in payloadRunner)
+                assertEquals(JsonPrimitive(expectedParallel), payloadRunner["allowParallelToolCalls"])
+                assertEquals(fromCommit, CommitType.SnapshotLlmSettings.decodePayloadJson(fromCommit.encodePayloadJson()))
+
+                val directObj = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), fromDirect).jsonObject
+                val directRunner = directObj.getValue("runner").jsonObject
+                assertFalse("parallelToolCalls" in directRunner)
+                assertEquals(JsonPrimitive(expectedParallel), directRunner["allowParallelToolCalls"])
+                assertEquals(fromDirect, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), directObj))
+            }
+        }
+        val freshCodex = assertIs<AgentRunnerSettings.Responses>(
+            AgentRunnerSettings.fresh(LlmConfig.Codex("p-codex", model, ReasoningEffort.Medium)),
+        )
+        val freshDeepSeek = assertIs<AgentRunnerSettings.Responses>(
+            AgentRunnerSettings.fresh(LlmConfig.DeepSeek("p-ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)),
+        )
+        assertTrue(freshCodex.parallelToolCalls)
+        assertTrue(freshDeepSeek.parallelToolCalls)
     }
 }

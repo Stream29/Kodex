@@ -1,16 +1,12 @@
 package io.github.stream29.kodex.agentsession
 
+import io.github.stream29.kodex.acp.contract.AcpOptionsRevision
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnAgentDeletedException
-import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -18,7 +14,6 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
@@ -46,33 +41,36 @@ internal class RuntimeStreams(
     private val turns: TurnStore,
     private val streaming: StreamingContentReader,
 ) {
-    fun head(agentId: AgentId, acp: AcpBridgeRegistry?): Flow<TimelineHead> = channelFlow {
+    fun acpOptionsRevision(agentId: AgentId, acp: AcpBridgeRegistry?): Flow<AcpOptionsRevision> = channelFlow {
         val storage = access.storage(agentId, AgentAction.Personal)
-        val heads = turns.headInvalidations(agentId).durableHeads { storage.currentHead() }
-        if (acp == null) return@channelFlow heads.collect { send(it) }
-        heads.map { head ->
-            send(head)
-            val key = storage.getSettingsAtOrNull(head.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId)
-            head.revertClock to key
-        }.distinctUntilChanged().collectLatest { (_, key) ->
-            // Reassert the durable head on attachment and option changes, without creating a commit.
-            if (key != null) acp.observeConfigOptions(key).conflate().collect { send(storage.currentHead()) }
+        var hasEmitted = false
+        suspend fun emitRevision(revision: AcpOptionsRevision) {
+            send(revision)
+            hasEmitted = true
         }
-    }
-
-    fun turnState(agentId: AgentId): Flow<TurnState> = observe(agentId) { turns.subscribeTurnState(agentId) }
-    fun controls(agentId: AgentId): Flow<ControlsSnapshot> = observe(agentId) {
-        turns.subscribeControls(agentId).catch { failure ->
-            when (failure) {
-                is TurnAgentDeletedException -> throw AgentNotFound(failure)
-                is TurnNotAdmittedException -> throw AgentOperationRejected(
-                    SessionRejectionReason.UNAVAILABLE,
-                    failure.message ?: "Controls stream is unavailable.",
-                ).apply { initCause(failure) }
-                else -> throw failure
+        turns.headInvalidations(agentId)
+            .durableHeads { storage.currentHead() }
+            .map { head ->
+                head.revertClock to storage.getSettingsAtOrNull(head.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId)
             }
-        }
-    }
+            .distinctUntilChanged()
+            .collectLatest { (_, key) ->
+                when {
+                    key == null -> emitRevision(AcpOptionsRevision.Unbound)
+                    acp == null -> emitRevision(AcpOptionsRevision.Unavailable)
+                    else -> {
+                        // Invalidate any prior binding before suspending on the new key's first projection read.
+                        if (hasEmitted) {
+                            emitRevision(AcpOptionsRevision.Unavailable)
+                        }
+                        acp.observeConfigOptionsRevision(key).collect { revision ->
+                            emitRevision(revision)
+                        }
+                    }
+                }
+            }
+    }.distinctUntilChanged()
+
     fun content(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         observe(agentId) { streaming.follow(agentId, cursor) }
 

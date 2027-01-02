@@ -83,15 +83,22 @@ internal fun SessionGroupsState.rows(
             val descriptor = envById[envId]
             val envLabel = environmentLabel(descriptor)
             val envExpanded = isEnvironmentExpanded(envId, focus)
+            val envAggregate = environmentAggregates[envId]
+            val envHasDisplayRunning = envAggregate?.let { it.hasRunning || it.hasAwaitingEvent }
+                ?: envGroups.any { it.hasDisplayRunning }
+            val envHasError = envAggregate?.hasError ?: envGroups.any { it.hasError }
+            val envDirectoryCount = envAggregate?.distinctCwdCount
+                ?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt()
+                ?: envGroups.size
             add(
                 SessionGroupRow.EnvironmentHeader(
                     environmentId = envId,
                     title = envLabel,
                     status = descriptor?.status,
                     expanded = envExpanded,
-                    hasDisplayRunning = envGroups.any { it.hasDisplayRunning },
-                    directoryCount = envGroups.size,
-                    hasError = envGroups.any { it.hasError },
+                    hasDisplayRunning = envHasDisplayRunning,
+                    directoryCount = envDirectoryCount,
+                    hasError = envHasError,
                 ),
             )
             if (!envExpanded) return@forEach
@@ -102,17 +109,21 @@ internal fun SessionGroupsState.rows(
                 val cwd = group.cwd
                 val (title, subtitle) = labels.getValue(cwd)
                 val expanded = isDirectoryExpanded(key, focus)
+                val groupAggregate = groupAggregates[key]
+                val groupHasDisplayRunning = groupAggregate?.let { it.hasRunning || it.hasAwaitingEvent }
+                    ?: group.hasDisplayRunning
+                val groupHasError = groupAggregate?.hasError ?: group.hasError
                 add(
                     SessionGroupRow.Header(
                         cwd = cwd,
                         title = title,
                         subtitle = subtitle,
                         expanded = expanded,
-                        hasDisplayRunning = group.hasDisplayRunning,
+                        hasDisplayRunning = groupHasDisplayRunning,
                         environmentId = envId,
                         environmentLabel = envLabel,
                         environmentStatus = descriptor?.status,
-                        hasError = group.hasError,
+                        hasError = groupHasError,
                     ),
                 )
                 if (!expanded) return@groupRows
@@ -128,9 +139,14 @@ internal fun SessionGroupsState.rows(
                         environmentLabel = envLabel,
                     ))
                 }
-                val hidden = page.hiddenCount + (page.entries.count { entry ->
-                    entry.lifecycleKind?.let(::isLifecycleVisible) == true
-                } - entries.size)
+                val hidden = if (groupAggregate != null) {
+                    val distinctShown = entries.mapTo(HashSet(entries.size)) { it.agentId }.size.toLong()
+                    (groupAggregate.total - distinctShown).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                } else {
+                    page.hiddenCount + (page.entries.count { entry ->
+                        entry.lifecycleKind?.let(::isLifecycleVisible) == true
+                    } - entries.size)
+                }
                 if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
                 if (pageLimit(key) > 5) add(SessionGroupRow.Limit(cwd, null, envId))
             }
@@ -143,17 +159,30 @@ internal fun tasksCatalogRows(
     selected: AgentId?,
     environments: List<EnvironmentDescriptor>,
 ): List<SessionGroupRow> {
-    val canShowMore = state.hiddenIdleCount > 0
+    val idleGroup = state.groups?.firstOrNull { it.status == TaskSessionStatus.Idle }
+    val authoritativeIdleTotal = state.totalIdleCount ?: state.bucketCounts?.idle?.total
+    val effectiveHiddenIdleCount = if (authoritativeIdleTotal != null && idleGroup != null) {
+        val loadedDistinctIdleIds = idleGroup.rows.mapTo(HashSet(idleGroup.rows.size)) { it.agentId }.size.toLong()
+        (authoritativeIdleTotal - loadedDistinctIdleIds).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    } else {
+        state.hiddenIdleCount.coerceAtLeast(0)
+    }
+    val canShowMore = effectiveHiddenIdleCount > 0
     val canShowLess = state.idleLimit > InitialTasksIdleLimit
-    val taskGroups = state.groups?.filter {
-        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (canShowMore || canShowLess))
+    val taskGroups = state.groups?.filter { group ->
+        val authoritativeTotal = state.bucketCounts?.get(group.status)?.total ?: group.effectiveCount
+        group.rows.isNotEmpty() ||
+            authoritativeTotal > 0L ||
+            (group.status == TaskSessionStatus.Idle && (canShowMore || canShowLess))
     } ?: return state.failure?.rows() ?: listOf(SessionGroupRow.Loading)
     if (taskGroups.isEmpty()) return state.failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
     return buildList {
         state.failure?.let { addAll(it.rows()) }
         for (group in taskGroups) {
-            add(SessionGroupRow.TaskHeader(group.status, group.rows.size))
+            val bucketTotal = (state.bucketCounts?.get(group.status)?.total ?: group.effectiveCount)
+                .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            add(SessionGroupRow.TaskHeader(group.status, bucketTotal))
             val rowsByEnv = group.rows.groupBy { it.environmentId }
             rowsByEnv.forEach envRows@{ (envId, envEntries) ->
                 val descriptor = envById[envId]
@@ -187,7 +216,7 @@ internal fun tasksCatalogRows(
                 }
             }
             if (group.status == TaskSessionStatus.Idle) {
-                if (canShowMore) add(SessionGroupRow.IdleLimit(state.hiddenIdleCount))
+                if (canShowMore) add(SessionGroupRow.IdleLimit(effectiveHiddenIdleCount))
                 if (canShowLess) add(SessionGroupRow.IdleLimit(null))
             }
         }

@@ -72,9 +72,7 @@ public fun isPrivateBindingCompatible(
 
 /** Returns true when a commit carries encrypted private reasoning or a native compaction artifact. */
 public fun AgentCommit.containsPrivateContent(): Boolean = when (this) {
-    is CompactionPoint.Native -> true
-    is CompactionPoint.Pruned -> items.any { it.containsPrivateContent() }
-    is CompactionPoint.Repaired -> items.any { it.containsPrivateContent() }
+    is CompactionPoint -> artifact is CompactionPoint.Native || active.any { it.containsPrivateContent() }
     is StableReasoning -> !item.encryptedContent.isNullOrEmpty()
     else -> false
 }

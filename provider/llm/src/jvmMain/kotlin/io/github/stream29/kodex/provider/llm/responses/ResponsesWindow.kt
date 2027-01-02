@@ -2,79 +2,11 @@ package io.github.stream29.kodex.provider.llm.responses
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionException
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.*
 import io.github.stream29.kodex.provider.llm.deepseek.*
-import kotlinx.coroutines.CancellationException
-
-internal suspend fun ModelRequest.commitRemoteResponsesWindow(
-    frontier: MainTrackFrontier,
-    settings: KodexAgentSettings,
-    headIndex: Long,
-    sentInput: () -> List<ResponseItem>,
-    compact: suspend () -> CompactionPoint.Native,
-    recoverCipher: suspend (HistoryPosition, Exception) -> Long?,
-    beforeCommit: suspend (Boolean) -> Unit = {},
-    through: HistoryPosition? = null,
-    wrapCheckpoint: ((CompactionPoint.Native) -> CompactionPoint)? = null,
-    rebuild: (suspend (Long, CompactionPoint.Native) -> List<AgentCommit>?)? = null,
-): Long? {
-    requireActiveTurn()
-    val frozenThrough = through ?: if (headIndex > 0L) {
-        storage.getLastCommitsIn(headIndex..headIndex, limit = 1, expectedRevertClock = frontier.revertClock)
-            .lastOrNull()?.position
-    } else {
-        null
-    }
-    val nativeCheckpoint = try {
-        compact()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: Exception) {
-        if (!failure.isInvalidEncryptedContentFailure() || !sentInput().containsPrivateInput()) throw failure
-        val invalidThrough = frozenThrough ?: throw failure
-        return try {
-            recoverCipher(invalidThrough, failure)
-        } catch (error: Exception) {
-            if (error !== failure) error.addSuppressed(failure)
-            throw error
-        }
-    }
-    val initialCheckpoint = wrapCheckpoint?.invoke(nativeCheckpoint) ?: nativeCheckpoint
-    val windowRequiresImage = sentInput().containsImageResponseInput()
-    return storage.commitRetainedView(
-        commits = listOfNotNull(
-            initialCheckpoint,
-            settings.nextContextWindow(),
-        ),
-        through = headIndex,
-        revertClock = frontier.revertClock,
-        rebuild = rebuild?.let { cb -> { newHead -> cb(newHead, nativeCheckpoint) } },
-    ) { batch, head ->
-        requireActiveTurn()
-        beforeCommit(windowRequiresImage || batch.containsImageCommitInput())
-        try {
-            commit(frontier, batch, replayThrough = head)
-        } catch (failure: Exception) {
-            if (checkpointCommitEntered || failure.isNonSwallowableCompactionControlFailure()) throw failure
-            val index = head + 1L
-            val matches = try {
-                currentFrontier() == frontier.copy(mainTrackIndex = index) &&
-                    storage.getCommitsIn(index..index, expectedRevertClock = frontier.revertClock).map { it.commit } == batch
-            } catch (readFailure: Exception) {
-                if (readFailure.isNonSwallowableCompactionControlFailure()) throw readFailure
-                failure.addSuppressed(readFailure)
-                false
-            }
-            if (!matches) throw RecoverableTurnInterruptionException("Remote checkpoint write is unconfirmed.", failure)
-            index
-        }
-    }
-}
 
 internal fun maxHistoryPosition(first: HistoryPosition?, second: HistoryPosition?): HistoryPosition? = when {
     first == null -> second
@@ -83,8 +15,30 @@ internal fun maxHistoryPosition(first: HistoryPosition?, second: HistoryPosition
     else -> second
 }
 
-internal fun ResponsesEvidence.containsImageInput(): Boolean =
-    history.containsImageRetainedInput() || work.containsImageSlotInput()
+internal fun ResponsesEvidence.containsImageInput(): Boolean = history.containsImageRetainedInput() || work.containsImageSlotInput()
+internal fun CompactionPoint.containsWindowImageInput(): Boolean = retainedItems.containsImageRetainedInput() || active.containsImageCommitInput()
+
+internal fun AgentCommit.containsCommitPrivateContent(): Boolean = when (this) {
+    is CompactionPoint -> artifact is CompactionPoint.Native || active.any { it.containsCommitPrivateContent() }
+    is StableReasoning -> !item.encryptedContent.isNullOrEmpty()
+    else -> false
+}
+
+/** Ordered RL33 §6 projection ladder for a single W turn (max 4 distinct projections). */
+internal enum class ResponsesProjectionTier { Original, PrivateOrIdRevoked, CompactedActive, BareHandoff }
+
+internal data class ResponsesWindowSelection(val checkpoint: CompactionPoint, val tier: ResponsesProjectionTier, val projectedCost: Long, val requiresImage: Boolean)
+
+/** Pure RemoteV2 closed-prefix cut; structured progress notes stay out of the remote input. */
+internal data class RemoteCompactionPlan(
+    val prefix: CompactionPrefix,
+    val split: CompactionSplit,
+    val remoteEvidence: ResponsesEvidence,
+    val remoteInput: List<ResponseItem.HistoryItem>,
+    val activeItems: List<AgentCommit>,
+    val privateBinding: CompactionPrivateBinding,
+    val originalCost: Long,
+)
 
 private class WorkSegments(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.DeepSeek?) {
     val boundaries = mutableSetOf<Int>()
@@ -150,16 +104,11 @@ private class WorkSegments(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.De
     }
 }
 
-internal fun responsesToolRanges(
-    slots: List<ReplaySlot>,
-    deepSeekTarget: LlmConfig.DeepSeek? = null,
-): List<IntRange> = WorkSegments(slots, deepSeekTarget).tools
+internal fun responsesToolRanges(slots: List<ReplaySlot>, deepSeekTarget: LlmConfig.DeepSeek? = null): List<IntRange> =
+    WorkSegments(slots, deepSeekTarget).tools
 
-private fun sanitizeReasoning(item: StableReasoning): StableReasoning =
-    item.copy(item = item.item.copy(encryptedContent = null))
-
-private fun hasNonEmptyEncryptedContent(item: StableReasoning): Boolean =
-    !item.item.encryptedContent.isNullOrEmpty()
+private fun sanitizeReasoning(item: StableReasoning): StableReasoning = item.copy(item = item.item.copy(encryptedContent = null))
+private fun hasNonEmptyEncryptedContent(item: StableReasoning): Boolean = !item.item.encryptedContent.isNullOrEmpty()
 
 internal class ResponsesWindow(
     private val settings: KodexAgentSettings,
@@ -173,6 +122,7 @@ internal class ResponsesWindow(
     private val privateInvalidThrough: HistoryPosition? = settings.privateInvalidThrough,
     private val privateBindingGeneration: String? = null,
 ) {
+    private val branch: WindowBranch? = agent?.let { WindowBranch(it, RevertClock(epoch)) }
     private val runner = settings.runner as AgentRunnerSettings.Responses
     private val deepSeekTarget: LlmConfig.DeepSeek? = when {
         protocol.policy === DeepSeekResponses -> config as? LlmConfig.DeepSeek
@@ -185,93 +135,76 @@ internal class ResponsesWindow(
     internal fun currentPrivateBinding(): CompactionPrivateBinding? {
         if (!protocol.policy.nativeCompaction || agent == null) return null
         val generation = privateBindingGeneration?.takeIf(String::isNotBlank) ?: return null
-        return CompactionPrivateBinding(
-            protocol = protocol.name,
-            providerId = config.providerId,
-            model = config.model.value,
-            cwd = settings.cwd,
-            generation = generation,
-            agentId = agent,
-            revertClock = epoch,
-        )
+        return CompactionPrivateBinding(protocol.name, config.providerId, config.model.value, settings.cwd, generation, agent, epoch)
     }
 
     private fun authorizationTarget(invalidThrough: HistoryPosition?): PrivateAuthorizationTarget =
         PrivateAuthorizationTarget(
-            protocol = protocol.name,
-            providerId = config.providerId,
-            model = config.model.value,
-            cwd = settings.cwd,
-            generation = privateBindingGeneration,
-            agentId = agent,
-            revertClock = epoch,
-            protocolAllowsNative = protocol.policy.nativeCompaction,
-            invalidThrough = invalidThrough,
+            protocol.name, config.providerId, config.model.value, settings.cwd, privateBindingGeneration,
+            agent, epoch, protocol.policy.nativeCompaction, invalidThrough,
         )
 
-    private fun pointPrivateTrusted(
-        windowState: CompactionWindowState?,
-        invalidThrough: HistoryPosition?,
-    ): Boolean = isPrivateContentReusable(
-        target = authorizationTarget(invalidThrough),
-        provenance = windowState?.privateBinding,
-        originPosition = checkpointPosition,
-    )
+    internal fun pointPrivateTrusted(windowState: CompactionWindowState?, invalidThrough: HistoryPosition? = privateInvalidThrough): Boolean =
+        isPrivateContentReusable(authorizationTarget(invalidThrough), windowState?.privateBinding, checkpointPosition)
 
-    private fun slotPrivateTrusted(
-        slot: ReplaySlot,
-        windowState: CompactionWindowState?,
-        invalidThrough: HistoryPosition?,
-    ): Boolean {
+    internal fun slotPrivateTrusted(slot: ReplaySlot, windowState: CompactionWindowState?, invalidThrough: HistoryPosition? = privateInvalidThrough): Boolean {
         val origin = slot.origin ?: return pointPrivateTrusted(windowState, invalidThrough)
         return isPrivateContentReusable(authorizationTarget(invalidThrough), slot.privateBinding, origin)
     }
 
-    private fun hasMaskedPrivateContent(
-        evidence: ResponsesEvidence,
-        invalidThrough: HistoryPosition?,
-    ): Boolean {
-        if (evidence.artifact is CompactionPoint.Native && !pointPrivateTrusted(evidence.windowState, invalidThrough)) {
-            return true
-        }
-        return evidence.work.any { slot ->
-            slot.item is StableReasoning &&
-                hasNonEmptyEncryptedContent(slot.item) &&
-                !slotPrivateTrusted(slot, evidence.windowState, invalidThrough)
-        }
-    }
+    internal fun hasMaskedPrivateContent(evidence: ResponsesEvidence, invalidThrough: HistoryPosition? = privateInvalidThrough): Boolean =
+        (evidence.artifact is CompactionPoint.Native && !pointPrivateTrusted(evidence.windowState, invalidThrough)) ||
+            evidence.work.any { it.item is StableReasoning && hasNonEmptyEncryptedContent(it.item) && !slotPrivateTrusted(it, evidence.windowState, invalidThrough) }
 
-    internal fun sanitizeSlot(
-        slot: ReplaySlot,
-        windowState: CompactionWindowState?,
-        invalidThrough: HistoryPosition?,
-    ): ReplaySlot {
+    internal fun hasTrustedPrivateContent(evidence: ResponsesEvidence, invalidThrough: HistoryPosition? = privateInvalidThrough): Boolean =
+        (evidence.artifact is CompactionPoint.Native && evidence.artifact.encryptedContent.isNotBlank() && pointPrivateTrusted(evidence.windowState, invalidThrough)) ||
+            evidence.work.any { it.item is StableReasoning && !it.item.item.encryptedContent.isNullOrBlank() && slotPrivateTrusted(it, evidence.windowState, invalidThrough) }
+
+    internal fun sanitizeSlot(slot: ReplaySlot, windowState: CompactionWindowState?, invalidThrough: HistoryPosition? = privateInvalidThrough): ReplaySlot {
         val item = slot.item
         if (item !is StableReasoning || !hasNonEmptyEncryptedContent(item)) return slot
         val encrypted = item.item.encryptedContent
-        if (encrypted.isNullOrBlank() || !slotPrivateTrusted(slot, windowState, invalidThrough)) {
-            return slot.copy(item = sanitizeReasoning(item))
-        }
-        return slot
+        return if (encrypted.isNullOrBlank() || !slotPrivateTrusted(slot, windowState, invalidThrough)) slot.copy(item = sanitizeReasoning(item)) else slot
     }
 
-    private fun portableArtifact(artifact: CompactionPoint?): CompactionPoint? = when (artifact) {
+    private fun portableArtifact(artifact: CompactionPoint.Artifact?): CompactionPoint.Artifact? = when (artifact) {
         null -> null
-        is CompactionPoint.Native -> {
-            val pos = checkpointPosition
-            if (pos != null) {
-                CompactionPoint.Handoff(pos.commitIndex, pos.partIndex)
-            } else {
-                CompactionPoint.Summary(
-                    "Your context window has been compacted. The preceding messages are selected excerpts from your conversation history.\n\n" +
-                        "Earlier private checkpoint content cannot be replayed on this target.",
-                )
+        is CompactionPoint.Native -> checkpointPosition?.let { CompactionPoint.Handoff(it.commitIndex, it.partIndex) }
+            ?: CompactionPoint.Summary(
+                "Your context window has been compacted. The preceding messages are selected excerpts from your conversation history.\n\n" +
+                    "Earlier private checkpoint content cannot be replayed on this target.",
+            )
+        is CompactionPoint.Summary, is CompactionPoint.Handoff -> artifact
+    }
+
+    private fun projectArtifact(artifact: CompactionPoint.Artifact): List<ResponseItem.HistoryItem> {
+        val state = CompactionWindowState(v = 1)
+        if (deepSeekTarget != null) {
+            val dsArtifact = when (artifact) {
+                is CompactionPoint.Native -> throw ReplayProjectionFailure(0, "DeepSeek cannot read a native checkpoint.")
+                is CompactionPoint.Summary -> artifact
+                is CompactionPoint.Handoff -> {
+                    val id = agent ?: throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
+                    CompactionPoint.Summary(artifact.render(id, epoch))
+                }
+            }
+            return CompactionPoint(emptyList(), dsArtifact, emptyList(), state).toResponseHistoryItems()
+        }
+        if (artifact is CompactionPoint.Handoff && agent == null) {
+            throw ReplayProjectionFailure(-1, "Handoff projection requires current agentId and revertClock.")
+        }
+        val shell = CompactionPoint(emptyList(), artifact, emptyList(), state)
+        return if (agent == null) shell.toResponseHistoryItems() else shell.toResponseHistoryItems(agent, epoch)
+    }
+
+    private fun projectOpenAiWork(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> = buildList {
+        for (commit in commits) {
+            if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) continue
+            when (commit) {
+                is StableReasoning -> if (!commit.item.encryptedContent.isNullOrBlank()) add(commit.item)
+                else -> addAll(if (agent == null) commit.toResponseHistoryItems() else commit.toResponseHistoryItems(agent, epoch))
             }
         }
-        is CompactionPoint.Summary -> artifact.copy(retainedItems = emptyList(), windowState = null)
-        is CompactionPoint.Handoff -> artifact.copy(retainedItems = emptyList(), windowState = null)
-        is CompactionPoint.Pruned, is CompactionPoint.Repaired ->
-            throw ReplayProjectionFailure(0, "Unexpected composite checkpoint artifact.")
     }
 
     private fun projectHistoryItem(item: CompactionRetainedItem): List<ResponseItem.HistoryItem> =
@@ -279,61 +212,84 @@ internal class ResponsesWindow(
             item.toCompactionRetainedResponseHistoryItems()
         } else {
             when (item) {
-                is ToolIntentTitle,
-                is StableSubagentAskEvent,
-                is StableSubagentCompletedEvent,
+                is ToolIntentTitle, is StableSubagentAskEvent, is StableSubagentCompletedEvent,
                 -> item.toCompactionRetainedResponseHistoryItems()
-                is StableUserMessage,
-                is StableAskUserEvent,
-                is StableScheduleEvent,
-                is IndexEvent.NoSteer.ProgressNote,
-                is IndexEvent.NoSteer.SubagentCreated,
-                is AssistantMessage.Commentary,
-                is AssistantMessage.Final,
-                -> projectDeepSeekHistory(
-                    listOf(item),
-                    config.model,
-                    retainedProgress = true,
-                )
+                is StableUserMessage, is StableAskUserEvent, is StableScheduleEvent, is IndexEvent.NoSteer.ProgressNote,
+                is IndexEvent.NoSteer.SubagentCreated, is AssistantMessage.Commentary, is AssistantMessage.Final,
+                -> projectDeepSeekHistory(listOf(item), config.model, retainedProgress = true)
             }
         }
 
-    fun project(evidence: ResponsesEvidence): ResponsesRequestInput =
-        project(evidence, privateInvalidThrough)
+    fun project(evidence: ResponsesEvidence): ResponsesRequestInput = project(evidence, privateInvalidThrough)
+
+    /** Tier 2 pure re-projection after monotonically advancing [privateInvalidThrough]. */
+    fun projectRevokingPrivate(evidence: ResponsesEvidence, invalidThrough: HistoryPosition?): ResponsesRequestInput =
+        project(evidence, maxHistoryPosition(privateInvalidThrough, invalidThrough))
 
     /** A new point follows the frozen frontier. Re-expand its outer state, not old suffix credentials. */
     fun projectCandidate(point: CompactionPoint, through: HistoryPosition): ResponsesRequestInput {
         val next = through.commitIndex + 1L
-        val candidate = ModelWindow(IndexedAgentCommit(next, point), emptyList()).responsesSlots()
+        val candidate = ModelWindow(IndexedAgentCommit(next, point), emptyList()).responsesSlots(branch = branch)
         return ResponsesWindow(
             settings, config, protocol, prefix, tools, agent, epoch,
             HistoryPosition(next, 0), privateInvalidThrough, privateBindingGeneration,
         ).project(candidate)
     }
 
-    private fun project(
-        evidence: ResponsesEvidence,
-        invalidThrough: HistoryPosition?,
-    ): ResponsesRequestInput {
-        if (!protocol.policy.supports(runner, tools)) {
-            throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
+    /** Builds closed-only RemoteV2 input (stripping structured progress) while keeping active work local. */
+    fun prepareRemoteV2(
+        evidence: ResponsesEvidence, capacity: Long? = null, reservedOutputTokens: Long = 0L, rejectedCost: Long? = null,
+    ): RemoteCompactionPlan? {
+        if (!protocol.policy.nativeCompaction || !protocol.policy.supports(runner, tools)) return null
+        if (evidence.work.any { it.item is UnknownWork }) return null
+        val remotePrivateBinding = currentPrivateBinding() ?: return null
+        val split = runCatching { evidence.split(responsesToolRanges(evidence.work, null)) }.getOrNull() ?: return null
+        val rawActiveSlots = evidence.work.subList(split.closed.size, evidence.work.size)
+        val hasClosedContent = split.closed.isNotEmpty() || evidence.history.isNotEmpty() ||
+            evidence.artifact is CompactionPoint.Native || evidence.artifact is CompactionPoint.Summary
+        if (!hasClosedContent || rawActiveSlots.any { it.item is UnknownWork || it.item is CompactionPoint }) return null
+        val rawPrefix = evidence.prefix(split)
+        val remoteEvidence = ResponsesEvidence(
+            history = evidence.history.filterNot { it is IndexEvent.NoSteer.ProgressNote },
+            artifact = evidence.artifact,
+            work = evidence.work.subList(0, split.closed.size).filterNot { it.item is IndexEvent.NoSteer.ProgressNote },
+            groups = emptyList(),
+            windowState = evidence.windowState,
+        )
+        val remoteInput = readable(remoteEvidence, privateInvalidThrough)?.input?.takeIf { it.isNotEmpty() } ?: return null
+        val originalCost = readable(evidence, privateInvalidThrough)?.cost(protocol) ?: return null
+        val ceiling = listOfNotNull(capacity?.let { (it - reservedOutputTokens).coerceAtLeast(0L) }, rejectedCost).minOrNull()
+        if (ceiling != null && originalCost > ceiling) return null
+        val activeItems = rawActiveSlots.map { sanitizeSlot(it, evidence.windowState, privateInvalidThrough).item }
+        return RemoteCompactionPlan(rawPrefix, split, remoteEvidence, remoteInput, activeItems, remotePrivateBinding, originalCost)
+    }
+
+    /** Wraps one RemoteV2 [CompactionPoint.Native] artifact into the single flat [CompactionPoint] and proves shrinkage. */
+    fun wrapRemoteV2Artifact(
+        plan: RemoteCompactionPlan, artifact: CompactionPoint.Native, through: HistoryPosition,
+        capacity: Long? = null, reservedOutputTokens: Long = 0L, rejectedCost: Long? = null,
+        trailingProgress: List<IndexEvent.NoSteer.ProgressNote> = emptyList(),
+    ): CompactionPoint {
+        val point = CompactionPoint(
+            plan.prefix.retainedItems, artifact, plan.activeItems + trailingProgress,
+            CompactionWindowState(v = 1, anchor = plan.prefix.anchor, groups = plan.split.groups, privateBinding = plan.privateBinding),
+        )
+        val cost = projectCandidate(point, through).cost(protocol)
+        val ceiling = listOfNotNull(capacity?.let { (it - reservedOutputTokens).coerceAtLeast(0L) }, rejectedCost).minOrNull()
+        if ((ceiling != null && cost >= ceiling) || cost >= plan.originalCost) {
+            throw ReplayProjectionFailure(0, "Remote checkpoint does not reduce the full replay cost.")
         }
-        if (evidence.ambiguous) {
-            throw ReplayProjectionFailure(0, "Ambiguous legacy checkpoint boundaries.")
-        }
+        return point
+    }
+
+    private fun project(evidence: ResponsesEvidence, invalidThrough: HistoryPosition?): ResponsesRequestInput {
+        if (!protocol.policy.supports(runner, tools)) throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
         val effectiveArtifact = when (val artifact = evidence.artifact) {
             null -> null
-            is CompactionPoint.Native -> {
-                if (pointPrivateTrusted(evidence.windowState, invalidThrough) && artifact.encryptedContent.isNotBlank()) {
-                    artifact.copy(retainedItems = emptyList(), windowState = null)
-                } else {
-                    portableArtifact(artifact)
-                }
-            }
-            is CompactionPoint.Summary -> artifact.copy(retainedItems = emptyList(), windowState = null)
-            is CompactionPoint.Handoff -> artifact.copy(retainedItems = emptyList(), windowState = null)
-            is CompactionPoint.Pruned, is CompactionPoint.Repaired ->
-                throw ReplayProjectionFailure(0, "Unexpected composite checkpoint artifact.")
+            is CompactionPoint.Native ->
+                if (pointPrivateTrusted(evidence.windowState, invalidThrough) && artifact.encryptedContent.isNotBlank()) artifact
+                else portableArtifact(artifact)
+            is CompactionPoint.Summary, is CompactionPoint.Handoff -> artifact
         }
         val sanitizedWork = evidence.work.mapIndexed { index, slot ->
             when (slot.item) {
@@ -343,17 +299,10 @@ internal class ResponsesWindow(
             }
         }
         val historyItems = evidence.history.flatMap(::projectHistoryItem)
+        val artifactItems = effectiveArtifact?.let(::projectArtifact).orEmpty()
         val input = if (deepSeekTarget != null) {
-            val artifactItems = effectiveArtifact?.let {
-                projectDeepSeekHistory(listOf(it).renderHandoffs(agent, epoch), config.model, retainedProgress = true)
-            }.orEmpty()
             val segments = WorkSegments(sanitizedWork, deepSeekTarget)
-            val workItems = projectDeepSeekHistory(
-                sanitizedWork.map { it.item }.renderHandoffs(agent, epoch),
-                config.model,
-                segments.boundaries,
-                retainedProgress = true,
-            )
+            val workItems = projectDeepSeekHistory(sanitizedWork.map { it.item }, config.model, segments.boundaries, retainedProgress = true)
             for ((index, item) in workItems.withIndex()) {
                 val output = when (item) {
                     is ResponseItem.FunctionCallOutput -> item.output
@@ -365,15 +314,10 @@ internal class ResponsesWindow(
                     throw ReplayProjectionFailure(index, "Encrypted tool output cannot be replayed by DeepSeek.")
                 }
             }
-            segments.invalidToolRanges.firstOrNull()?.let {
-                throw ReplayProjectionFailure(it.first, "Incompatible active DeepSeek tool group.")
-            }
+            segments.invalidToolRanges.firstOrNull()?.let { throw ReplayProjectionFailure(it.first, "Incompatible active DeepSeek tool group.") }
             historyItems + artifactItems + workItems
         } else {
-            val modelProjection = ModelHistoryProjection(agent, epoch)
-            val artifactItems = effectiveArtifact?.let { modelProjection.project(listOf(it)) }.orEmpty()
-            val workItems = modelProjection.project(sanitizedWork.map { it.item })
-            historyItems + artifactItems + workItems
+            historyItems + artifactItems + projectOpenAiWork(sanitizedWork.map { it.item })
         }
         return ResponsesRequestInput(responsesRequestInstructions(settings, prefix), input, tools)
     }
@@ -386,45 +330,46 @@ internal class ResponsesWindow(
     }
 
     fun select(
-        evidence: ResponsesEvidence,
-        pointer: CompactionPoint.Handoff,
-        limit: Long?,
-        cause: HandoffCause,
-        capacity: Long?,
-        allowImages: Boolean = true,
-        onRefused: ((HandoffRefusal) -> Unit)? = null,
-    ): CompactionPoint? {
-        if (!protocol.policy.supports(runner, tools)) {
-            throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
-        }
+        evidence: ResponsesEvidence, pointer: CompactionPoint.Handoff, limit: Long?, cause: HandoffCause,
+        capacity: Long?, allowImages: Boolean = true, onRefused: ((HandoffRefusal) -> Unit)? = null,
+        reservedOutputTokens: Long = 0L, rejectedCost: Long? = null, allowBareHandoff: Boolean = true,
+    ): CompactionPoint? = selectDetailed(evidence, pointer, limit, cause, capacity, allowImages, onRefused, reservedOutputTokens, rejectedCost, allowBareHandoff)?.checkpoint
+
+    fun selectDetailed(
+        evidence: ResponsesEvidence, pointer: CompactionPoint.Handoff, limit: Long?, cause: HandoffCause,
+        capacity: Long?, allowImages: Boolean = true, onRefused: ((HandoffRefusal) -> Unit)? = null,
+        reservedOutputTokens: Long = 0L, rejectedCost: Long? = null, allowBareHandoff: Boolean = true,
+    ): ResponsesWindowSelection? {
+        require(reservedOutputTokens >= 0L) { "reservedOutputTokens must be non-negative: $reservedOutputTokens" }
+        if (!protocol.policy.supports(runner, tools)) throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
         val pointerPosition = HistoryPosition(pointer.throughCommitIndex, pointer.throughPartIndex)
         if (cause == HandoffCause.Cipher && !hasMaskedPrivateContent(evidence, privateInvalidThrough)) {
             onRefused?.invoke(HandoffRefusal("Cannot compact: no masked private content requires cipher recovery."))
             return null
         }
 
+        val usableCapacity = capacity?.let { (it - reservedOutputTokens).coerceAtLeast(0L) }
+        val effectiveCapacity = listOfNotNull(usableCapacity, rejectedCost).minOrNull()
         val currentInput = readable(evidence, privateInvalidThrough)
         val currentRequiresImage = currentInput?.containsImageInput() == true || evidence.containsImageInput()
         val currentImageViolation = !allowImages && currentRequiresImage
         val currentCost = currentInput?.cost(protocol)
-        val currentOverflow = capacity != null && currentCost != null &&
-            (currentCost > capacity || cause == HandoffCause.Rejected && currentCost == capacity)
+        val currentOverflow = effectiveCapacity != null && currentCost != null && currentCost >= effectiveCapacity
         val needsRepair = currentInput == null || currentImageViolation || cause == HandoffCause.Cipher
         val hardFailure = currentOverflow || currentInput == null || currentImageViolation
-        val bare = pointer.copy(retainedItems = emptyList(), windowState = null)
+        val bare = CompactionPoint(emptyList(), pointer, emptyList(), CompactionWindowState(v = 1))
         // Never cut a pending generation in half. Only a proved hard failure can
         // substitute the read-back pointer for the entire unrepresentable group.
-        fun lastResort(): CompactionPoint.Handoff? {
-            if (!hardFailure) return null
+        fun lastResort(): ResponsesWindowSelection? {
+            if (!hardFailure || !allowBareHandoff) return null
             val cost = projectCandidate(bare, pointerPosition).cost(protocol)
-            if ((capacity != null && cost >= capacity) ||
+            if ((effectiveCapacity != null && cost >= effectiveCapacity) ||
                 (cause == HandoffCause.Rejected && currentCost != null && cost >= currentCost)) {
                 onRefused?.invoke(HandoffRefusal("The fixed request and history pointer exceed the target budget."))
                 return null
             }
-            return bare
+            return ResponsesWindowSelection(bare, ResponsesProjectionTier.BareHandoff, cost, requiresImage = false)
         }
-        if (evidence.ambiguous) return lastResort()
 
         if (!needsRepair && !currentOverflow && cause == HandoffCause.Soft && limit == null) {
             onRefused?.invoke(HandoffRefusal("Cannot compact: soft compaction is not needed without a token limit."))
@@ -434,9 +379,7 @@ internal class ResponsesWindow(
         val workSegments = WorkSegments(evidence.work, deepSeekTarget)
         val split = evidence.split(workSegments.tools)
         val cut = split.closed.size
-        val activeSlots = evidence.work.subList(cut, evidence.work.size).map {
-            sanitizeSlot(it, evidence.windowState, privateInvalidThrough)
-        }
+        val activeSlots = evidence.work.subList(cut, evidence.work.size).map { sanitizeSlot(it, evidence.windowState, privateInvalidThrough) }
         val activeItems = activeSlots.map { it.item }
         if (activeItems.any { it is UnknownWork || it is CompactionPoint }) return lastResort()
         if (!allowImages && activeItems.containsImageCommitInput()) return lastResort()
@@ -448,38 +391,25 @@ internal class ResponsesWindow(
                 unsupported += index
                 continue
             }
-            val projectable = try {
+            try {
                 projectHistoryItem(item)
-                true
             } catch (failure: ReplayProjectionFailure) {
                 if (failure.position < 0) throw failure
-                false
+                unsupported += index
             }
-            if (!projectable) unsupported += index
         }
-        if (unsupported.isNotEmpty()) {
-            prefix = prefix.excluding(unsupported)
-        }
+        if (unsupported.isNotEmpty()) prefix = prefix.excluding(unsupported)
 
-        val hasTrustedActivePrivate = activeItems.any { it.containsPrivateContent() }
-        fun buildCandidate(current: CompactionPrefix): CompactionPoint {
-            val state = CompactionWindowState(
-                v = 1,
-                anchor = current.anchor,
-                groups = split.groups,
-                privateBinding = if (hasTrustedActivePrivate) currentPrivateBinding() else null,
-                acp = null,
-            )
-            val inner = bare.copy(retainedItems = current.retainedItems)
-            return if (activeItems.isEmpty()) {
-                inner.copy(windowState = state)
-            } else {
-                CompactionPoint.Pruned(listOf(inner) + activeItems, windowState = state)
-            }
-        }
+        val hasTrustedActivePrivate = activeItems.any { it.containsCommitPrivateContent() }
+        val activeTier = if (cause == HandoffCause.Cipher) ResponsesProjectionTier.PrivateOrIdRevoked
+            else ResponsesProjectionTier.CompactedActive
+        fun buildCandidate(current: CompactionPrefix): CompactionPoint = CompactionPoint(
+            current.retainedItems, pointer, activeItems,
+            CompactionWindowState(1, current.anchor, split.groups, if (hasTrustedActivePrivate) currentPrivateBinding() else null),
+        )
 
         val allowFallback = needsRepair || currentOverflow || cause == HandoffCause.Rejected || cause == HandoffCause.Manual
-        var fallback: CompactionPoint? = null
+        var fallback: ResponsesWindowSelection? = null
         while (true) {
             val candidatePoint = buildCandidate(prefix)
             val input = try {
@@ -489,17 +419,19 @@ internal class ResponsesWindow(
                 // Retained history was checked individually. The active segment failed.
                 return fallback ?: lastResort()
             }
-            if (!allowImages && input.containsImageInput()) return fallback ?: lastResort()
+            val inputRequiresImage = input.containsImageInput() || candidatePoint.containsWindowImageInput()
+            if (!allowImages && inputRequiresImage) return fallback ?: lastResort()
             val size = input.cost(protocol)
-            val overCapacity = capacity != null && size >= capacity
+            val overCapacity = effectiveCapacity != null && size >= effectiveCapacity
             val overSoft = cause == HandoffCause.Soft && limit != null && size >= limit
             val noShrink = !needsRepair && currentCost != null && size >= currentCost
             if (!overCapacity && !noShrink) {
-                if (!overSoft) return candidatePoint
-                if (allowFallback && fallback == null) fallback = candidatePoint
+                val selection = ResponsesWindowSelection(candidatePoint, activeTier, size, inputRequiresImage)
+                if (!overSoft) return selection
+                if (allowFallback && fallback == null) fallback = selection
             }
             val tokensToDrop = when {
-                overCapacity && capacity != null -> (size - capacity).coerceAtLeast(1L)
+                overCapacity && effectiveCapacity != null -> (size - effectiveCapacity + 1L).coerceAtLeast(1L)
                 overSoft && limit != null -> (size - limit + 1L).coerceAtLeast(1L)
                 noShrink && currentCost != null -> (size - currentCost + 1L).coerceAtLeast(1L)
                 else -> 1L

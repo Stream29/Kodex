@@ -12,7 +12,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesRequestMod
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
 import io.github.stream29.kodex.openai.client.observationProviderBucket
-import io.github.stream29.kodex.provider.llm.SamplingYieldReason
 
 internal enum class ExitTerminal { Error, Failed, Completed, None, Unknown }
 
@@ -105,115 +104,53 @@ private fun ResponsesAttemptDiagnostics.physical(): String {
     return "$wire/$phase/$result/$mode/${status(httpStatus)}@${startNs / 1_000_000}+${durationNs / 1_000_000}ms"
 }
 
-internal class ResponsesExitStep(
-    private val retries: Int,
-    private val primary: Boolean,
-    private val writes: Int,
-    private val cost: Long,
-    private val traceStart: Int,
-) {
-    private fun physical(trace: ResponsesRequestTrace, facts: ResponsesExitFacts?): String {
-        val attempts = trace.snapshot()
-        val count = attempts.size - traceStart
-        if (count !in 1..2) return "?"
-        val last = attempts.last()
-        if (last.outcome == "Fallback") return "?"
-        if (facts?.transport != null && last.transport != facts.transport.wireName) return "?"
-        if (facts?.mode != null && last.requestMode != null && last.requestMode != facts.mode.wireName) return "?"
-        if (count == 1) return last.physical()
-        val first = attempts[traceStart]
-        if (first.transport != OpenAiResponsesTransport.WebSocketV2.wireName || first.outcome != "Fallback" ||
-            last.transport != OpenAiResponsesTransport.HttpSse.wireName || last.startNs < first.startNs
-        ) return "?"
-        return "${first.physical()}>${last.physical()}"
-    }
-
-    fun render(trace: ResponsesRequestTrace, failure: ResponsesAttemptFailure, action: String): String {
-        val d = failure.diagnostic
-        val facts = failure.exitFacts
-        val wire = runCatching { physical(trace, facts) }.getOrDefault("?")
-        return "r=$retries,primary=$primary,writes=$writes,cost=$cost,next=$action" +
-            ",rejected=${failure.rejected},retry=${failure.retryable},visible=${failure.emittedVisibleOutput}" +
-            ",frame=${facts?.terminal?.name ?: "?"},diag=${status(d?.httpStatus)}/${d?.termination?.name ?: "-"}/${d?.reason?.name ?: "-"}" +
-            ",code=${errorTag(d?.errorCode)},type=${errorTag(d?.errorType)},inc=${incompleteTag(d?.incompleteReason)},wire=$wire"
-    }
+private fun singleAttemptPhysical(trace: ResponsesRequestTrace, facts: ResponsesExitFacts?): String {
+    val attempts = trace.snapshot()
+    if (attempts.size != 1) return "?"
+    val attempt = attempts.single()
+    if (facts?.transport != null && attempt.transport != facts.transport.wireName) return "?"
+    if (facts?.mode != null && attempt.requestMode != null && attempt.requestMode != facts.mode.wireName) return "?"
+    return attempt.physical()
 }
 
-private fun ResponsesExitStep?.entry(trace: ResponsesRequestTrace, failure: ResponsesAttemptFailure, action: String): String =
-    runCatching { this?.render(trace, failure, action) }.getOrNull() ?: "step=?,next=$action"
+/** Bounded closed-vocabulary diagnostic for one failed Responses attempt (safe reasons and metering only). */
+internal fun formatResponsesExitSummary(
+    binding: ResponsesBinding,
+    cost: Long,
+    trace: ResponsesRequestTrace,
+    failure: ResponsesAttemptFailure,
+    slots: ResponsesEvidence,
+    request: ResponsesRequestInput,
+): String? {
+    val d = failure.diagnostic ?: return null
+    if (d.termination != OpenAiFailureTermination.ResponseFailed &&
+        !(d.termination == OpenAiFailureTermination.HttpError && (d.httpStatus == 400 || d.httpStatus == 502))
+    ) return null
+    val facts = failure.exitFacts
+    val bucket = runCatching { binding.target.observationProviderBucket() }.getOrNull() ?: "?"
+    val wire = runCatching { singleAttemptPhysical(trace, facts) }.getOrDefault("?")
+    val counts = if (d.isHttp400) {
+        runCatching { responsesToolCounts(slots.work, request.input, facts) }.getOrDefault(";tools=?")
+    } else ""
+    val head = "[responses-exit:v2;protocol=${binding.protocol.name},provider=$bucket" +
+        ",capacity=${binding.effectiveWindow ?: "?"},cost=$cost" +
+        ",rejected=${failure.rejected},retry=${failure.retryable},visible=${failure.emittedVisibleOutput}" +
+        ",frame=${facts?.terminal?.name ?: "?"}" +
+        ",diag=${status(d.httpStatus)}/${d.termination.name}/${d.reason?.name ?: "-"}" +
+        ",code=${errorTag(d.errorCode)},type=${errorTag(d.errorType)},inc=${incompleteTag(d.incompleteReason)}" +
+        ",wire=$wire"
+    val full = "$head$counts;end]"
+    if (full.length <= 4096) return full
+    val withoutCounts = "$head;tools=truncated;end]"
+    return withoutCounts.takeIf { it.length <= 4096 }
+}
 
-/** Only compact, closed-vocabulary entries cross a safepoint. A yield is not proof of a further send. */
-internal class ResponsesExitEvidence {
-    private var recovery = "initial=?,pending=?"
-    private val yields = mutableListOf<String>()
-    private var omitted = 0
-    private var end: String? = null
-
-    fun start(initialRetries: Int, pending: Int) {
-        recovery = "initial=$initialRetries,pending=$pending"
-    }
-
-    fun yielded(
-        step: ResponsesExitStep?,
-        trace: ResponsesRequestTrace,
-        failure: ResponsesAttemptFailure,
-        reason: SamplingYieldReason,
-        delay: Long?,
-    ) {
-        if (yields.size == 7) {
-            omitted++
-            return
-        }
-        val action = if (delay == null) reason.name else "${reason.name}:${delay}ms"
-        yields += step.entry(trace, failure, action)
-    }
-
-    fun ending(
-        step: ResponsesExitStep?,
-        trace: ResponsesRequestTrace,
-        failure: ResponsesAttemptFailure,
-        thrown: Throwable,
-        slots: ResponsesEvidence,
-        request: ResponsesRequestInput,
-    ) {
-        val d = failure.diagnostic ?: return
-        if (d.termination != OpenAiFailureTermination.ResponseFailed &&
-            !(d.termination == OpenAiFailureTermination.HttpError && (d.httpStatus == 400 || d.httpStatus == 502))
-        ) return
-        val action = if (thrown is ResponsesRetriesExhausted) "Exhausted" else "Stop"
-        val counts = if (d.isHttp400) runCatching {
-            responsesToolCounts(slots.work, request.input, failure.exitFacts)
-        }.getOrDefault(";tools=?") else ""
-        end = step.entry(trace, failure, action) + counts
-    }
-
-    fun attach(thrown: Throwable?, binding: ResponsesBinding?, outcome: String, returned: Boolean) {
-        val last = end ?: return
-        val failure = when (thrown) {
-            is ResponsesAttemptFailure -> thrown
-            is ResponsesRetriesExhausted -> thrown.lastResponseFailure
-            else -> return
-        }
-        val observation = when (outcome) {
-            "OutcomeUnconfirmed" -> "OutcomeUnconfirmed"
-            "Rejected" -> "Rejected"
-            else -> "?"
-        }
-        val bucket = runCatching { binding?.target?.observationProviderBucket() }.getOrNull() ?: "?"
-        val head = "[responses-exit:v1;$recovery,protocol=${binding?.protocol?.name ?: "?"},provider=$bucket,capacity=${binding?.effectiveWindow ?: "?"}"
-        val tail = ";last=$last;obs=$observation,write=${if (returned) "returned" else "unconfirmed"};end]"
-        // Every label is ASCII; never trim through a step, the terminal counts, or a boundary.
-        for (keep in yields.size downTo 0) {
-            val text = buildString {
-                append(head)
-                repeat(keep) { append(";step=").append(yields[it]) }
-                append(";omitted=").append(omitted + yields.size - keep)
-                append(tail)
-            }
-            if (text.length <= 4096) {
-                failure.exitSummary = text
-                return
-            }
-        }
-    }
+internal fun ResponsesAttemptFailure.attachExitSummary(
+    binding: ResponsesBinding,
+    cost: Long,
+    trace: ResponsesRequestTrace,
+    slots: ResponsesEvidence,
+    request: ResponsesRequestInput,
+): ResponsesAttemptFailure = apply {
+    exitSummary = formatResponsesExitSummary(binding, cost, trace, this, slots, request)
 }

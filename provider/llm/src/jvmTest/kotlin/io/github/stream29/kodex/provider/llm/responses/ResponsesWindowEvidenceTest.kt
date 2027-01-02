@@ -3,7 +3,6 @@ package io.github.stream29.kodex.provider.llm.responses
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -16,9 +15,8 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.provider.llm.CompactionSplit
 import io.github.stream29.kodex.provider.llm.appendTestCommits
-import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
-import io.github.stream29.kodex.provider.llm.gemini.GEMINI_STORED_DISPATCH
 import io.github.stream29.kodex.provider.llm.testAssistantMessage
+import io.github.stream29.kodex.provider.llm.testCompactionPoint
 import io.github.stream29.kodex.provider.llm.testCompletedTool
 import io.github.stream29.kodex.provider.llm.testFunctionCall
 import io.github.stream29.kodex.provider.llm.testResponsesSettings
@@ -48,21 +46,27 @@ private fun mediaPair(id: String): Pair<PendingReadMedia, StableReadMedia> {
 }
 
 val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("ACP closure covers only earlier groups; dispatch cursor and usage alone prove nothing") {
+    test("closure covers only earlier groups; usage, invalidation, retries, and alert finals alone prove nothing") {
         val user = testUserMessage("old")
         val active = testUserMessage("same group")
-        val checkpoint = IndexedAgentCommit(1L, CompactionPoint.Pruned(listOf(user)))
-        val cursor = Continuation.Acp("client", AgentCwd("env", "/"), "session", 1L, emptySet())
+        val checkpoint = IndexedAgentCommit(1L, testCompactionPoint(active = listOf(user)))
         fun slots(receipt: AgentCommit) = ModelWindow(checkpoint, listOf(
             IndexedAgentCommit(2L, StableAcpToolCall("external", "inspect")),
             IndexedAgentCommit(3L, active),
             IndexedAgentCommit(3L, receipt, partIndex = 1),
         )).responsesSlots(listOf(testCompletedTool(testFunctionCall("new", "new"), "a"))).work
-        for (receipt in listOf(cursor, cursor.copy(waitingForAskIds = null), LlmRequestMeta.Usage(10))) {
+        val alertFinal = AssistantMessage.Final(
+            listOf(io.github.stream29.kodex.openai.ContentItem.OutputText("alert")),
+            alertKind = "quota",
+        )
+        for (receipt in listOf<AgentCommit>(
+            Continuation.Invalid("switch_llm"),
+            StableRetry(1, "retry"),
+            LlmRequestMeta.Usage(10),
+            alertFinal,
+        )) {
             assertTrue(slots(receipt).none { it.delivered })
         }
-        val handover = slots(cursor.copy(waitingForAskIds = setOf(AskId(4))))
-        assertEquals(listOf(true, false, false, false), handover.map { it.delivered })
         for (receipt in listOf(
             LlmRequestMeta.Response(10L, 1L, 1L, timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn),
             testAssistantMessage("final"), Completed.Success,
@@ -105,7 +109,7 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
 
         val inbound = testUserMessage("input")
         val window = ModelWindow(
-            IndexedAgentCommit(1L, CompactionPoint.Summary("old ".repeat(1000))),
+            IndexedAgentCommit(1L, testCompactionPoint(CompactionPoint.Summary("old ".repeat(1000)))),
             listOf(
                 IndexedAgentCommit(2L, secret), IndexedAgentCommit(2L, receipt, partIndex = 1),
                 IndexedAgentCommit(3L, inbound),
@@ -115,7 +119,7 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         val point = assertNotNull(replay(through = HistoryPosition(1L, 0)).select(
             active, CompactionPoint.Handoff(3L, 0), null, HandoffCause.Manual, null,
         ))
-        assertEquals(source, point.windowState?.privateBinding)
+        assertEquals(source, point.windowState.privateBinding)
         val written = ModelWindow(IndexedAgentCommit(4L, point), emptyList()).responsesSlots()
         val actual = ResponsesWindow(
             settings, config, protocol, "", emptyList(), id, 0L, HistoryPosition(4L, 0),
@@ -130,19 +134,23 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         val d1 = testUserMessage("suffix-u")
         val note = IndexEvent.NoSteer.ProgressNote("step-1")
         val title = ToolIntentTitle("read_media")
-        val handoff = CompactionPoint.Handoff(100L, 0, listOf(title, u0))
         val state = CompactionWindowState(
             v = 1,
             anchor = 1,
             groups = listOf(CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)),
         )
-        val checkpoint = CompactionPoint.Pruned(listOf(handoff, u1), windowState = state)
+        val checkpoint = CompactionPoint(
+            retainedItems = listOf(title, u0),
+            artifact = CompactionPoint.Handoff(100L, 0),
+            active = listOf(u1),
+            windowState = state,
+        )
 
         suspend fun build(prefixPoints: Int): ResponsesEvidence {
             val s = InMemoryKodexAgentStorage(testResponsesSettings(), AgentId(701))
             repeat(prefixPoints) { i ->
                 s.appendTestCommits(testUserMessage("noise-$i"))
-                s.appendTestCommits(CompactionPoint.Summary("old-$i"))
+                s.appendTestCommits(testCompactionPoint(CompactionPoint.Summary("old-$i")))
             }
             s.appendTestCommits(checkpoint)
             s.appendTestCommits(d1, note)
@@ -157,7 +165,6 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         assertEquals(empty.work.map { it.copy(origin = null) }, deep.work.map { it.copy(origin = null) })
         assertEquals(empty.groups, deep.groups)
         assertEquals(empty.windowState, deep.windowState)
-        assertEquals(empty.ambiguous, deep.ambiguous)
         assertEquals(listOf<CompactionRetainedItem>(title, u0), empty.history)
         assertEquals(CompactionPoint.Handoff(100L, 0), empty.artifact)
         assertEquals(listOf<AgentCommit>(u1, d1, note), empty.work.map { it.item })
@@ -170,8 +177,10 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
     test("same-group checkpoint excludes parts before it and keeps parts after it") {
         val uActive = testUserMessage("active")
         val uAfter = testUserMessage("after")
-        val checkpoint = CompactionPoint.Pruned(
-            listOf(CompactionPoint.Handoff(1L, 0), uActive),
+        val checkpoint = CompactionPoint(
+            retainedItems = emptyList(),
+            artifact = CompactionPoint.Handoff(1L, 0),
+            active = listOf(uActive),
             windowState = CompactionWindowState(
                 v = 1,
                 groups = listOf(CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)),
@@ -304,7 +313,7 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         // Without windowState annotation, a checkpoint-internal User is never guessed as inbound.
         val legacyCheckpoint = IndexedAgentCommit(
             1L,
-            CompactionPoint.Pruned(listOf(CompactionPoint.Handoff(1L, 0), same)),
+            testCompactionPoint(CompactionPoint.Handoff(1L, 0), active = listOf(same)),
         )
         val legacyEvidence = ModelWindow(legacyCheckpoint, emptyList()).responsesSlots()
         assertEquals(listOf(false), legacyEvidence.work.map { it.inbound })
@@ -317,8 +326,10 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         val (_, t1) = mediaPair("c1")
         val (_, t2) = mediaPair("c2")
         val unknown = UnknownWork(buildJsonObject {})
-        val checkpoint = CompactionPoint.Pruned(
-            items = listOf(CompactionPoint.Handoff(1L, 0), r, t1, t2, unknown),
+        val checkpoint = CompactionPoint(
+            retainedItems = emptyList(),
+            artifact = CompactionPoint.Handoff(1L, 0),
+            active = listOf(r, t1, t2, unknown),
             windowState = CompactionWindowState(
                 v = 1,
                 groups = listOf(
@@ -351,50 +362,62 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         )
     }
 
-    test("ambiguous legacy checkpoint refuses split and prefix without inferring delivery") {
-        val h1 = CompactionPoint.Handoff(1L, 0)
-        val h2 = CompactionPoint.Handoff(2L, 0)
+    test("flat checkpoint rejects nested CompactionPoint and keeps UnknownWork protected without inferring delivery") {
+        val inner = testCompactionPoint(CompactionPoint.Handoff(1L, 0))
         val u = testUserMessage("u")
-        val ambiguousPoint = CompactionPoint.Repaired(listOf(h1, u, h2))
-        val evidence = ModelWindow(IndexedAgentCommit(3L, ambiguousPoint), emptyList()).responsesSlots()
-        assertTrue(evidence.ambiguous)
-        assertTrue(evidence.history.isEmpty())
-        assertNull(evidence.artifact)
-        assertEquals(listOf<AgentCommit>(h1, u, h2), evidence.work.map { it.item })
-        assertTrue(evidence.work.all { !it.delivered && !it.inbound && it.origin == null && it.generation == null && it.group == null })
-        assertFailsWith<IllegalStateException> { evidence.split() }
-        assertFailsWith<IllegalStateException> { evidence.prefix(CompactionSplit(emptyList(), emptyList(), emptyList())) }
+        assertFailsWith<IllegalArgumentException> {
+            CompactionPoint(emptyList(), CompactionPoint.Handoff(2L, 0), listOf(inner), CompactionWindowState(v = 1))
+        }
+        val unknown = UnknownWork(buildJsonObject {})
+        val cp = testCompactionPoint(CompactionPoint.Handoff(2L, 0), active = listOf(u, unknown))
+        val evidence = ModelWindow(
+            IndexedAgentCommit(3L, cp),
+            listOf(IndexedAgentCommit(4L, successReceipt("r1"))),
+        ).responsesSlots()
+        assertEquals(listOf(true, false), evidence.work.map { it.delivered })
+        val split = evidence.split()
+        assertEquals(listOf<AgentCommit>(u), split.closed)
+        assertEquals(listOf<AgentCommit>(unknown), split.active)
     }
 
-    test("Gemini stored dispatch requires a preceding step inside the same window") {
+    test("Gemini delivery requires a clean model-step group closed by a later success receipt or Completed.Success") {
         val u1 = testUserMessage("u1")
-        val u2 = testUserMessage("u2")
         val step = StableGeminiModelSteps(scope = "gemini", steps = emptyList(), callIds = emptyList(), readableMessageCount = 0)
-        val storedWithoutPrev = listOf(
+        val dispatchOnly = listOf(
             IndexedAgentCommit(2L, u1, partIndex = 0),
-            IndexedAgentCommit(3L, successReceipt("g1", outcome = "Gemini:DispatchPending", reason = GEMINI_STORED_DISPATCH), partIndex = 0),
+            IndexedAgentCommit(3L, successReceipt("g1", outcome = "Gemini:DispatchPending"), partIndex = 0),
+            IndexedAgentCommit(4L, step, partIndex = 0),
+        )
+        assertEquals(listOf(false), ModelWindow(null, dispatchOnly).responsesSlots().work.map { it.delivered })
+
+        val receiptBeforeSteps = listOf(
+            IndexedAgentCommit(2L, u1, partIndex = 0),
+            IndexedAgentCommit(4L, successReceipt("g1", outcome = "Gemini:Success"), partIndex = 0),
+            IndexedAgentCommit(4L, step, partIndex = 1),
+        )
+        assertEquals(listOf(false), ModelWindow(null, receiptBeforeSteps).responsesSlots().work.map { it.delivered })
+
+        val failedGroup = listOf(
+            IndexedAgentCommit(2L, u1, partIndex = 0),
             IndexedAgentCommit(4L, step, partIndex = 0),
             IndexedAgentCommit(4L, successReceipt("g1", outcome = "Gemini:Success"), partIndex = 1),
+            IndexedAgentCommit(4L, Completed.Failure("boom"), partIndex = 2),
         )
-        assertEquals(listOf(false), ModelWindow(null, storedWithoutPrev).responsesSlots().work.map { it.delivered })
+        assertEquals(listOf(false), ModelWindow(null, failedGroup).responsesSlots().work.map { it.delivered })
 
-        val storedWithPrev = listOf(
+        val closedByReceipt = listOf(
             IndexedAgentCommit(2L, u1, partIndex = 0),
-            IndexedAgentCommit(3L, step, partIndex = 0),
-            IndexedAgentCommit(4L, u2, partIndex = 0),
-            IndexedAgentCommit(5L, successReceipt("g2", outcome = "Gemini:DispatchPending", reason = GEMINI_STORED_DISPATCH), partIndex = 0),
-            IndexedAgentCommit(6L, step, partIndex = 0),
-            IndexedAgentCommit(6L, successReceipt("g2", outcome = "Gemini:Success"), partIndex = 1),
-        )
-        assertEquals(listOf(false, true), ModelWindow(null, storedWithPrev).responsesSlots().work.map { it.delivered })
-
-        val pure = listOf(
-            IndexedAgentCommit(2L, u1, partIndex = 0),
-            IndexedAgentCommit(3L, successReceipt("g3", outcome = "Gemini:DispatchPending", reason = GEMINI_PURE_DISPATCH), partIndex = 0),
             IndexedAgentCommit(4L, step, partIndex = 0),
-            IndexedAgentCommit(4L, successReceipt("g3", outcome = "Gemini:Success"), partIndex = 1),
+            IndexedAgentCommit(4L, successReceipt("g2", outcome = "Gemini:Success"), partIndex = 1),
         )
-        assertEquals(listOf(true), ModelWindow(null, pure).responsesSlots().work.map { it.delivered })
+        assertEquals(listOf(true), ModelWindow(null, closedByReceipt).responsesSlots().work.map { it.delivered })
+
+        val closedByCompleted = listOf(
+            IndexedAgentCommit(2L, u1, partIndex = 0),
+            IndexedAgentCommit(4L, step, partIndex = 0),
+            IndexedAgentCommit(4L, Completed.Success, partIndex = 1),
+        )
+        assertEquals(listOf(true), ModelWindow(null, closedByCompleted).responsesSlots().work.map { it.delivered })
     }
 
     test("suffix settlement covers D and delta while keeping interrupted generation atomic without mislabeling steers") {
@@ -428,8 +451,10 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
         val spawnArgs = SpawnTerminalArguments(cmd = "echo build", name = "Build runner", timeout = 30L)
         val spawnPending = PendingSpawnTerminal("spawn-1", null, spawnArgs)
         val spawnDone = StableSpawnTerminal("spawn-1", null, spawnArgs, StableSpawnTerminalResult.Failure("boom"))
-        val checkpoint = CompactionPoint.Handoff(
-            1L, 0, listOf(oldUser),
+        val checkpoint = CompactionPoint(
+            retainedItems = listOf(oldUser),
+            artifact = CompactionPoint.Handoff(1L, 0),
+            active = emptyList(),
             windowState = CompactionWindowState(v = 1, anchor = 0),
         )
         val suffix = listOf(
@@ -453,7 +478,6 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
     test("empty window and assistant-only suffix keep evidence strictly local") {
         val empty = ModelWindow(null, emptyList()).responsesSlots()
         assertTrue(empty.history.isEmpty() && empty.artifact == null && empty.work.isEmpty() && empty.groups.isEmpty())
-        assertFalse(empty.ambiguous)
         val split = empty.split()
         assertTrue(split.closed.isEmpty() && split.active.isEmpty() && split.groups.isEmpty())
         assertEquals(emptyList(), empty.prefix(split).retainedItems)
@@ -467,7 +491,7 @@ val responsesWindowEvidenceTest by testSuite(compartment = { TestCompartment.Con
             noReceipt.prefix(CompactionSplit(emptyList(), emptyList(), emptyList()))
         }
         assertFailsWith<IllegalArgumentException> {
-            ModelWindow(null, listOf(IndexedAgentCommit(1L, CompactionPoint.Summary("bad")))).responsesSlots()
+            ModelWindow(null, listOf(IndexedAgentCommit(1L, testCompactionPoint(CompactionPoint.Summary("bad"))))).responsesSlots()
         }
         assertFailsWith<IllegalArgumentException> {
             ModelWindow(IndexedAgentCommit(1L, assistant), emptyList()).responsesSlots()

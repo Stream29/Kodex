@@ -177,8 +177,14 @@ class BusinessV015GoldenTest {
         golden(
             TurnState.serializer(),
             TurnState.Active(TurnLeaseId("lease-1"), stream.turnClock, TurnPhase.RequestLlm(stream)),
-            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}},"geminiDrainFrontier":null}""",
+            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}}}""",
         )
+        assertFailsWith<IllegalArgumentException> {
+            BusinessJson.decode(
+                TurnState.serializer(),
+                """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}},"geminiDrainFrontier":null}""",
+            )
+        }
         golden(
             ControlsSnapshot.serializer(),
             ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock, resume = false))),

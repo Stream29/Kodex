@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.CommandClaim
 import io.github.stream29.kodex.environment.host.CommandEnqueueResult
-import io.github.stream29.kodex.environment.host.CommandFinishResult
 import io.github.stream29.kodex.environment.host.CommandPeek
 import io.github.stream29.kodex.environment.host.CommandRoute
 import io.github.stream29.kodex.environment.host.EnvironmentCommandStore
@@ -210,20 +209,15 @@ public class RedisEnvironmentCommandStore(
             if (isAcpPreparationKey(key)) return false
             return run(admitCommand, key) != null
         }
-        override suspend fun finish(key: String, reply: String): CommandFinishResult {
+        override suspend fun finish(key: String, reply: String) {
             val suffix = if (key.startsWith(replyKeyPrefix)) key.substring(replyKeyPrefix.length) else ""
             val separator = suffix.indexOf(':')
-            val result = if (separator > 0 && separator < suffix.lastIndex && separator == suffix.lastIndexOf(':')) {
+            if (separator > 0 && separator < suffix.lastIndex && separator == suffix.lastIndexOf(':')) {
                 val callerReplicaId = suffix.substring(0, separator)
                 run(finishCall, key, reply, "$replyChannelPrefix$callerReplicaId", key)
             } else {
                 // Older callers subscribe directly to their request key.
                 run(finishCall, key, reply, key, "1")
-            }
-            return when (result) {
-                "ok" -> CommandFinishResult.Written
-                "already_settled" -> CommandFinishResult.AlreadySettled
-                else -> CommandFinishResult.Unconfirmed
             }
         }
     }
@@ -348,10 +342,9 @@ private val readReply = RedisLuaScript(
 
 private val finishCall = RedisLuaScript(
     """
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] then return nil end
     local state = redis.call('GET', KEYS[3])
-    if state and string.sub(state, 1, 1) == '{' then return 'already_settled' end
-    if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 'unconfirmed' end
-    if state ~= 'claimed' and state ~= 'running' then return 'unconfirmed' end
+    if state ~= 'claimed' and state ~= 'running' then return nil end
     redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[2])
     redis.call('PUBLISH', ARGV[4], ARGV[5])
     return 'ok'

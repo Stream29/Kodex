@@ -84,47 +84,24 @@ public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
         .singleOrNull()
         ?.let { AgentCwd(it[AgentsTable.cwdEnvironment], it[AgentsTable.cwdPath]) }
 
-private const val CatalogFrontierSql =
-    "CASE WHEN parent_agent_id IS NULL THEN agent_history_frontier(agent_id) ELSE NULL END"
-private const val ReadCommittedGuardSql =
-    "pg_catalog.current_setting('transaction_isolation') = 'read committed'"
-
-/** Records the timestamp and root catalog frontier of a commit group in the same READ COMMITTED transaction. */
+/** Records the timestamp of a commit group in the same READ COMMITTED transaction (delegates to v0.24.0 helper). */
 public fun JdbcTransaction.touchAgentTimestamps(
     agentId: AgentId,
     commitIndex: Long,
     timestamp: Instant,
 ) {
-    val jdbc = connection.connection as Connection
-    val createdClause = if (commitIndex == 1L) "created_at = ?,\n            " else ""
-    val updated = jdbc.prepareStatement(
-        """
-        UPDATE agents
-        SET ${createdClause}updated_at = ?,
-            catalog_frontier = $CatalogFrontierSql
-        WHERE agent_id = ? AND $ReadCommittedGuardSql
-        """.trimIndent(),
-    ).use { stmt ->
-        val ts = timestamp.toJavaInstant().atOffset(ZoneOffset.UTC)
-        var nextParam = 1
-        if (commitIndex == 1L) stmt.setObject(nextParam++, ts)
-        stmt.setObject(nextParam++, ts)
-        stmt.setInt(nextParam, agentId.value)
-        stmt.executeUpdate()
-    }
-    check(updated == 1) { "Missing Agent $agentId or transaction isolation is not READ COMMITTED." }
+    touchAgentTimestampsV34InTx(agentId, commitIndex, timestamp)
 }
 
 /**
  * Atomically updates an Agent's execution binding and monotonically advances `terminal_auth_floor`
  * to `GREATEST(terminal_auth_floor, terminal_session_clock)` whenever `cwd_environment` changes.
- * Only recomputes `catalog_frontier` when [recomputeCatalogFrontier] is true (e.g. from [recomputeAgentExecution]).
  */
 internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
     agentId: Int,
     settings: KodexAgentSettings,
     timestamps: Pair<Instant?, Instant?>? = null,
-    recomputeCatalogFrontier: Boolean = false,
+    requireReadCommitted: Boolean = false,
 ): Int {
     val jdbc = connection.connection as Connection
     val encodedProvider = OpenAiJsonCodec.encodeToString(
@@ -132,8 +109,7 @@ internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
         settings.runner.providerConfig,
     )
     val timestampClause = if (timestamps != null) ",\n            created_at = ?,\n            updated_at = ?" else ""
-    val frontierClause = if (recomputeCatalogFrontier) ",\n            catalog_frontier = $CatalogFrontierSql" else ""
-    val isolationGuard = if (recomputeCatalogFrontier) " AND $ReadCommittedGuardSql" else ""
+    val isolationGuard = if (requireReadCommitted) " AND pg_catalog.current_setting('transaction_isolation') = 'read committed'" else ""
     return jdbc.prepareStatement(
         """
         UPDATE agents
@@ -143,7 +119,7 @@ internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
             END,
             cwd_environment = ?,
             cwd_path = ?,
-            provider_config = ?::jsonb$timestampClause$frontierClause
+            provider_config = ?::jsonb$timestampClause
         WHERE agent_id = ?$isolationGuard
         """.trimIndent(),
     ).use { stmt ->
@@ -165,45 +141,11 @@ internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
 }
 
 /**
- * Rebuilds the execution binding, timestamps, and root catalog frontier from retained history after a revert or fork.
- * Empty history clears both timestamps but retains the last execution binding.
+ * Rebuilds the execution binding and timestamps from retained history after a revert or fork
+ * (delegates to v0.24.0 helper without touching retired `catalog_frontier`).
  */
 public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boolean) {
-    val id = agentId.value
-    val decodedSettings = latestAgentSettings(id)
-
-    fun boundaryTimestamp(order: SortOrder): Instant? = AgentCommitsTable
-        .select(AgentCommitsTable.createdAt)
-        .where { AgentCommitsTable.agentId eq id }
-        .orderBy(AgentCommitsTable.commitIndex to order, AgentCommitsTable.partIndex to order)
-        .limit(1)
-        .singleOrNull()
-        ?.get(AgentCommitsTable.createdAt)
-
-    val createdAt = boundaryTimestamp(SortOrder.ASC)
-    val updatedAt = boundaryTimestamp(SortOrder.DESC)
-    val updated = if (decodedSettings != null) {
-        updateAgentExecutionBindingInTx(id, decodedSettings, createdAt to updatedAt, recomputeCatalogFrontier = true)
-    } else {
-        val jdbc = connection.connection as Connection
-        jdbc.prepareStatement(
-            """
-            UPDATE agents
-            SET created_at = ?,
-                updated_at = ?,
-                catalog_frontier = $CatalogFrontierSql
-            WHERE agent_id = ? AND $ReadCommittedGuardSql
-            """.trimIndent(),
-        ).use { stmt ->
-            if (createdAt != null) stmt.setObject(1, createdAt.toJavaInstant().atOffset(ZoneOffset.UTC))
-            else stmt.setNull(1, Types.TIMESTAMP_WITH_TIMEZONE)
-            if (updatedAt != null) stmt.setObject(2, updatedAt.toJavaInstant().atOffset(ZoneOffset.UTC))
-            else stmt.setNull(2, Types.TIMESTAMP_WITH_TIMEZONE)
-            stmt.setInt(3, id)
-            stmt.executeUpdate()
-        }
-    }
-    check(updated == 1) { "Missing ${if (isRoot) "root Agent" else "Subagent"} $agentId or transaction isolation is not READ COMMITTED." }
+    recomputeAgentExecutionV34InTx(agentId, isRoot)
 }
 
 internal fun latestAgentSettings(id: Int): KodexAgentSettings? =

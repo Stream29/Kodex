@@ -277,10 +277,19 @@ public sealed interface FailureBatchReceipt {
     public val commitIndex: Long
     public val ackableSourceEventIds: Set<String>
 
+    /**
+     * `true` iff the committing transaction verified the locked positive `turnClock` and canonical
+     * `turn-failure:<revertClock>:<turnClock>` receipt and confirmed
+     * `cancelling_handoff_pending = false` under the same write lock (never inferred from
+     * `turn_status = 'parked'`; §3.4).
+     */
+    public val cancellingHandoffCleared: Boolean
+
     /** The primary failure source was already committed on a `Completed.Failure` row at [commitIndex]. */
     public data class AlreadyCommitted(
         override val commitIndex: Long,
         override val ackableSourceEventIds: Set<String>,
+        override val cancellingHandoffCleared: Boolean,
     ) : FailureBatchReceipt {
         init {
             require(commitIndex > 0L) { "commitIndex must be positive: $commitIndex." }
@@ -292,12 +301,156 @@ public sealed interface FailureBatchReceipt {
         override val commitIndex: Long,
         public val commits: List<AgentCommit>,
         override val ackableSourceEventIds: Set<String>,
+        override val cancellingHandoffCleared: Boolean,
     ) : FailureBatchReceipt {
         init {
             require(commitIndex > 0L) { "commitIndex must be positive: $commitIndex." }
             require(commits.isNotEmpty()) { "Written failure batch must not be empty." }
         }
     }
+}
+
+/**
+ * Encodes the canonical durable `source_event_id` (`"turn-failure:<revertClock>:<turnClock>"`)
+ * proving that positive [turnClock] in timeline generation [revertClock] committed its
+ * `Completed.Failure` settlement receipt (§3.4).
+ */
+public fun turnFailureReceiptSourceEventId(
+    revertClock: RevertClock,
+    turnClock: TurnClock,
+): String {
+    require(turnClock.value > 0L) {
+        "Turn failure receipt requires a positive turnClock, got ${turnClock.value}."
+    }
+    return "turn-failure:${revertClock.value}:${turnClock.value}"
+}
+
+/**
+ * Authoritative durable turn and cancelling-handoff state sampled from the storage's current agent
+ * record (§3.4). [turnOpen] and [cancellingHandoffPending] are orthogonal: `turnOpen == false`
+ * never proves that a cancelling handoff obligation for [turnClock] has been cleared.
+ */
+public data class TurnHandoffStatus(
+    public val revertClock: RevertClock,
+    public val turnClock: TurnClock,
+    public val turnOpen: Boolean,
+    public val cancellingHandoffPending: Boolean,
+) {
+    init {
+        require(!turnOpen || turnClock.value > 0L) {
+            "An open turn requires turnClock > 0, got ${turnClock.value}."
+        }
+        require(!cancellingHandoffPending || turnClock.value > 0L) {
+            "A pending cancelling handoff requires turnClock > 0, got ${turnClock.value}."
+        }
+    }
+
+    /**
+     * Returns `true` iff this snapshot proves the durable handoff obligation for [expectedTurnClock]
+     * is cleared (`turnClock == expectedTurnClock && !cancellingHandoffPending`). Never infers
+     * clearance from `!turnOpen` and never matches a different or non-positive turn clock.
+     */
+    public fun isHandoffClearedFor(expectedTurnClock: TurnClock): Boolean =
+        expectedTurnClock.value > 0L &&
+            turnClock == expectedTurnClock &&
+            !cancellingHandoffPending
+}
+
+/**
+ * Four-branch durable settlement receipt for same-turn inherited cancelling settlement (§3.4):
+ * [Written], [AlreadySettled], [SuccessWon], and [Unconfirmed].
+ *
+ * Only [Written], [AlreadySettled], and [SuccessWon] prove that the storage write transaction
+ * verified locked `turn_clock == k` and committed `cancelling_handoff_pending = false` (never
+ * inferred from `turn_status = 'parked'`), authorizing Redis `releaseAndWake(..., stopSettled = true)`.
+ * [Unconfirmed] preserves both PG `cancelling_handoff_pending` and Redis retained state.
+ */
+public sealed interface CancellingHandoffSettlementReceipt {
+    /** `true` iff the storage transaction proved `turn_clock == k && !cancelling_handoff_pending`. */
+    public val allowsStopSettledRelease: Boolean
+        get() = this !is Unconfirmed
+
+    /**
+     * [MutableKodexAgentStorage.commitFailureBatchIfAt] (`FailureBatchPlan.Write`) persisted the
+     * real `Completed.Failure` batch and cleared `cancelling_handoff_pending = false` for
+     * [turnClock] in the same transaction.
+     */
+    public data class Written(
+        public val revertClock: RevertClock,
+        public val turnClock: TurnClock,
+        public val receipt: FailureBatchReceipt.Written,
+    ) : CancellingHandoffSettlementReceipt {
+        init {
+            require(turnClock.value > 0L) {
+                "Written handoff settlement requires a positive turnClock, got ${turnClock.value}."
+            }
+            require(receipt.cancellingHandoffCleared) {
+                "Written handoff settlement requires receipt.cancellingHandoffCleared == true."
+            }
+        }
+    }
+
+    /**
+     * Non-write settlement outcomes returned by
+     * [MutableKodexAgentStorage.settleCancellingHandoffByEvidence]: never appends history, never
+     * advances `durableVersion`, and never emits synthetic completion events (§3.4).
+     */
+    public sealed interface NonWrite : CancellingHandoffSettlementReceipt
+
+    /**
+     * Storage verified an existing `Completed.Failure` row carrying
+     * `source_event_id = "turn-failure:<revertClock>:<turnClock>"` in the current valid history of
+     * locked [revertClock] and cleared `cancelling_handoff_pending = false` for [turnClock] in the
+     * same transaction without appending history or advancing `durableVersion`.
+     */
+    public data class AlreadySettled(
+        public val revertClock: RevertClock,
+        public val turnClock: TurnClock,
+        public val commitIndex: Long,
+        public val ackableSourceEventIds: Set<String> = emptySet(),
+    ) : NonWrite {
+        init {
+            require(turnClock.value > 0L) {
+                "AlreadySettled handoff settlement requires a positive turnClock, got ${turnClock.value}."
+            }
+            require(commitIndex > 0L) {
+                "AlreadySettled handoff settlement requires a positive commitIndex, got $commitIndex."
+            }
+        }
+    }
+
+    /**
+     * Storage verified under the write lock that the latest effective main-track execution state in
+     * locked [revertClock] is `Completed.Success` at [successCommitIndex] strictly greater than
+     * the valid `successLowerBound` for [revertClock], and conditionally cleared
+     * `cancelling_handoff_pending = false` for [turnClock] without appending a synthetic failure,
+     * advancing `durableVersion`, or emitting completion events.
+     */
+    public data class SuccessWon(
+        public val revertClock: RevertClock,
+        public val turnClock: TurnClock,
+        public val successCommitIndex: MainTrackCommitIndex,
+    ) : NonWrite {
+        init {
+            require(turnClock.value > 0L) {
+                "SuccessWon handoff settlement requires a positive turnClock, got ${turnClock.value}."
+            }
+            require(successCommitIndex > 0L) {
+                "SuccessWon handoff settlement requires a positive successCommitIndex, got $successCommitIndex."
+            }
+        }
+    }
+
+    /**
+     * Clock alignment, valid `successLowerBound`, or terminal proof could not be established under
+     * the write lock; `cancelling_handoff_pending` was not cleared and Redis retained state must
+     * remain intact.
+     */
+    public data class Unconfirmed(
+        public val actualRevertClock: RevertClock,
+        public val actualTurnClock: TurnClock,
+        public val cancellingHandoffPending: Boolean,
+    ) : NonWrite
 }
 
 /** Role-tagged `source_event_id` prefix for standalone explicit user `Resume` keyed by delivery ID. */
@@ -532,7 +685,7 @@ public fun isManualCompactionPreReclaimCommit(commit: AgentCommit): Boolean =
  * pre-reclaim commit group.
  *
  * Requires exactly one `Continuation.Invalid(compaction_detach)` part, forbids terminal compaction
- * parts (`CompactionPoint`, `CompactionRejected`) or live `Continuation.Acp` cursors in the same
+ * parts (`CompactionPoint`, `CompactionRejected`) or active continuations in the same
  * group, and binds only that exact part index (preserving multi-part groups such as a trailing
  * `Snapshot.AskUser`). Never emits a `control:` source ID.
  */
@@ -544,8 +697,8 @@ public fun manualCompactionPreReclaimSourceMap(
     require(commits.none { it is CompactionPoint || it is IndexEvent.NoSteer.CompactionRejected }) {
         "Manual compaction pre-reclaim batch must not contain terminal compaction commits."
     }
-    require(commits.none { it is Continuation.Acp }) {
-        "Manual compaction pre-reclaim batch must not retain or write an active ACP continuation."
+    require(commits.none { it is Continuation && it !is Continuation.Invalid }) {
+        "Manual compaction pre-reclaim must not establish a continuation."
     }
     val invalidIndices = commits.indices.filter { commits[it] is Continuation.Invalid }
     require(invalidIndices.size == 1) {

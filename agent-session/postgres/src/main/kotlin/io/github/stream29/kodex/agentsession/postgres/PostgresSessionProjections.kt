@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentIds
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
@@ -102,8 +103,10 @@ internal class PostgresSessionProjections(
             )
 
     suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
-        val (rows, states) = database.suspendTransaction(dispatcher) {
-            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        val (rows, states) = database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
             requireOpen()
             val entries = selectCatalogRows(includeArchived, catalogColumns)
                 .map { it.toPostgresSessionCatalogRow() }
@@ -114,8 +117,10 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary> {
-        val rows = database.suspendTransaction(dispatcher) {
-            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        val rows = database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
             requireOpen()
             selectCatalogRows(includeArchived, summaryColumns)
                 .map { it.toPostgresSessionSummaryRow() to it[SessionCatalogViewTable.frontierIsError] }
@@ -135,8 +140,10 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
-        val (page, pageIds) = database.suspendTransaction(dispatcher) {
-            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        val (page, pageIds) = database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
             requireOpen()
             val rows = with(AgentsTable) {
                 val parent = query.parentAgentId?.let { parentAgentId eq it.value }
@@ -180,8 +187,10 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
-        val (row, state) = database.suspendTransaction(dispatcher) {
-            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        val (row, state) = database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
             requireOpen()
             requireRoot(rootAgentId)
             val entry = SessionCatalogViewTable.select(catalogColumns)
@@ -208,9 +217,12 @@ internal class PostgresSessionProjections(
         block: JdbcTransaction.() -> SessionArchiveResult?,
     ): SessionArchiveResult? = database.suspendTransactionWithAfterCommit(
         dispatcher = dispatcher,
+        isolation = PostgresTransactionIsolation.ReadCommitted,
         block = {
             requireOpen()
-            block()
+            withProjectionChanges {
+                block()
+            }
         },
         afterCommit = { if (it?.changed == true) publish() },
     )

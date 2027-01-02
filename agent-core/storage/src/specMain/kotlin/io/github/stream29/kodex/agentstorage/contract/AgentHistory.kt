@@ -8,12 +8,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.encoding.Decoder
-import kotlinx.serialization.encoding.Encoder
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -239,28 +235,21 @@ public sealed interface AgentHistoryQuery {
 
 /**
  * Preserves the original position, time and ordinary event. A checkpoint is only a [CompactionCut]:
- * Native, Pruned and Repaired carry only their kind, Summary keeps the exact text and Handoff
+ * Native and None carry only their kind, Summary keeps the exact text and Handoff
  * keeps both original through coordinates. No recovery data or command association survives.
- * Empty fields in the legacy wire shape are placeholders, not evidence about stored values.
  * Never use these cuts for replay, prefix recomputation, persistence or command acknowledgement.
  *
  * @throws IllegalArgumentException if [commitIndex] is not positive or [partIndex] is negative.
  */
-@Serializable(with = HistoryDisplayRowSerializer::class)
+@Serializable
 public data class HistoryDisplayRow(
     public val commitIndex: Long,
     public val commit: HistoryDisplayEvent,
     public val createdAt: Instant = Instant.DISTANT_PAST,
     public val partIndex: Int = 0,
 ) {
+    @kotlinx.serialization.Transient
     public val position: HistoryPosition = HistoryPosition(commitIndex, partIndex)
-}
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-internal expect object HistoryDisplayRowSerializer : KSerializer<HistoryDisplayRow> {
-    override val descriptor: SerialDescriptor
-    override fun serialize(encoder: Encoder, value: HistoryDisplayRow)
-    override fun deserialize(decoder: Decoder): HistoryDisplayRow
 }
 
 @Serializable

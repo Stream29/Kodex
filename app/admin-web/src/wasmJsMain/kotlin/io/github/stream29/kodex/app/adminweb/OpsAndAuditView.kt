@@ -1073,7 +1073,7 @@ private fun SystemPolicySection(
     AdminCard {
         SectionHeader(
             title = "后台实例只读状态",
-            subtitle = "脱敏后的运行参数、数据库版本与实体计数",
+            subtitle = "脱敏后的运行参数、软件版本、数据库结构版本与实体计数",
             actions = {
                 OutlinedButton(
                     onClick = { reloadStatus() },
@@ -1126,33 +1126,55 @@ private fun SystemPolicySection(
                     ) { Text("重试") }
                 }
             }
-            KeyValueRow("版本", snap.version, monospace = true)
+            val schemaVersion = snap.schemaVersion
+            val hasCompleteCounts = snap.postgresHealthy &&
+                schemaVersion != null &&
+                snap.invitationsEnabled != null &&
+                snap.tenantCount != null &&
+                snap.activeUserCount != null &&
+                snap.deletingUserCount != null &&
+                snap.activeDeviceTokenCount != null &&
+                snap.activeSessionCount != null &&
+                snap.pendingInvitationCount != null
+            val pgStatusText = when {
+                !snap.postgresHealthy -> "未连通"
+                schemaVersion == null -> "已连通（结构版本与统计不可用）"
+                !hasCompleteCounts -> "已连通（统计不可用）"
+                else -> "已连通（健康）"
+            }
+            val schemaVersionText = when {
+                !snap.postgresHealthy -> "不可用（数据库未连通）"
+                schemaVersion != null -> schemaVersion
+                else -> "不可用"
+            }
+            val countsStatusText = when {
+                !snap.postgresHealthy -> "不可用（数据库未连通）"
+                hasCompleteCounts -> "可用"
+                schemaVersion == null -> "不可用（结构版本未通过核验或不可用）"
+                else -> "不可用"
+            }
+            KeyValueRow("软件版本", snap.version, monospace = true)
+            KeyValueRow("数据库结构版本", schemaVersionText, monospace = snap.postgresHealthy && schemaVersion != null)
             KeyValueRow("监听地址", "${snap.bindHost}:${snap.bindPort}", monospace = true)
             KeyValueRow("TLS", if (snap.tlsEnabled) "已启用" else "未启用")
             KeyValueRow("显式 insecureHttp", if (snap.insecureHttp) "是" else "否")
             KeyValueRow("可信代理数", snap.trustedProxyCount.toString())
             KeyValueRow("管理会话 TTL", "${snap.sessionTtlSeconds} 秒")
-            val schemaVersion = snap.schemaVersion
-            val pgStatusText = when {
-                !snap.postgresHealthy -> "异常"
-                schemaVersion != null -> "健康 (Schema v$schemaVersion)"
-                else -> "健康"
-            }
             KeyValueRow("PostgreSQL", pgStatusText)
             KeyValueRow("Redis", if (snap.redisHealthy) "健康" else "异常")
             HorizontalDivider()
-            val hasCounts = schemaVersion != null
-            val tenantCount = if (hasCounts) snap.tenantCount else null
-            val activeUserCount = if (hasCounts) snap.activeUserCount else null
-            val deletingUserCount = if (hasCounts) snap.deletingUserCount else null
-            val activeDeviceTokenCount = if (hasCounts) snap.activeDeviceTokenCount else null
-            val activeSessionCount = if (hasCounts) snap.activeSessionCount else null
-            val pendingInvitationCount = if (hasCounts) snap.pendingInvitationCount else null
+            val tenantCount = if (hasCompleteCounts) snap.tenantCount else null
+            val activeUserCount = if (hasCompleteCounts) snap.activeUserCount else null
+            val deletingUserCount = if (hasCompleteCounts) snap.deletingUserCount else null
+            val activeDeviceTokenCount = if (hasCompleteCounts) snap.activeDeviceTokenCount else null
+            val activeSessionCount = if (hasCompleteCounts) snap.activeSessionCount else null
+            val pendingInvitationCount = if (hasCompleteCounts) snap.pendingInvitationCount else null
             val userCountsText = if (activeUserCount != null && deletingUserCount != null) {
                 "$activeUserCount / $deletingUserCount"
             } else {
                 "不可用"
             }
+            KeyValueRow("实体统计状态", countsStatusText)
             KeyValueRow("租户数", tenantCount?.toString() ?: "不可用")
             KeyValueRow("活跃 / 删除中用户", userCountsText)
             KeyValueRow("活跃设备令牌", activeDeviceTokenCount?.toString() ?: "不可用")

@@ -11,7 +11,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 
 private val stableEventJson = Json
 
@@ -134,9 +133,14 @@ val stableCleanEventSerializationTest by testSuite {
             AssistantMessage.Final(
                 listOf(ContentItem.OutputText("answer")),
             ),
-            CompactionPoint.Native(
-                id = compaction.id,
-                encryptedContent = compaction.encryptedContent,
+            CompactionPoint(
+                retainedItems = emptyList(),
+                artifact = CompactionPoint.Native(
+                    id = compaction.id,
+                    encryptedContent = compaction.encryptedContent,
+                ),
+                active = emptyList(),
+                windowState = CompactionWindowState(v = 1),
             ),
         )
 
@@ -148,13 +152,15 @@ val stableCleanEventSerializationTest by testSuite {
                 stableEventJson.decodeFromString<IndexCommit>(encoded),
             )
         }
+        val compactionJson = stableEventJson
+            .parseToJsonElement(
+                stableEventJson.encodeToString<IndexCommit>(entries[2]),
+            )
+            .jsonObject
+        assertEquals(JsonPrimitive("CompactionPoint.Window"), compactionJson["type"])
         assertEquals(
-            JsonPrimitive("CompactionPoint.Native"),
-            stableEventJson
-                .parseToJsonElement(
-                    stableEventJson.encodeToString<IndexCommit>(entries[2]),
-                )
-                .jsonObject["type"],
+            JsonPrimitive("Native"),
+            compactionJson.getValue("artifact").jsonObject["type"],
         )
         assertEquals(
             listOf(compaction),

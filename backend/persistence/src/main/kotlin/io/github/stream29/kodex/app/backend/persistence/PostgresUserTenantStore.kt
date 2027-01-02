@@ -2,7 +2,11 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeExclusiveLock
+import io.github.stream29.kodex.agentsession.postgres.currentProjectionChanges
+import io.github.stream29.kodex.agentsession.postgres.withProjectionChanges
+import io.github.stream29.kodex.app.sessioncatalog.contract.ProjectionOwner
 import io.github.stream29.kodex.auth.AuthReason
 import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.AuthTransaction
@@ -256,10 +260,15 @@ public class PostgresUserTenantStore(
         TenantInfo(caller.tenantId, tenant[AuthTenants.name], tenant[AuthTenants.createdAt], tenant[AuthTenants.updatedAt])
     }
 
-    override suspend fun members(caller: UserContext): List<TenantMemberInfo> = database.suspendTransaction {
+    override suspend fun members(caller: UserContext): List<TenantMemberInfo> = database.suspendTransaction(
+        isolation = if (caller.role.canManageTenant) {
+            PostgresTransactionIsolation.ReadCommitted
+        } else {
+            PostgresTransactionIsolation.Default
+        },
+    ) {
         if (caller.role.canManageTenant) {
             // G127 holds FOR UPDATE on the caller's users row until commit; wait under READ COMMITTED before reading the roster.
-            exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             checkedTenantRow(caller, lock = ForUpdateOption.PostgreSQL.ForKeyShare)
         } else {
             checkedTenantRow(caller)
@@ -399,43 +408,81 @@ public class PostgresUserTenantStore(
         }
     }
 
-    override suspend fun finishRemoval(fence: RemovalFence): (suspend () -> Unit)? = database.suspendTransaction {
-        exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        val owner = fence.owner
-        val match = with(AuthUsers) {
-            (userId eq owner.userId.value) and (tenantId eq owner.tenantId.value) and (deletingAt eq fence.deletingAt)
-        }
-        if (AuthUsers.select(AuthUsers.userId).where { match }.forUpdate().singleOrNull() == null) return@suspendTransaction null
-        val jdbc = connection.connection as Connection
-        val roots = jdbc.ownedAgents(owner, rootsOnly = true)
-        roots.forEach { acquireSessionTreeExclusiveLock(it) }
-        val agents = jdbc.ownedAgents(owner, rootsOnly = false)
-        val schedules = jdbc.prepareStatement("SELECT schedule_id FROM schedules WHERE root_agent_id = ANY(?)").use { stmt ->
-            stmt.setObject(1, roots.map { it.value }.toIntArray())
-            stmt.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getLong(1)) } }
-        }
-        val targets = settleMemberEvents(owner.tenantId, agents)
-        val cleanup = effects.prepareCleanup(this, fence, agents)
-        if (targets.isNotEmpty()) {
-            jdbc.prepareStatement("SELECT 1 FROM pending_events WHERE event_id = ANY(?) AND payload IS NULL LIMIT 1").use { stmt ->
-                stmt.setObject(1, targets.toTypedArray())
-                stmt.executeQuery().use { check(!it.next()) { "Unsettled member deletion events" } }
+    override suspend fun finishRemoval(fence: RemovalFence): (suspend () -> Unit)? = database.suspendTransaction(
+        isolation = PostgresTransactionIsolation.ReadCommitted,
+    ) {
+        withProjectionChanges {
+            val owner = fence.owner
+            val match = with(AuthUsers) {
+                (userId eq owner.userId.value) and (tenantId eq owner.tenantId.value) and (deletingAt eq fence.deletingAt)
             }
+            if (AuthUsers.select(AuthUsers.userId).where { match }.forUpdate().singleOrNull() == null) {
+                return@withProjectionChanges null
+            }
+            val jdbc = connection.connection as Connection
+            val roots = jdbc.ownedAgents(owner, rootsOnly = true)
+            roots.forEach { acquireSessionTreeExclusiveLock(it) }
+            val agents = jdbc.ownedAgents(owner, rootsOnly = false)
+            val schedules = jdbc.prepareStatement("SELECT schedule_id FROM schedules WHERE root_agent_id = ANY(?)").use { stmt ->
+                stmt.setObject(1, roots.map { it.value }.toIntArray())
+                stmt.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getLong(1)) } }
+            }
+            val targets = settleMemberEvents(owner.tenantId, agents)
+            val cleanup = effects.prepareCleanup(this, fence, agents)
+            if (targets.isNotEmpty()) {
+                jdbc.prepareStatement("SELECT 1 FROM pending_events WHERE event_id = ANY(?) AND payload IS NULL LIMIT 1").use { stmt ->
+                    stmt.setObject(1, targets.toTypedArray())
+                    stmt.executeQuery().use { check(!it.next()) { "Unsettled member deletion events" } }
+                }
+            }
+            jdbc.cancelAwaitTimeouts(agents)
+            cancelScheduleJobsInOrder(schedules)
+            check(deleteFencedUserAndMarkProjectionDeleted(fence))
+            insertAdminAuditLogTx(
+                tx = this,
+                sourceIp = "worker",
+                action = "user.delete.finish",
+                targetType = "user",
+                targetId = owner.userId.value,
+                outcome = "succeeded",
+                rawDetail = mapOf("tenantId" to owner.tenantId.value),
+            )
+            cleanup
         }
-        jdbc.cancelAwaitTimeouts(agents)
-        cancelScheduleJobsInOrder(schedules)
-        check(AuthUsers.deleteWhere { match } == 1)
-        insertAdminAuditLogTx(
-            tx = this,
-            sourceIp = "worker",
-            action = "user.delete.finish",
-            targetType = "user",
-            targetId = owner.userId.value,
-            outcome = "succeeded",
-            rawDetail = mapOf("tenantId" to owner.tenantId.value),
-        )
-        cleanup
     }
+}
+
+/**
+ * Confirms deletion of a fenced `users` row (`deleting_at == fence.deletingAt`) inside the caller's
+ * active transaction and marks the user's personal projection lanes as confirmed-deleted on the
+ * active [io.github.stream29.kodex.agentsession.postgres.ProjectionTransactionChanges] collector
+ * (`markUserDeleted`), relying on PostgreSQL `ON DELETE CASCADE` without auto-provisioning lanes or
+ * flushing early (§2.1, §2.3, U07).
+ *
+ * Returns `true` iff the fenced `users` row was deleted; returns `false` without marking deleted
+ * when the fence did not match. Fails closed if `projection_lane` flush has already started or if no
+ * transaction collector is bound.
+ */
+public fun JdbcTransaction.deleteFencedUserAndMarkProjectionDeleted(
+    fence: RemovalFence,
+): Boolean {
+    val collector = currentProjectionChanges()
+    collector.assertBeforeLaneFlush("deleteFencedUserAndMarkProjectionDeleted")
+    val owner = fence.owner
+    val deleted = AuthUsers.deleteWhere {
+        (userId eq owner.userId.value) and
+            (tenantId eq owner.tenantId.value) and
+            (deletingAt eq fence.deletingAt)
+    }
+    if (deleted == 0) return false
+    check(deleted == 1) { "Expected at most one deleted user row for ${owner.userId}, got $deleted." }
+    collector.markUserDeleted(
+        ProjectionOwner(
+            tenantId = owner.tenantId,
+            ownerUserId = owner.userId,
+        ),
+    )
+    return true
 }
 
 private fun Connection.cancelAwaitTimeouts(agents: Set<AgentId>) {

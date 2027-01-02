@@ -4,13 +4,24 @@ import io.github.stream29.kodex.agentruntime.contract.awaitsSpawnTerminal
 import io.github.stream29.kodex.agentruntime.contract.isCurrentProgressNote
 import io.github.stream29.kodex.agentruntime.contract.isStaleProgressNote
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 
 internal enum class ControlSelectionMode { ToolPending, TerminalAwait, Ready }
+
+internal enum class SelectedControlKind { Corrupted, StaleProgressNote, ReadyProgressNote, MainControl }
 
 internal data class SelectedControlEntry(
     val entry: QueuedControlEntry,
@@ -39,13 +50,61 @@ internal fun selectRunnable(
 ): SelectedControlEntry? = selectRunnable(
     snapshot,
     revertClock,
-    when {
-        phase is AgentState.ToolPending -> ControlSelectionMode.ToolPending
-        phase.awaitsSpawnTerminal() ->
-            ControlSelectionMode.TerminalAwait
-        else -> ControlSelectionMode.Ready
-    },
+    selectionModeFor(phase),
 )
+
+internal fun selectionModeFor(phase: AgentState): ControlSelectionMode = when {
+    phase is AgentState.ToolPending -> ControlSelectionMode.ToolPending
+    phase.awaitsSpawnTerminal() -> ControlSelectionMode.TerminalAwait
+    else -> ControlSelectionMode.Ready
+}
+
+internal fun SelectedControlEntry.kind(revertClock: RevertClock): SelectedControlKind = when {
+    entry is QueuedControlEntry.Corrupted -> SelectedControlKind.Corrupted
+    entry.isStaleProgressNote(revertClock) -> SelectedControlKind.StaleProgressNote
+    entry.isCurrentProgressNote(revertClock) -> SelectedControlKind.ReadyProgressNote
+    else -> SelectedControlKind.MainControl
+}
+
+/** Valid FIFO prefix stopping at the first corrupted entry barrier. */
+internal fun RawControlsSnapshot.validPrefixBeforeCorrupted(): List<QueuedControlEntry.Valid> = buildList {
+    for (entry in entries) add((entry as? QueuedControlEntry.Valid) ?: break)
+}
+
+internal fun TurnControl.matchesRevertClock(revertClock: RevertClock): Boolean =
+    targetRevertClock == null || targetRevertClock == revertClock
+
+internal fun TurnControl.AwaitTimeout.matchesActiveWait(
+    phase: AgentState,
+    revertClock: RevertClock,
+): Boolean = targetRevertClock == revertClock && when (val timeoutAnchor = anchor) {
+    is AwaitTimeoutAnchor.Builtin -> phase is AgentState.AwaitPending && phase.events.any { it.callId == timeoutAnchor.callId }
+    is AwaitTimeoutAnchor.Acp -> false
+}
+
+internal fun List<PendingRecord>.hasActiveAwaitForEvent(eventId: String): Boolean = any { record ->
+    record is PendingAwaitRecord && !record.hasImmediateOutcome && when (record) {
+        is PendingAwait -> eventId in record.arguments.eventIds.orEmpty()
+        is PendingSpawnTerminalAwait -> eventId == DynamicEventId.Exited(record.terminalId).encode()
+    }
+}
+
+internal fun QueuedControlEntry.Valid.steerSourceEventIdOrNull(): String? {
+    val steer = control as? TurnControl.Steer ?: return null
+    return steer.sourceEventId ?: deliveryId?.let { "control-delivery:$it" } ?: "control:${steer.commandId}"
+}
+
+internal fun TurnControl.Steer.bodylessRevocationEventIdOrNull(): String? {
+    if (occurredEvent != null) return null
+    val observed = events.singleOrNull() as? Work.Event.DynamicEventObserved ?: return null
+    return observed.takeIf { it.notice.isEmpty() && it.payload == null }?.eventId
+}
+
+internal fun TurnControl.Steer.pureListenerEventIdOrNull(self: AgentId?): String? {
+    if (self == null || ownerAgentId == self) return null
+    val observed = events.singleOrNull() as? Work.Event.DynamicEventObserved ?: return null
+    return observed.eventId
+}
 
 internal fun selectRunnable(
     snapshot: RawControlsSnapshot,

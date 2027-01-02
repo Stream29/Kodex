@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
-import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfigSerializer
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStatus
+import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
@@ -23,6 +26,28 @@ private class RecordedLlmConfigColumnType : ColumnType<RecordedLlmConfig>() {
     }
 }
 
+/**
+ * Decodes and validates PostgreSQL `agents.turn_status` (`'parked'`, `'open'`, `'interrupted'`)
+ * against the database invariant `turn_status = 'parked' OR turn_clock > 0`.
+ */
+public fun parsePostgresTurnStatus(
+    raw: String?,
+    turnClock: TurnClock,
+    agentId: AgentId,
+): TurnStatus {
+    val status = when (raw) {
+        TurnStatus.Parked.wireName -> TurnStatus.Parked
+        TurnStatus.Open.wireName -> TurnStatus.Open
+        TurnStatus.Interrupted.wireName -> TurnStatus.Interrupted
+        null -> error("agents.turn_status returned NULL for $agentId.")
+        else -> error("Unknown agents.turn_status '$raw' for $agentId.")
+    }
+    check(status == TurnStatus.Parked || turnClock.value > 0L) {
+        "Inconsistent agents row for $agentId: turn_status='${status.wireName}' with turn_clock=${turnClock.value}."
+    }
+    return status
+}
+
 /** Canonical Exposed table mapping for `agents`. */
 public object AgentsTable : Table("agents") {
     public val agentId: Column<Int> = integer("agent_id").autoIncrement()
@@ -40,11 +65,18 @@ public object AgentsTable : Table("agents") {
     public val terminalSessionClock: Column<Long> = long("terminal_session_clock").default(0L)
     public val terminalAuthFloor: Column<Long> = long("terminal_auth_floor").default(0L)
     public val turnClock: Column<Long> = long("turn_clock").default(0L)
-    public val turnOpen: Column<Boolean> = bool("turn_open").default(false)
+    public val turnStatus: Column<String> = text("turn_status").default(TurnStatus.Parked.wireName)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<RecordedLlmConfig> = registerColumn("provider_config", RecordedLlmConfigColumnType())
-    public val catalogFrontier: Column<String?> = text("catalog_frontier").nullable()
+    public val durablePhase: Column<String> = text("durable_phase")
+    public val hasPendingAsk: Column<Boolean> = bool("has_pending_ask")
+    public val rootAgentId: Column<Int> = integer("root_agent_id")
+    public val headCommitIndex: Column<Long> = long("head_commit_index")
+    public val durableVersion: Column<Long> = long("durable_version")
+    public val childCount: Column<Long> = long("child_count")
+    public val activityAt: Column<Instant?> = instantWithTimeZone("activity_at").nullable()
+    public val cancellingHandoffPending: Column<Boolean> = bool("cancelling_handoff_pending").default(false)
 
     override val primaryKey: PrimaryKey = PrimaryKey(agentId)
 }

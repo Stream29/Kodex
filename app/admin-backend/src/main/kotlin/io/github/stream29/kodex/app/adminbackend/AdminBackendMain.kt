@@ -19,25 +19,27 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
+import io.github.stream29.kodex.app.backend.persistence.ExpectedRedisKeyRoots
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
+import io.github.stream29.kodex.app.backend.persistence.TargetReleaseDirectiveConfig
+import io.github.stream29.kodex.app.backend.persistence.TargetReleaseDirectiveGate
 import io.github.stream29.kodex.app.backend.persistence.authRemovalPublisher
 import io.github.stream29.kodex.app.backend.persistence.authRevocationAllPublisher
 import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
-import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
+import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchemaPhase
 import io.github.stream29.kodex.app.backend.persistence.withAdminCommitHints
 import io.github.stream29.kodex.auth.CloudTlsConfig
+import io.github.stream29.kodex.auth.resolveRoleRedisKeyRoots
 import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 
@@ -105,35 +107,40 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
     private val redisTlsCaCert: String? by option("--redis-tls-ca-cert", envvar = "KODEX_REDIS_TLS_CA_CERT")
     private val redisTlsInsecure: Boolean by option("--redis-tls-insecure", envvar = "KODEX_REDIS_TLS_INSECURE")
         .flag(default = false)
-    private val commandAdmissionNamespace: String by option(
+    private val commandAdmissionNamespace: String? by option(
         "--command-admission-namespace", envvar = "KODEX_COMMAND_ADMISSION_NAMESPACE",
-    ).default("default")
+    )
     private val turnKeyPrefix: String by option("--turn-key-prefix", envvar = "KODEX_TURN_KEY_PREFIX")
-        .default("kodex:turn")
-    private val presealFile: String? by option(
-        "--preseal-file",
-        envvar = "KODEX_PRESEAL_FILE",
-        help = "Optional read-only H3/maintenance pre-seal directive JSON file path (HU39 L50)",
+        .default(AdminBackendConfig.DefaultTurnKeyPrefix)
+    private val turnAdmissionKeyPrefix: String? by option(
+        "--turn-admission-key-prefix", envvar = "KODEX_TURN_ADMISSION_KEY_PREFIX",
     )
-    private val presealStateFile: String? by option(
-        "--preseal-state-file",
-        envvar = "KODEX_PRESEAL_STATE_FILE",
-        help = "Writable disk emptyDir path persisting highest pre-seal generation (required when --preseal-file is set)",
+    private val migrationDirectiveDir: String? by option(
+        "--migration-directive-dir", envvar = "KODEX_MIGRATION_DIRECTIVE_DIR",
     )
-    private val presealStatusFile: String? by option(
-        "--preseal-status-file",
-        envvar = "KODEX_PRESEAL_STATUS_FILE",
-        help = "Optional local JSON status file path updated with pre-seal and in-flight join state",
+    private val migrationStateFile: String? by option(
+        "--migration-state-file", envvar = "KODEX_MIGRATION_STATE_FILE",
     )
-    private val presealImageDigest: String? by option(
-        "--preseal-image-digest",
-        envvar = "KODEX_PRESEAL_IMAGE_DIGEST",
-        help = "Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when --preseal-file is set)",
+    private val migrationOperationId: String? by option(
+        "--migration-operation-id", envvar = "KODEX_MIGRATION_OPERATION_ID",
     )
-    private val presealBootstrapFile: String? by option(
-        "--preseal-bootstrap-file",
-        envvar = "KODEX_PRESEAL_BOOTSTRAP_FILE",
-        help = "Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization",
+    private val migrationPlanSha256: String? by option(
+        "--migration-plan-sha256", envvar = "KODEX_MIGRATION_PLAN_SHA256",
+    )
+    private val expectedArtifactDigest: String? by option(
+        "--expected-artifact-digest", envvar = "KODEX_EXPECTED_ARTIFACT_DIGEST",
+    )
+    private val migrationMinGeneration: Long? by option(
+        "--migration-min-generation", envvar = "KODEX_MIGRATION_MIN_GENERATION",
+    ).long()
+    private val migrationBootstrapFile: String? by option(
+        "--migration-bootstrap-file", envvar = "KODEX_MIGRATION_BOOTSTRAP_FILE",
+    )
+    private val expectedTurnAdmissionKeyPrefix: String? by option(
+        "--expected-turn-admission-key-prefix", envvar = "KODEX_EXPECTED_TURN_ADMISSION_KEY_PREFIX",
+    )
+    private val expectedCommandAdmissionNamespace: String? by option(
+        "--expected-command-admission-namespace", envvar = "KODEX_EXPECTED_COMMAND_ADMISSION_NAMESPACE",
     )
 
     override fun run() {
@@ -143,6 +150,23 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
             tlsCert != null || tlsKey != null -> throw IllegalArgumentException("Both --tls-cert and --tls-key must be supplied together.")
             else -> null
         }
+        val migrationModeConfigured = migrationDirectiveDir != null ||
+            migrationStateFile != null ||
+            migrationOperationId != null ||
+            migrationPlanSha256 != null ||
+            expectedArtifactDigest != null ||
+            migrationMinGeneration != null ||
+            migrationBootstrapFile != null ||
+            expectedTurnAdmissionKeyPrefix != null ||
+            expectedCommandAdmissionNamespace != null
+        val (resolvedRedisRoots, expectedOrderRoots) = resolveAdminRedisKeyRoots(
+            migrationModeConfigured = migrationModeConfigured,
+            turnKeyPrefix = turnKeyPrefix,
+            turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+            commandAdmissionNamespace = commandAdmissionNamespace,
+            expectedTurnAdmissionKeyPrefix = expectedTurnAdmissionKeyPrefix,
+            expectedCommandAdmissionNamespace = expectedCommandAdmissionNamespace,
+        )
         val config = AdminBackendConfig(
             host = host,
             port = port,
@@ -152,15 +176,11 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
             publicBaseUrl = publicBaseUrl,
             staticDir = staticDir?.trim()?.takeIf(String::isNotEmpty),
             sessionTtlSeconds = sessionTtlSeconds,
-            commandAdmissionNamespace = commandAdmissionNamespace,
-            turnKeyPrefix = turnKeyPrefix,
+            commandAdmissionNamespace = resolvedRedisRoots.commandAdmissionNamespace,
+            turnKeyPrefix = resolvedRedisRoots.turnKeyPrefix,
+            turnAdmissionKeyPrefix = resolvedRedisRoots.turnAdmissionKeyPrefix,
+            expectedOrderRedisRoots = expectedOrderRoots,
             adminToken = adminToken,
-            // Pass raw values without coercing explicit blank strings to null (fail-fast P1-1).
-            presealFilePath = presealFile,
-            presealStateFilePath = presealStateFile,
-            presealStatusFilePath = presealStatusFile,
-            presealImageDigest = presealImageDigest,
-            presealBootstrapFilePath = presealBootstrapFile,
         )
         val proxies = validateAdminTransport(config)
         val sslMode = when (pgSslMode.trim().lowercase()) {
@@ -170,6 +190,22 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
             "verify-full" -> PostgresSslMode.VerifyFull
             else -> throw IllegalArgumentException("Invalid PostgreSQL sslmode: '$pgSslMode'")
         }
+        AdminBackendBuildInfo.verifyPrePoolVersionResources()
+        val directiveConfig = TargetReleaseDirectiveConfig(
+            directiveDir = migrationDirectiveDir,
+            stateFile = migrationStateFile,
+            expectedOperationId = migrationOperationId,
+            expectedPlanSha256 = migrationPlanSha256,
+            expectedArtifactDigest = expectedArtifactDigest,
+            expectedMinGeneration = migrationMinGeneration,
+            bootstrapAnchorFile = migrationBootstrapFile,
+            expectedRedisRoots = expectedOrderRoots,
+        )
+        val prePoolObservation = TargetReleaseDirectiveGate.validatePrePool(
+            config = directiveConfig,
+            role = "admin",
+            compiledVersion = AdminBackendBuildInfo.version,
+        )
         val pgConfig = PostgresConfig(
             host = pgHost,
             port = pgPort,
@@ -199,32 +235,27 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
                 appCredentials = PostgresCredentials(pgUser, pgPassword),
                 readOnlyCredentials = null,
             ).use { database ->
-                requireKodexPostgresSchema(database)
+                val schemaPhase = requireKodexPostgresSchemaPhase(database)
+                TargetReleaseDirectiveGate.verifyPostLockAndPersist(
+                    config = directiveConfig,
+                    role = "admin",
+                    compiledVersion = AdminBackendBuildInfo.version,
+                    phase = schemaPhase,
+                    prePoolObservation = prePoolObservation,
+                )
                 SharedRedisClient.open(redisConfig).use { redis ->
-                    val wakeupStreamKey = "${config.turnKeyPrefix.trimEnd(':')}:wakeups"
+                    val wakeupStreamKey = RedisTurnWakeups.streamKeyFor(config.turnKeyPrefix)
                     RedisTurnStore(
                         client = redis,
                         keyPrefix = config.turnKeyPrefix,
                         wakeupStreamKey = wakeupStreamKey,
                         leaseTtlMs = config.turnLeaseTtlMs,
                         claimTtlMs = config.turnClaimTtlMs,
+                        admissionKeyPrefix = config.turnAdmissionKeyPrefix,
                     ).use { turnStore ->
                         runBlocking {
                             val namespace = config.commandAdmissionNamespace
                             withAdminCommitHints(database, redis, namespace) {
-                                val adminDraining = AtomicBoolean(false)
-                                val preseal = AdmissionPresealController(
-                                    role = "admin",
-                                    appVersion = AdminBackendBuildInfo.version,
-                                    markerFilePath = config.presealFilePath,
-                                    stateFilePath = config.presealStateFilePath,
-                                    statusFilePath = config.presealStatusFilePath,
-                                    expectedImageDigest = config.presealImageDigest,
-                                    bootstrapAnchorFilePath = config.presealBootstrapFilePath,
-                                )
-                                // Synchronously evaluate persistent H3 pre-seal marker before binding
-                                // so admin restarts while sealed never re-admit requests.
-                                preseal.evaluateInitialMarker()
                                 val deps = AdminBackendDependencies(
                                     config = config,
                                     trustedProxies = proxies,
@@ -240,34 +271,15 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
                                     revokeRemoval = authRemovalPublisher(redis, namespace),
                                     checkPostgresReady = database::isReady,
                                     checkRedisReady = { redis.connectStrings().async().ping().awaitRedisCancellable() == "PONG" },
-                                    preseal = preseal,
-                                    isDraining = adminDraining::get,
                                 )
                                 val engine = createAdminEngine(config, deps)
-                                preseal.startWatcher(this@runBlocking)
                                 try {
                                     engine.startSuspend(wait = false)
                                     val boundPort = engine.engine.resolvedConnectors().single().port
                                     val scheme = if (config.tls != null) "https" else "http"
-                                    logger.info {
-                                        "kodex-admin-backend listening on $scheme://${config.host}:$boundPort " +
-                                            "presealConfigured=${config.presealFilePath != null}"
-                                    }
+                                    logger.info { "kodex-admin-backend listening on $scheme://${config.host}:$boundPort" }
                                     shutdownSignal.await()
-                                    adminDraining.set(true)
-                                    if (preseal.isSealed) {
-                                        val drained = preseal.awaitInFlightZero(10.seconds)
-                                        if (!drained) {
-                                            preseal.recordJoinTimeout()
-                                            logger.error {
-                                                "Admin pre-seal in-flight join timed out after 10s; " +
-                                                    "businessAdmissionDrained=false snapshot=${preseal.snapshot()}"
-                                            }
-                                        }
-                                    }
                                 } finally {
-                                    adminDraining.set(true)
-                                    preseal.close()
                                     engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                                 }
                             }
@@ -281,3 +293,29 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
         }
     }
 }
+
+/**
+ * Resolves and validates Admin Redis key roots (`P1-09`):
+ * - Always enforces fixed v0.24.0 execution root (`v24:kodex:turn`) and derived streams.
+ * - When [migrationModeConfigured] is `true`, refuses startup if ANY actual stable root
+ *   (`--turn-admission-key-prefix`, `--command-admission-namespace`) or ANY independent
+ *   order-verified stable root (`--expected-*`) is omitted, blank, or mismatched.
+ */
+internal fun resolveAdminRedisKeyRoots(
+    migrationModeConfigured: Boolean,
+    turnKeyPrefix: String,
+    turnAdmissionKeyPrefix: String?,
+    commandAdmissionNamespace: String?,
+    expectedTurnAdmissionKeyPrefix: String?,
+    expectedCommandAdmissionNamespace: String?,
+): Pair<ExpectedRedisKeyRoots, ExpectedRedisKeyRoots?> = resolveRoleRedisKeyRoots(
+    migrationModeConfigured = migrationModeConfigured,
+    requireEnvTerminal = false,
+    turnKeyPrefix = turnKeyPrefix,
+    turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+    envTerminalKeyPrefix = null,
+    commandAdmissionNamespace = commandAdmissionNamespace,
+    expectedTurnAdmissionKeyPrefix = expectedTurnAdmissionKeyPrefix,
+    expectedEnvTerminalKeyPrefix = null,
+    expectedCommandAdmissionNamespace = expectedCommandAdmissionNamespace,
+)

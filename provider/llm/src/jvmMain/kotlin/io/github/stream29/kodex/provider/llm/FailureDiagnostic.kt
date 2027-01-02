@@ -7,14 +7,14 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiSelfFormattedFailur
 import io.github.stream29.kodex.openai.client.contract.formatOpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.provider.llm.responses.ResponsesAttemptFailure
-import io.github.stream29.kodex.provider.llm.responses.ResponsesRetriesExhausted
 import java.util.Collections
 import java.util.IdentityHashMap
 
-public actual fun Throwable.responsesExitSummary(): String? = when (this) {
-    is ResponsesAttemptFailure -> exitSummary
-    is ResponsesRetriesExhausted -> lastResponseFailure.exitSummary
-    else -> null
+public actual fun Throwable.responsesExitSummary(): String? {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    return generateSequence(this) { it.cause }
+        .takeWhile(seen::add)
+        .firstNotNullOfOrNull { (it as? ResponsesAttemptFailure)?.exitSummary }
 }
 
 public actual fun Throwable.failureMessage(): String {

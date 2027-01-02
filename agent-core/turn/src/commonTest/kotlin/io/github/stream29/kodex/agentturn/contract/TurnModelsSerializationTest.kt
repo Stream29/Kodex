@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScriptRunExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
@@ -160,7 +159,6 @@ val turnModelsSerializationTest by testSuite {
         val stopping = unbound.copy(phase = TurnPhase.Cancelling())
         val proposed = stopping.copy(turnClock = TurnClock(bigTail))
         val failed = TurnPhase.Cancelling(TurnStopReason.Failed("failure"))
-        val drain = MainTrackFrontier(bigRevertClock, TurnClock(6L), bigIndex)
         assertTrue(canTransitionTurnState(stopping, proposed))
         assertFalse(canTransitionTurnState(unbound, proposed))
         assertFalse(canTransitionTurnState(stopping, boundClock))
@@ -168,8 +166,12 @@ val turnModelsSerializationTest by testSuite {
         assertFalse(canTransitionTurnState(stopping, proposed.copy(phase = failed)))
         assertFalse(canTransitionTurnState(stopping.copy(phase = failed), proposed.copy(phase = failed)))
         assertFalse(canTransitionTurnState(stopping, proposed.copy(workBoundary = bounded.workBoundary)))
-        assertFalse(canTransitionTurnState(stopping, proposed.copy(geminiDrainFrontier = drain)))
-        assertFalse(canTransitionTurnState(stopping.copy(geminiDrainFrontier = drain), proposed.copy(geminiDrainFrontier = drain)))
+        assertFalse(
+            canTransitionTurnState(
+                proposed.copy(workBoundary = bounded.workBoundary),
+                proposed.copy(workBoundary = TurnWorkBoundary(bigRevertClock, bigIndex, null)),
+            ),
+        )
         assertFalse(canTransitionTurnState(proposed, proposed.copy(turnClock = TurnClock(8L))))
         assertFalse(canTransitionTurnState(stopping, stopping))
         assertFalse(canTransitionTurnState(stopping, stopping.copy(turnClock = TurnClock(0L))))

@@ -8,10 +8,14 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
+import io.github.stream29.kodex.acp.contract.acpCompactWriteStepSha256
+import io.github.stream29.kodex.acp.contract.acpConfigWriteStepSha256
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AcpCallBinding
 import io.github.stream29.kodex.env.protocol.AcpCallIdentity
+import io.github.stream29.kodex.env.protocol.AcpCallObservation
 import io.github.stream29.kodex.env.protocol.AcpLocalAcquireMode
 import io.github.stream29.kodex.env.protocol.AcpLocalAcquireOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalCancelStatus
@@ -20,7 +24,9 @@ import io.github.stream29.kodex.env.protocol.AcpLocalProbeOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalPromptAuthorization
 import io.github.stream29.kodex.env.protocol.AcpLocalStageOutcome
 import io.github.stream29.kodex.env.protocol.AcpLocalTarget
+import io.github.stream29.kodex.env.protocol.AcpPromptAdmission
 import io.github.stream29.kodex.env.protocol.AcpRawByteChunk
+import io.github.stream29.kodex.env.protocol.MaxAcpLocalCancelWriteMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalProbeTimeoutMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalStagePayloadBytes
@@ -31,7 +37,6 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
@@ -39,24 +44,23 @@ import io.github.stream29.kodex.env.protocol.MaxReplicaTerminalPullCalls
 import io.github.stream29.kodex.env.protocol.MaxReplicaTerminalPullExecutions
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Clock
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,22 +70,23 @@ private val hubLogger = KotlinLogging.logger {}
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
 internal const val SessionCleanupTimeoutMillis = 2_000L
 private const val InFlightHandshakeDrainTimeoutMillis = 5_000L
+private const val MaxRetainedWsCallLedgers = 256
+private const val MaxRetainedWsConfigResults = 32
+
+private fun sha256Hex(bytes: ByteArray): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
 /**
- * Authoritative external pre-seal gate executed under the pre-seal controller's lock so WebSocket
- * admission and Live publication linearize strictly with pre-seal transitions (`P1-5`).
+ * Formal CAS admission hook invoked on the WS owner replica right before the single-writer
+ * boundary enqueues one mutating ACP frame. No bare cross-process permit may bypass this gate (§7).
  */
-public interface ExternalPresealGate {
-    public val isSealed: Boolean
-    public fun <T> withGateLock(block: (sealed: Boolean) -> T): T
-    public fun <T> withCommitWindowLock(block: (sealed: Boolean) -> T): T = withGateLock(block)
-    public fun tryEnterCommitWindow(): Boolean = !isSealed
-    public fun exitCommitWindow() {}
-}
-
-public object NoOpPresealGate : ExternalPresealGate {
-    public override val isSealed: Boolean = false
-    public override fun <T> withGateLock(block: (sealed: Boolean) -> T): T = block(false)
+public fun interface AcpFormalWriteAdmission {
+    public suspend fun admitWrite(
+        live: LiveAgentSession,
+        binding: AcpCallBinding,
+        step: AcpWriteStep,
+        remainingTimeoutMs: Long,
+    ): Boolean
 }
 
 internal class InFlightHandshake(parent: Job?) {
@@ -112,618 +117,64 @@ public class EnvironmentChannel(
     internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     internal val admitAcpPreparation: (suspend (LiveAgentSession, key: String, payload: String, ttlMillis: Long) -> String)? = null,
     internal val onAcpMonitorTick: (suspend (LiveAgentSession) -> Unit)? = null,
-    presealGate: ExternalPresealGate = NoOpPresealGate,
-    internal val onEnvironmentStateChanged: () -> Unit = {},
-    internal val onEnvironmentUnsettled: (String) -> Unit = {},
 ) {
     public val inventory: EnvironmentInventory = EnvironmentInventory(this, rateLimiter, newEnrollmentToken)
     public val backendInstanceId: BackendInstanceId = auth.backendInstanceId
     public val fileTransfers: FileTransferHub = FileTransferHub(streams, owners, diagnostics)
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
-    internal val sessions = SessionRegistry(stateLock, onStdioConnected, onStdioDisconnected, presealGate)
+    private val acpCallLedgers: IdentityHashMap<LiveAgentSession, LinkedHashMap<ExecutionCallId, AcpWsCallLedger>> = IdentityHashMap()
+    internal val sessions = SessionRegistry(stateLock, onStdioConnected, onStdioDisconnected, ::clearAcpCallLedgersLocked)
     internal val liveSessions get() = sessions.liveSessions
     internal val relayByteBudget: RelayByteBudget = RelayByteBudget(maxBytes = DefaultControlOutgoingMaxBytes)
     internal val terminalPullCallPermits: Semaphore = Semaphore(MaxReplicaTerminalPullCalls)
     internal val terminalPullExecutionPermits: Semaphore = Semaphore(MaxReplicaTerminalPullExecutions)
-    internal val unresolvedPublishReconciliations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
-    internal val unconfirmedFenceTokens: MutableMap<String, UnconfirmedHandshakeFence> = mutableMapOf()
-    private val activeHandshakeLockTokens: MutableSet<String> = mutableSetOf()
-    private val fenceReconcileScope: CoroutineScope = CoroutineScope(SupervisorJob() + store.ioDispatcher)
-    private val fenceReconcileJobs: MutableMap<String, Job> = mutableMapOf()
-    private var fenceReconcilersClosed: Boolean = false
-
-    @Volatile
-    internal var doubleUnknownReconcilePollMillis: Long = HandshakeDoubleUnknownPollIntervalMillis
-
-    @Volatile
-    internal var doubleUnknownReconcileMaxMillis: Long = HandshakeDoubleUnknownMaxReconcileMillis
-
-    @Volatile
-    internal var backgroundFenceReconcilePollMillis: Long = HandshakeBackgroundFenceReconcilePollMillis
-
-    @Volatile
-    internal var onAfterReserveBeforeClaimForTest: (suspend (EnvironmentId) -> Unit)? = null
-
-    internal fun registerUnresolvedPublishReconciliation(id: EnvironmentId, generation: ConnectionGeneration) {
-        synchronized(stateLock) {
-            unresolvedPublishReconciliations[id] = generation
-        }
-    }
-
-    internal fun clearUnresolvedPublishReconciliation(id: EnvironmentId, generation: ConnectionGeneration) {
-        synchronized(stateLock) {
-            if (unresolvedPublishReconciliations[id] == generation) {
-                unresolvedPublishReconciliations.remove(id)
-            }
-        }
-    }
-
-    internal fun unresolvedPublishReconciliationGeneration(id: EnvironmentId): ConnectionGeneration? =
-        synchronized(stateLock) { unresolvedPublishReconciliations[id] }
-
-    internal fun activePublishReconciliationGeneration(id: EnvironmentId): ConnectionGeneration? =
-        synchronized(stateLock) {
-            unresolvedPublishReconciliations[id]
-                ?: unconfirmedFenceTokens.values.firstOrNull {
-                    it.environmentId == id && it.needsPgRollback && !it.pgRollbackDone.get() && it.targetGeneration != null
-                }?.targetGeneration
-        }
-
-    internal fun markHandshakeLockActive(lockToken: String) {
-        synchronized(stateLock) {
-            activeHandshakeLockTokens.add(lockToken)
-        }
-    }
-
-    internal fun markHandshakeLockInactive(lockToken: String) {
-        synchronized(stateLock) {
-            activeHandshakeLockTokens.remove(lockToken)
-        }
-    }
-
-    internal fun isHandshakeLockActive(lockToken: String): Boolean = synchronized(stateLock) {
-        lockToken in activeHandshakeLockTokens
-    }
-
-    internal fun registerUnconfirmedFenceToken(
-        environmentId: EnvironmentId,
-        lockToken: String,
-        targetGeneration: ConnectionGeneration?,
-        previousGeneration: ConnectionGeneration?,
-        targetOwner: EnvironmentOwner?,
-        expectedEnvOwner: ResourceOwner?,
-        needsPgRollback: Boolean,
-        abortConfirmed: Boolean = false,
-        ownerCheckedPostAbort: Boolean = false,
-        pendingPromotion: PendingLivePromotion? = null,
-    ): UnconfirmedHandshakeFence = synchronized(stateLock) {
-        val existing = unconfirmedFenceTokens[lockToken]
-        if (existing != null) {
-            if (abortConfirmed) existing.abortConfirmed.set(true)
-            if (ownerCheckedPostAbort) existing.ownerCheckedPostAbort.set(true)
-            if (pendingPromotion != null) existing.pendingPromotion = pendingPromotion
-            existing
-        } else {
-            UnconfirmedHandshakeFence(
-                environmentId = environmentId,
-                lockToken = lockToken,
-                targetGeneration = targetGeneration,
-                previousGeneration = previousGeneration,
-                targetOwner = targetOwner,
-                expectedEnvOwner = expectedEnvOwner,
-                needsPgRollback = needsPgRollback,
-                abortConfirmed = AtomicBoolean(abortConfirmed),
-                ownerCheckedPostAbort = AtomicBoolean(ownerCheckedPostAbort || (!needsPgRollback && targetOwner == null)),
-                pgRollbackDone = AtomicBoolean(!needsPgRollback),
-                lockReleasedConfirmed = AtomicBoolean(false),
-                pendingPromotion = pendingPromotion,
-            ).also { unconfirmedFenceTokens[lockToken] = it }
-        }
-    }
-
-    internal fun snapshotUnconfirmedFenceTokens(): List<UnconfirmedHandshakeFence> = synchronized(stateLock) {
-        unconfirmedFenceTokens.values.toList()
-    }
-
-    internal fun hasUnconfirmedFenceToken(lockToken: String): Boolean = synchronized(stateLock) {
-        lockToken in unconfirmedFenceTokens
-    }
-
-    internal fun unconfirmedFenceTokenCount(): Int = synchronized(stateLock) {
-        unconfirmedFenceTokens.size
-    }
-
-    /**
-     * Returns `true` when any process-level unconfirmed handshake fence token still awaits
-     * authoritative settlement (abort, post-abort owner/PG recovery, or lock release), independent
-     * of local `Publishing` slot or `activeCommitWindows` counts (`P1-5 D2`).
-     */
-    public fun hasUnconfirmedHandshakeFences(): Boolean = synchronized(stateLock) {
-        unconfirmedFenceTokens.isNotEmpty()
-    }
-
-    /**
-     * Atomically transitions a waiting [PendingLivePromotion] to [PromotionState.Closed] under
-     * [stateLock] — the exact same lock that linearizes [SessionRegistry.tryPromotePendingFenceLive].
-     * Returns [PromotionState.Promoted] ONLY if [promotion.session] has ALREADY been published as
-     * `SessionPhase.Live` in `liveSessions`.
-     */
-    internal fun closePendingPromotion(promotion: PendingLivePromotion?): PromotionState {
-        if (promotion == null) return PromotionState.Closed
-        val finalState = synchronized(stateLock) {
-            when (promotion.state.get()) {
-                PromotionState.Waiting -> {
-                    promotion.state.set(PromotionState.Closed)
-                    if (promotion.session.phase == SessionPhase.Publishing ||
-                        promotion.session.phase == SessionPhase.Staging
-                    ) {
-                        promotion.session.phase = SessionPhase.Closed
-                    }
-                    PromotionState.Closed
-                }
-                PromotionState.Promoted -> PromotionState.Promoted
-                PromotionState.Closed -> PromotionState.Closed
-            }
-        }
-        if (finalState == PromotionState.Closed) {
-            promotion.outcome.complete(null)
-        }
-        return finalState
-    }
-
-    internal fun removeConfirmedFenceToken(lockToken: String) {
-        val removed = synchronized(stateLock) {
-            unconfirmedFenceTokens.remove(lockToken)
-        }
-        closePendingPromotion(removed?.pendingPromotion)
-    }
-
-    internal fun launchBackgroundFenceReconciler(
-        lockToken: String,
-        block: suspend CoroutineScope.() -> Unit,
-    ) {
-        val jobToStart: Job = synchronized(stateLock) {
-            if (fenceReconcilersClosed) return
-            val existing = fenceReconcileJobs[lockToken]
-            if (existing != null && existing.isActive) return
-            val createdJob = fenceReconcileScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    block()
-                } finally {
-                    val self = coroutineContext[Job]
-                    synchronized(stateLock) {
-                        if (fenceReconcileJobs[lockToken] === self) {
-                            fenceReconcileJobs.remove(lockToken)
-                        }
-                    }
-                }
-            }
-            fenceReconcileJobs[lockToken] = createdJob
-            createdJob
-        }
-        jobToStart.start()
-    }
-
-    internal suspend fun cancelFenceReconcilers() {
-        val (jobs, pendingPromotions) = synchronized(stateLock) {
-            fenceReconcilersClosed = true
-            val currentJobs = fenceReconcileJobs.values.toList().also { fenceReconcileJobs.clear() }
-            val promotions = unconfirmedFenceTokens.values.mapNotNull { it.pendingPromotion }
-            currentJobs to promotions
-        }
-        for (promotion in pendingPromotions) {
-            closePendingPromotion(promotion)
-        }
-        fenceReconcileScope.cancel()
-        withTimeoutOrNull(SessionCleanupTimeoutMillis) {
-            for (job in jobs) job.join()
-        }
-    }
 
     @Volatile
     public var terminalPullRelay: TerminalOutputPullRelayPort? = null
 
     public val isAcceptingConnections: Boolean get() = sessions.isAcceptingConnections
-    public val isPresealed: Boolean get() = sessions.isPresealed
     public fun closeAdmission(): Unit = sessions.closeAdmission()
-    public fun presealAdmission(): Unit = sessions.presealAdmission()
-    public fun reopenPresealAdmission(): Unit = sessions.reopenPresealAdmission()
-
-    /** Number of currently published live daemon WebSocket sessions retained for settlement. */
-    public fun liveSessionCount(): Int = synchronized(stateLock) {
-        liveSessions.values.count { it.phase == SessionPhase.Live }
-    }
-
-    /** Number of sessions currently executing post-detach settlement/cleanup outside [stateLock]. */
-    public fun detachingSessionCount(): Int = sessions.detachingSessionCount()
-
-    /** Number of in-flight environment/ACP calls awaiting settlement across live sessions. */
-    public fun pendingCallCount(): Int = synchronized(stateLock) {
-        liveSessions.values.sumOf { live ->
-            if (live.closed) {
-                0
-            } else {
-                live.pendingCalls.size +
-                    live.acpAcquires.size +
-                    live.acpProbes.size +
-                    live.acpLocalCalls.size +
-                    live.admittingRelayKeys.size
-            }
-        }
-    }
-
-    internal class PublishedSession(
-        val previous: LiveAgentSession?,
-        val detachedPrevious: DetachedSession?,
-        val fencedBeforeCommit: Boolean = false,
-    )
-
-    internal enum class PromotionState {
-        Waiting,
-        Promoted,
-        Closed,
-    }
-
-    internal class PendingLivePromotion(
-        val session: LiveAgentSession,
-        val fencedBeforeCommit: Boolean,
-        val state: AtomicReference<PromotionState> = AtomicReference(PromotionState.Waiting),
-        val outcome: CompletableDeferred<LiveAgentSession?> = CompletableDeferred(),
-    )
-
-    internal class UnconfirmedHandshakeFence(
-        val environmentId: EnvironmentId,
-        val lockToken: String,
-        val targetGeneration: ConnectionGeneration?,
-        val previousGeneration: ConnectionGeneration?,
-        val targetOwner: EnvironmentOwner?,
-        val expectedEnvOwner: ResourceOwner?,
-        val needsPgRollback: Boolean,
-        val abortConfirmed: AtomicBoolean = AtomicBoolean(false),
-        val ownerCheckedPostAbort: AtomicBoolean = AtomicBoolean(false),
-        val pgRollbackDone: AtomicBoolean = AtomicBoolean(false),
-        val lockReleasedConfirmed: AtomicBoolean = AtomicBoolean(false),
-        val targetClaimConfirmedWithoutLive: AtomicBoolean = AtomicBoolean(false),
-        @Volatile var pendingPromotion: PendingLivePromotion? = null,
-        val reconcileMutex: Mutex = Mutex(),
-    )
-
-    internal class ReservedPublisher(
-        val handshake: InFlightHandshake,
-        val session: LiveAgentSession,
-        val lockToken: String,
-        val previousGeneration: ConnectionGeneration? = null,
-        val claimFencedBeforeSend: AtomicBoolean = AtomicBoolean(false),
-        val lockAbortedConfirmed: AtomicBoolean = AtomicBoolean(false),
-        val settled: CompletableDeferred<Unit> = CompletableDeferred(),
-    )
 
     internal class SessionRegistry(
         val stateLock: Any,
         private val onStdioConnected: (EnvironmentId, ConnectionGeneration, (EnvironmentControlFrame.McpStdioConfigSync) -> Boolean) -> Unit,
         private val onStdioDisconnected: (EnvironmentId) -> Unit,
-        private val presealGate: ExternalPresealGate = NoOpPresealGate,
+        private val onDetachLocked: (LiveAgentSession) -> Unit = {},
     ) {
         private var acceptingConnections = true
-        private var presealed = false
-        private var detachingSessions = 0
         private val inFlightHandshakes = linkedSetOf<InFlightHandshake>()
-        private val reservedPublishers: MutableMap<EnvironmentId, ReservedPublisher> = mutableMapOf()
         internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
 
         public val isAcceptingConnections: Boolean get() = synchronized(stateLock) { acceptingConnections }
-        public val isPresealed: Boolean
-            get() = presealGate.withGateLock { externalSealed ->
-                synchronized(stateLock) { presealed || externalSealed }
-            }
 
-        public fun detachingSessionCount(): Int = synchronized(stateLock) { detachingSessions }
-
-        internal fun completeDetachSettlement() {
-            synchronized(stateLock) {
-                detachingSessions = (detachingSessions - 1).coerceAtLeast(0)
-            }
+        internal fun beginHandshakeAdmission(parent: Job?): InFlightHandshake? = synchronized(stateLock) {
+            if (!acceptingConnections) return null
+            InFlightHandshake(parent).also { inFlightHandshakes.add(it) }
         }
-
-        private inline fun <T> withUnifiedAdmissionLock(crossinline block: (externalSealed: Boolean) -> T): T =
-            presealGate.withGateLock { externalSealed ->
-                synchronized(stateLock) { block(externalSealed) }
-            }
-
-        /**
-         * Atomically enters a bounded pre-seal commit window for an active unpublished [handshake]
-         * (`P1-5`). Rejects immediately once pre-seal is active or pending, or admission is closed.
-         */
-        internal fun tryBeginCommitWindow(handshake: InFlightHandshake): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                if (!acceptingConnections || presealed || externalSealed ||
-                    !handshake.handshakeJob.isActive || handshake !in inFlightHandshakes
-                ) {
-                    return@withUnifiedAdmissionLock false
-                }
-                presealGate.tryEnterCommitWindow()
-            }
-
-        internal fun endCommitWindow() {
-            presealGate.exitCommitWindow()
-        }
-
-        /**
-         * Synchronous non-suspending gate executed inside PG `registerHandshakeAttempt` right
-         * before JDBC `COMMIT` by a caller already holding an active commit window (`P1-5`).
-         * Uses [withUnifiedAdmissionLock] (`sealedFlag || presealPending`) so a racing pre-seal
-         * aborts PG cleanly BEFORE `COMMIT` with zero visible generation bump.
-         */
-        internal fun canCommitInWindow(handshake: InFlightHandshake): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                acceptingConnections &&
-                    !presealed &&
-                    !externalSealed &&
-                    handshake.handshakeJob.isActive &&
-                    handshake in inFlightHandshakes
-            }
-
-        internal fun beginHandshakeAdmission(parent: Job?): InFlightHandshake? =
-            withUnifiedAdmissionLock { externalSealed ->
-                if (!acceptingConnections || presealed || externalSealed) return@withUnifiedAdmissionLock null
-                InFlightHandshake(parent).also { inFlightHandshakes.add(it) }
-            }
-
-        /**
-         * Unified pre-seal admission check BEFORE PG `registerHandshake()` or BEFORE Live
-         * publication (`P1-5`). Neither first-time nor replacement handshakes may cross pre-seal.
-         */
-        internal fun canProceedUnpublished(handshake: InFlightHandshake): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                acceptingConnections &&
-                    !presealed &&
-                    !externalSealed &&
-                    handshake.handshakeJob.isActive &&
-                    handshake in inFlightHandshakes
-            }
 
         // A lease can be visible to local callers before the claim response comes back.
-        internal fun stageSession(session: LiveAgentSession): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                if (!acceptingConnections || presealed || externalSealed) return@withUnifiedAdmissionLock false
-                check(session.phase == SessionPhase.Staging && session.environmentId !in liveSessions)
-                liveSessions[session.environmentId] = session
-                true
-            }
+        internal fun stageSession(session: LiveAgentSession): Boolean = synchronized(stateLock) {
+            if (!acceptingConnections) return false
+            check(session.phase == SessionPhase.Staging && session.environmentId !in liveSessions)
+            liveSessions[session.environmentId] = session
+            true
+        }
 
-        /** Stages a connection under the unified pre-seal gate; always rejects if sealed. */
-        internal fun stageSession(handshake: InFlightHandshake, session: LiveAgentSession): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                if (!acceptingConnections || presealed || externalSealed ||
-                    !handshake.handshakeJob.isActive || handshake !in inFlightHandshakes
-                ) {
-                    return@withUnifiedAdmissionLock false
-                }
-                check(session.phase == SessionPhase.Staging && session.environmentId !in liveSessions)
-                liveSessions[session.environmentId] = session
-                true
-            }
-
-        /**
-         * Publishes a staged session to [SessionPhase.Live] under the unified pre-seal
-         * gate (`P1-5`): strictly linearizable with `AdmissionPresealController.sealedFlag`.
-         */
         internal fun tryPublishAdmittedSession(handshake: InFlightHandshake, session: LiveAgentSession): Boolean =
-            withUnifiedAdmissionLock { externalSealed ->
-                if (!acceptingConnections || presealed || externalSealed || !handshake.handshakeJob.isActive ||
-                    session.phase != SessionPhase.Staging || liveSessions[session.environmentId] !== session
-                ) return@withUnifiedAdmissionLock false
-                if (!inFlightHandshakes.remove(handshake)) return@withUnifiedAdmissionLock false
+            synchronized(stateLock) {
+                if (!acceptingConnections || !handshake.handshakeJob.isActive ||
+                    session.phase != SessionPhase.Staging || liveSessions[session.environmentId] !== session ||
+                    !inFlightHandshakes.remove(handshake)
+                ) return false
                 session.phase = SessionPhase.Live
                 onStdioConnected(session.environmentId, session.generation, session.outgoing::enqueueConfigSync)
                 true
             }
 
-        /**
-         * Atomically reserves a non-preemptible local publication slot (`SessionPhase.Publishing`)
-         * with its distributed [lockToken] strictly BEFORE `owners.claimWithHandshakeLock` (`P1-5 B/D2`):
-         * - Uses [withUnifiedAdmissionLock] (`phase == Open` ONLY): zero new reservations may enter
-         *   once `PresealPending` or `Sealed` begins.
-         * - Records `(handshake, created, lockToken, claimFencedBeforeSend, lockAbortedConfirmed, settled)`
-         *   in [reservedPublishers] so commit-window drain timeout can locally fence unsent claims
-         *   and transition the Redis lock `active:<token>` -> `aborted:<token>` before `Sealed`,
-         *   while an authoritatively confirmed Redis claim finishes pure in-memory [commitReservedLive].
-         */
-        internal fun tryReservePublishInCommitWindow(
-            handshake: InFlightHandshake,
-            created: LiveAgentSession,
-            lockToken: String,
-            previousGeneration: ConnectionGeneration? = null,
-        ): ReservedPublisher? = withUnifiedAdmissionLock { externalSealed ->
-            if (!acceptingConnections || presealed || externalSealed ||
-                !handshake.handshakeJob.isActive ||
-                created.phase != SessionPhase.Staging ||
-                handshake !in inFlightHandshakes ||
-                created.environmentId in reservedPublishers
-            ) {
-                return@withUnifiedAdmissionLock null
-            }
-            if (!inFlightHandshakes.remove(handshake)) return@withUnifiedAdmissionLock null
-            created.phase = SessionPhase.Publishing
-            ReservedPublisher(handshake, created, lockToken, previousGeneration).also {
-                reservedPublishers[created.environmentId] = it
-            }
-        }
-
-        internal fun snapshotReservedPublishers(): List<ReservedPublisher> = synchronized(stateLock) {
-            reservedPublishers.values.toList()
-        }
-
-        internal fun markReservedLockAborted(lockToken: String) {
-            synchronized(stateLock) {
-                reservedPublishers.values.firstOrNull { it.lockToken == lockToken }?.lockAbortedConfirmed?.set(true)
-            }
-        }
-
-        /**
-         * Pure in-memory, non-failing, non-cancellable Live publication of a session previously
-         * reserved via [tryReservePublishInCommitWindow], invoked ONLY after Redis
-         * `claimWithHandshakeLock` explicitly returns `true` or authoritative read-back confirms
-         * `owner == targetOwner` (`P1-5 B/D2`). Detaches local `previous` ONLY here.
-         */
-        internal fun commitReservedLive(
-            created: LiveAgentSession,
-            authoritativeRedisClaimConfirmed: Boolean,
-        ): PublishedSession {
-            require(authoritativeRedisClaimConfirmed) {
-                "Cannot promote reserved Publishing session without authoritative Redis claim confirmation."
-            }
-            return synchronized(stateLock) {
-                val reserved = reservedPublishers[created.environmentId]
-                check(reserved != null && reserved.session === created && created.phase == SessionPhase.Publishing) {
-                    "Expected reserved Publishing session for ${created.environmentId}/${created.generation}."
-                }
-                val fencedBeforeCommit = reserved.claimFencedBeforeSend.get()
-                reservedPublishers.remove(created.environmentId)
-                val previous = liveSessions[created.environmentId]
-                val detachedPrevious = if (previous != null && !previous.closed) {
-                    detachLocked(
-                        live = previous,
-                        disconnect = EnvironmentDisconnect(DisconnectReason.GenerationSuperseded),
-                        requireCurrent = false,
-                    )
-                } else {
-                    null
-                }
-                liveSessions[created.environmentId] = created
-                created.phase = SessionPhase.Live
-                onStdioConnected(created.environmentId, created.generation, created.outgoing::enqueueConfigSync)
-                PublishedSession(
-                    previous = previous,
-                    detachedPrevious = detachedPrevious,
-                    fencedBeforeCommit = fencedBeforeCommit,
-                )
-            }
-        }
-
-        /**
-         * Detaches a reserved `Publishing` slot from [reservedPublishers] while keeping
-         * [created.phase] in [SessionPhase.Publishing] so the background fence reconciler can
-         * still promote the live socket to [SessionPhase.Live] if Redis later confirms `Found(targetOwner)`
-         * (`P1-5 B`). Returns whether this reservation had been locally fenced before commit.
-         */
-        internal fun detachReservedPublishForFencePromotion(created: LiveAgentSession): Boolean =
-            synchronized(stateLock) {
-                val reserved = reservedPublishers[created.environmentId]
-                val fenced = if (reserved != null && reserved.session === created) {
-                    reservedPublishers.remove(created.environmentId)
-                    reserved.claimFencedBeforeSend.get()
-                } else {
-                    false
-                }
-                fenced
-            }
-
-        /**
-         * Atomically transitions [promotion] from [PromotionState.Waiting] to [PromotionState.Promoted]
-         * AND publishes `promotion.session` (`SessionPhase.Publishing` -> `SessionPhase.Live`) inside a
-         * single [stateLock] critical section (`P1-5 B`). Returns `null` if the parked socket already
-         * closed/cancelled before promotion, forcing the caller onto Scheme B without ever detaching
-         * an unpublished session or releasing Redis `targetOwner`.
-         */
-        internal fun tryPromotePendingFenceLive(
-            promotion: PendingLivePromotion,
-            authoritativeRedisClaimConfirmed: Boolean,
-        ): PublishedSession? {
-            require(authoritativeRedisClaimConfirmed) {
-                "Cannot promote fence session without authoritative Redis claim confirmation."
-            }
-            val published = synchronized(stateLock) {
-                if (promotion.state.get() != PromotionState.Waiting) {
-                    return@synchronized null
-                }
-                val created = promotion.session
-                if (created.closed || created.phase != SessionPhase.Publishing) {
-                    promotion.state.set(PromotionState.Closed)
-                    return@synchronized null
-                }
-                val previous = liveSessions[created.environmentId]
-                val detachedPrevious = if (previous != null && !previous.closed && previous !== created) {
-                    detachLocked(
-                        live = previous,
-                        disconnect = EnvironmentDisconnect(DisconnectReason.GenerationSuperseded),
-                        requireCurrent = false,
-                    )
-                } else {
-                    null
-                }
-                liveSessions[created.environmentId] = created
-                created.phase = SessionPhase.Live
-                promotion.state.set(PromotionState.Promoted)
-                onStdioConnected(created.environmentId, created.generation, created.outgoing::enqueueConfigSync)
-                PublishedSession(
-                    previous = previous,
-                    detachedPrevious = detachedPrevious,
-                    fencedBeforeCommit = promotion.fencedBeforeCommit,
-                )
-            }
-            if (published == null) {
-                promotion.outcome.complete(null)
-            }
-            return published
-        }
-
-        /**
-         * Releases a local publish reservation when `claimWithHandshakeLock` returned `false`,
-         * was locally fenced before send, or reconciled as non-owner/unconfirmable, leaving any
-         * existing local `previous` session completely untouched (`P1-5 B/D2`).
-         */
-        internal fun abortReservedPublish(created: LiveAgentSession, completeSettled: Boolean = true) {
-            synchronized(stateLock) {
-                val reserved = reservedPublishers[created.environmentId]
-                if (reserved != null && reserved.session === created) {
-                    reservedPublishers.remove(created.environmentId)
-                    if (completeSettled) {
-                        reserved.settled.complete(Unit)
-                    }
-                }
-                if (created.phase == SessionPhase.Publishing || created.phase == SessionPhase.Staging) {
-                    created.phase = SessionPhase.Closed
-                }
-            }
-        }
-
         internal fun finishHandshakeAdmission(handshake: InFlightHandshake) {
-            synchronized(stateLock) {
-                inFlightHandshakes.remove(handshake)
-                val iterator = reservedPublishers.entries.iterator()
-                while (iterator.hasNext()) {
-                    val entry = iterator.next()
-                    if (entry.value.handshake === handshake) {
-                        entry.value.settled.complete(Unit)
-                        iterator.remove()
-                    }
-                }
-            }
+            synchronized(stateLock) { inFlightHandshakes.remove(handshake) }
             handshake.handshakeJob.cancel()
             handshake.done.complete(Unit)
-        }
-
-        /**
-         * Pre-seal new WebSocket handshakes without flipping [isAcceptingConnections] into normal drain.
-         * Cancels ALL unpublished handshakes (both first-time and replacement) immediately so no
-         * handshake can publish a new Live session after pre-seal (`P1-5`).
-         */
-        public fun presealAdmission() {
-            val toCancel = withUnifiedAdmissionLock { _ ->
-                presealed = true
-                inFlightHandshakes.toList()
-            }
-            for (handshake in toCancel) handshake.handshakeJob.cancel()
-        }
-
-        /** Re-opens WebSocket handshake admission after an authorized reversible pre-seal revoke. */
-        public fun reopenPresealAdmission() {
-            withUnifiedAdmissionLock { externalSealed ->
-                if (acceptingConnections && !externalSealed) {
-                    presealed = false
-                }
-            }
         }
 
         /** Stop accepting sockets without interrupting work on already published connections. */
@@ -738,12 +189,6 @@ public class EnvironmentChannel(
         fun detach(
             live: LiveAgentSession, disconnect: EnvironmentDisconnect, requireCurrent: Boolean = false,
         ): DetachedSession? = synchronized(stateLock) {
-            detachLocked(live, disconnect, requireCurrent)
-        }
-
-        private fun detachLocked(
-            live: LiveAgentSession, disconnect: EnvironmentDisconnect, requireCurrent: Boolean,
-        ): DetachedSession? {
             if (live.closed || (requireCurrent && liveSessions[live.environmentId] !== live)) return null
             val diagnostic = disconnect.describe(live.environmentId, live.generation)
             val wasLive = live.phase == SessionPhase.Live
@@ -760,6 +205,7 @@ public class EnvironmentChannel(
             live.acpProbes.clear()
             val acpLocalCalls = live.acpLocalCalls.values.toList()
             live.acpLocalCalls.clear()
+            onDetachLocked(live)
             live.acpMonitorWakeup.close()
             val notSent = RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, diagnostic)
             val unknown = RemoteCallState.FailedDisconnectedUnknownOutcome(live.generation, disconnect.reason, diagnostic)
@@ -773,8 +219,7 @@ public class EnvironmentChannel(
                 handle to failedState
             }
             live.pendingCalls.clear()
-            detachingSessions++
-            return DetachedSession(
+            DetachedSession(
                 failedHandles,
                 if (disconnect.reason == DisconnectReason.GenerationSuperseded) emptyList() else relayFailures,
                 acpAcquires,
@@ -784,27 +229,17 @@ public class EnvironmentChannel(
         }
 
         suspend fun drain(detach: suspend (LiveAgentSession) -> Unit) {
-            val (sessions, handshakes, reservedEntries) = synchronized(stateLock) {
+            val (sessions, handshakes) = synchronized(stateLock) {
                 acceptingConnections = false
-                Triple(
-                    liveSessions.values.toList(),
-                    inFlightHandshakes.toList(),
-                    reservedPublishers.values.toList(),
-                )
+                liveSessions.values.toList() to inFlightHandshakes.toList()
             }
             for (handshake in handshakes) handshake.handshakeJob.cancel()
             for (live in sessions) detach(live)
-            val allHandshakes = handshakes + reservedEntries.map { it.handshake }
             val drained = withTimeoutOrNull(InFlightHandshakeDrainTimeoutMillis) {
-                for (handshake in allHandshakes) handshake.done.await()
+                for (handshake in handshakes) handshake.done.await()
             }
             if (drained == null) hubLogger.warn {
-                "Timed out draining ${allHandshakes.count { !it.done.isCompleted }} environment handshakes."
-            }
-            for (reserved in reservedEntries) {
-                if (reserved.session.phase == SessionPhase.Live) {
-                    detach(reserved.session)
-                }
+                "Timed out draining ${handshakes.count { !it.done.isCompleted }} environment handshakes."
             }
         }
     }
@@ -910,28 +345,22 @@ public class EnvironmentChannel(
             if (rejected != null) return rejected
         }
         val pending = checkNotNull(registered)
-        onEnvironmentStateChanged()
         return try {
             withTimeoutOrNull(boundedTimeout) { pending.deferred.await() } ?: AcpLocalProbeOutcome.TimedOut
         } catch (cancel: CancellationException) {
             withContext(NonCancellable) {
-                val removed = synchronized(stateLock) {
+                synchronized(stateLock) {
                     if (live.acpProbes[probeId] === pending) {
                         live.acpProbes.remove(probeId)
                         live.outgoing.removeUnsentAcpProbe(probeId)
-                        true
-                    } else {
-                        false
                     }
                 }
-                if (removed) onEnvironmentStateChanged()
             }
             throw cancel
         } finally {
-            val removed = synchronized(stateLock) {
+            synchronized(stateLock) {
                 live.acpProbes.remove(probeId, pending)
             }
-            if (removed) onEnvironmentStateChanged()
         }
     }
 
@@ -945,12 +374,19 @@ public class EnvironmentChannel(
             ) return@synchronized null
             live.acpProbes.remove(frame.probeId)
         } ?: return
-        onEnvironmentStateChanged()
         pending.deferred.complete(frame.outcome)
     }
 
     private suspend fun notifyAcpDisconnected(live: LiveAgentSession) {
-        onAcpEnvironmentDisconnected?.invoke(live.environmentId.value, live.generation.value)
+        try {
+            onAcpEnvironmentDisconnected?.invoke(live.environmentId.value, live.generation.value)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            hubLogger.warn(diagnostics.forLog(failure)) {
+                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}."
+            }
+        }
     }
 
     public fun admissionLockFor(environmentId: EnvironmentId): Mutex =
@@ -1028,11 +464,7 @@ public class EnvironmentChannel(
 
     public suspend fun closeAll() {
         withContext(NonCancellable) {
-            try {
-                sessions.drain { detachSession(it, DisconnectReason.SocketClosed) }
-            } finally {
-                cancelFenceReconcilers()
-            }
+            sessions.drain { detachSession(it, DisconnectReason.SocketClosed) }
         }
     }
 
@@ -1044,6 +476,7 @@ public class EnvironmentChannel(
         mode: AcpLocalAcquireMode,
     ): AcpLocalAcquireOutcome {
         val call = target.call
+        val preparation = buildWsAcpPreparation(target, mode)
         val frame = EnvironmentControlFrame.AcpLocalAcquire(target, mode)
         val frameBytes = estimateControlFrameBytes(frame)
         var registered: PendingAcpAcquire? = null
@@ -1053,7 +486,8 @@ public class EnvironmentChannel(
                     live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
                         live.generation != call.generation || call.environmentId != live.environmentId ->
                         AcpLocalAcquireOutcome.Disconnected
-                    call.callId in live.acpAcquires -> AcpLocalAcquireOutcome.Stale
+                    call.callId in live.acpAcquires || acpCallLedgers[live]?.containsKey(call.callId) == true ->
+                        AcpLocalAcquireOutcome.Stale
                     else -> null
                 }
             }
@@ -1066,9 +500,16 @@ public class EnvironmentChannel(
                     live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
                         live.generation != call.generation || call.environmentId != live.environmentId ->
                         AcpLocalAcquireOutcome.Disconnected
-                    call.callId in live.acpAcquires -> AcpLocalAcquireOutcome.Stale
+                    call.callId in live.acpAcquires || acpCallLedgers[live]?.containsKey(call.callId) == true ->
+                        AcpLocalAcquireOutcome.Stale
                     else -> when (live.outgoing.tryEnqueueControl(frame, frameBytes)) {
                         ControlEnqueueResult.Enqueued -> {
+                            val admission = AcpPromptAdmission(call, preparation).apply {
+                                check(recordFirstAdmission(call, preparation) == AcpCallObservation.Recorded)
+                            }
+                            val ledgers = acpCallLedgers.getOrPut(live) { linkedMapOf() }
+                            pruneSealedAcpCallLedgersLocked(live, ledgers)
+                            ledgers[call.callId] = AcpWsCallLedger(call, admission)
                             registered = PendingAcpAcquire(live, call).also { live.acpAcquires[call.callId] = it }
                             null
                         }
@@ -1080,17 +521,15 @@ public class EnvironmentChannel(
             if (rejected != null) return rejected
         }
         val pending = checkNotNull(registered)
-        onEnvironmentStateChanged()
         return try {
             pending.deferred.await()
         } catch (cancel: CancellationException) {
             withContext(NonCancellable) {
                 var attachmentGeneration: Long? = null
-                var removedAcquire = false
                 val shouldRelease = synchronized(stateLock) {
+                    sealAcpCallLedgerLocked(live, call, attachmentGeneration = null)
                     if (live.acpAcquires[call.callId] === pending) {
                         live.acpAcquires.remove(call.callId)
-                        removedAcquire = true
                         val unsent = live.outgoing.removeUnsentAcpAcquire(call.callId)
                         !unsent && !live.closed
                     } else if (pending.deferred.isCompleted && !pending.deferred.isCancelled && !live.closed) {
@@ -1105,7 +544,6 @@ public class EnvironmentChannel(
                         false
                     }
                 }
-                if (removedAcquire) onEnvironmentStateChanged()
                 if (shouldRelease) {
                     live.outgoing.enqueuePriorityControl(
                         EnvironmentControlFrame.AcpLocalRelease(
@@ -1127,27 +565,26 @@ public class EnvironmentChannel(
         attachmentGeneration: Long? = null,
         retireAfterUse: Boolean = false,
     ): Boolean {
-        val current = synchronized(stateLock) {
+        val (current, removed) = synchronized(stateLock) {
             if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
                 live.generation != call.generation || call.environmentId != live.environmentId
             ) {
-                return@synchronized false
+                return@synchronized false to null
             }
-            true
+            sealAcpCallLedgerLocked(live, call, attachmentGeneration)
+            val existing = live.acpLocalCalls[call.callId]
+            val toClose = if (existing != null && existing.binding.call == call &&
+                (attachmentGeneration == null || existing.binding.attachmentGeneration == attachmentGeneration)
+            ) {
+                live.acpLocalCalls.remove(call.callId)
+            } else {
+                null
+            }
+            true to toClose
         }
         if (!current) return false
-        val removed = synchronized(stateLock) {
-            val existing = live.acpLocalCalls[call.callId] ?: return@synchronized null
-            if (existing.binding.call != call) return@synchronized null
-            if (attachmentGeneration != null && existing.binding.attachmentGeneration != attachmentGeneration) {
-                return@synchronized null
-            }
-            live.acpLocalCalls.remove(call.callId)
-        }
-        if (removed != null) {
-            closeLocalCallHandle(removed)
-            onEnvironmentStateChanged()
-        }
+        live.outgoing.removeUnsentAcpCallFrames(call.callId)
+        removed?.let(::closeLocalCallHandle)
         return live.outgoing.enqueuePriorityControl(
             EnvironmentControlFrame.AcpLocalRelease(call, attachmentGeneration, retireAfterUse),
         )
@@ -1157,7 +594,7 @@ public class EnvironmentChannel(
         live: LiveAgentSession,
         frame: EnvironmentControlFrame.AcpLocalAcquireResult,
     ) {
-        val pending = synchronized(stateLock) {
+        val (pending, resolvedOutcome) = synchronized(stateLock) {
             if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
                 live.generation != frame.call.generation
             ) {
@@ -1166,40 +603,47 @@ public class EnvironmentChannel(
             val current = live.acpAcquires[frame.call.callId] ?: return@synchronized null
             if (current.ownerSession !== live || current.call != frame.call) return@synchronized null
             live.acpAcquires.remove(frame.call.callId)
-            current
-        }
-        if (pending == null) {
+            val ledger = acpCallLedgers[live]?.get(frame.call.callId)?.takeIf { it.call == frame.call }
+            val resolved = when (val raw = frame.outcome) {
+                is AcpLocalAcquireOutcome.Acquired -> {
+                    val attached = ledger != null &&
+                        raw.binding.call == frame.call &&
+                        ledger.admission.recordAttachment(raw.binding) == AcpCallObservation.Recorded
+                    if (attached) {
+                        ledger.nativeCompact = raw.nativeCompact
+                        raw
+                    } else {
+                        ledger?.admission?.seal(frame.call)
+                        AcpLocalAcquireOutcome.Stale
+                    }
+                }
+                else -> {
+                    ledger?.admission?.seal(frame.call)
+                    raw
+                }
+            }
+            current to resolved
+        } ?: run {
             hubLogger.warn {
                 "Dropping unmatched AcpLocalAcquireResult on '${live.environmentId.safeDiagnosticId()}' " +
                     "generation=${live.generation.value} callId=${frame.call.callId.safeDiagnosticId()}"
             }
             return
         }
-        onEnvironmentStateChanged()
-        pending.deferred.complete(frame.outcome)
+        pending.deferred.complete(resolvedOutcome)
     }
 
     /** Registers one bound local ACP call to receive ordered event chunks without blocking the WS reader. */
     public fun registerAcpLocalCall(
         live: LiveAgentSession,
         binding: AcpCallBinding,
-    ): Channel<EnvironmentControlFrame.AcpLocalEventChunk>? {
-        var added = false
-        val channel = synchronized(stateLock) {
-            if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
-                live.generation != binding.call.generation || binding.call.environmentId != live.environmentId
-            ) {
-                return@synchronized null
-            }
-            val existing = live.acpLocalCalls[binding.call.callId]
-            if (existing != null) {
-                return@synchronized if (existing.binding == binding) existing.events else null
-            }
-            added = true
-            LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }.events
+    ): Channel<EnvironmentControlFrame.AcpLocalEventChunk>? = synchronized(stateLock) {
+        if (currentBoundLedgerLocked(live, binding) == null) return@synchronized null
+        val existing = live.acpLocalCalls[binding.call.callId]
+        if (existing != null) {
+            return@synchronized if (existing.binding == binding) existing.events else null
         }
-        if (added) onEnvironmentStateChanged()
-        return channel
+        LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }.events
     }
 
     /** Unregisters and settles any remaining waiters for one local ACP call. */
@@ -1214,7 +658,6 @@ public class EnvironmentChannel(
             live.acpLocalCalls.remove(callId)
         } ?: return
         closeLocalCallHandle(removed)
-        onEnvironmentStateChanged()
     }
 
     private fun closeLocalCallHandle(removed: LocalAcpCallHandle) {
@@ -1245,20 +688,27 @@ public class EnvironmentChannel(
         require(chunkSeq > 0L) { "ACP stage chunkSeq must be positive." }
         var earlyOutcome: AcpLocalStageOutcome? = null
         var waiter: CompletableDeferred<AcpLocalStageOutcome>? = null
-        var addedLocalCall = false
         synchronized(stateLock) {
-            if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
-                live.generation != binding.call.generation || binding.call.environmentId != live.environmentId
-            ) {
+            val ledger = currentBoundLedgerLocked(live, binding)
+            if (ledger == null || ledger.promptAuthorized || nextWriteStepIndexOrNull(ledger.admission) == null) {
                 earlyOutcome = AcpLocalStageOutcome.Stale(stageId)
+                return@synchronized
+            }
+            if (binding.call.pin.compactCommandId != null) {
+                earlyOutcome = AcpLocalStageOutcome.Rejected(
+                    stageId, "purpose_mismatch", "Native /compact call must not stage prompt parts.", retryable = false,
+                )
+                return@synchronized
+            }
+            if (ledger.activeConfigOpId != null) {
+                earlyOutcome = AcpLocalStageOutcome.Rejected(
+                    stageId, "config_in_flight", "Cannot stage ACP prompt while a config write is in flight.", retryable = false,
+                )
                 return@synchronized
             }
             val existing = live.acpLocalCalls[binding.call.callId]
             val handle = when {
-                existing == null -> {
-                    addedLocalCall = true
-                    LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }
-                }
+                existing == null -> LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }
                 existing.binding == binding -> existing
                 else -> {
                     earlyOutcome = AcpLocalStageOutcome.Stale(stageId)
@@ -1272,6 +722,7 @@ public class EnvironmentChannel(
                     )
                     return@synchronized
                 }
+                if (ledger.stagedPrompt?.first != stageId) ledger.stagedPrompt = null
                 waiter = CompletableDeferred<AcpLocalStageOutcome>().also { handle.stageWaiters[stageId] = it }
             } else {
                 val active = handle.stageWaiters[stageId]
@@ -1287,7 +738,6 @@ public class EnvironmentChannel(
                 waiter = active
             }
         }
-        if (addedLocalCall) onEnvironmentStateChanged()
         earlyOutcome?.let { return it }
         val activeWaiter = checkNotNull(waiter)
         if (boundOwner(live.environmentId) != live.owner(replicaId)) {
@@ -1375,6 +825,10 @@ public class EnvironmentChannel(
             ) {
                 return@synchronized null
             }
+            acpCallLedgers[live]?.get(call.callId)?.takeIf {
+                it.call == call && it.admission.binding?.attachmentGeneration == attachmentGeneration &&
+                    it.stagedPrompt?.first == stageId
+            }?.let { it.stagedPrompt = null }
             live.acpLocalCalls[call.callId]?.takeIf {
                 it.binding.call == call && it.binding.attachmentGeneration == attachmentGeneration
             }?.stageWaiters?.remove(stageId)
@@ -1390,27 +844,99 @@ public class EnvironmentChannel(
         )
     }
 
-    /** Sends the small post-commit authorization frame to begin `session/prompt` or native `/compact`. */
+    /**
+     * Serialized WS last-write boundary for one `session/prompt` or native `/compact` authorization (§7).
+     * Binds current connection, attachment, call pin, purpose, step, confirmed stage/compact content,
+     * formal CAS admission, and strictly shrinking remaining deadline; consumes the step at most once.
+     */
     public suspend fun authorizeAcpPrompt(
         live: LiveAgentSession,
         binding: AcpCallBinding,
         stageId: String,
-        commit: AcpPromptCommit,
-        writeTimeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
-        isCompact: Boolean = false,
+        step: AcpWriteStep,
+        writeTimeoutMs: Long,
+        formalAdmission: AcpFormalWriteAdmission,
     ): Boolean {
-        if (boundOwner(live.environmentId) != live.owner(replicaId)) return false
-        val valid = synchronized(stateLock) {
-            val handle = live.acpLocalCalls[binding.call.callId]
-            live.phase == SessionPhase.Live && liveSessions[live.environmentId] === live &&
-                live.generation == binding.call.generation && handle?.binding == binding
+        if (stageId.isBlank() || step.kind == AcpWriteKind.Configure || !step.matchesPurpose(binding.call.pin)) {
+            return false
         }
-        if (!valid) return false
-        return live.outgoing.sendControl(
+        if (writeTimeoutMs <= 0L) return false
+        val boundedTimeoutMs = minOf(writeTimeoutMs, MaxAcpLocalOperationTimeoutMillis)
+        val deadline = timeSource.markNow() + boundedTimeoutMs.milliseconds
+        val ledger = synchronized(stateLock) {
+            val bound = currentBoundLedgerLocked(live, binding) ?: return@synchronized null
+            if (!canAuthorizePromptLocked(live, bound, binding, stageId, step)) return@synchronized null
+            bound
+        } ?: return false
+        val frameBytes = estimateControlFrameBytes(
             EnvironmentControlFrame.AcpLocalPromptAuthorize(
-                AcpLocalPromptAuthorization(binding, stageId, commit, writeTimeoutMs, isCompact),
+                AcpLocalPromptAuthorization(binding, stageId, step, boundedTimeoutMs),
             ),
         )
+        return ledger.writeMutex.withLock {
+            var formalAdmitted = false
+            var enqueued = false
+            try {
+                while (!enqueued) {
+                    currentCoroutineContext().ensureActive()
+                    val waitMs = remainingMillis(deadline)
+                    if (waitMs <= 0L) return@withLock false
+                    if (withTimeoutOrNull(waitMs) { live.outgoing.awaitControlCapacity(frameBytes) } != true) {
+                        return@withLock false
+                    }
+                    val ownerWaitMs = remainingMillis(deadline)
+                    if (ownerWaitMs <= 0L) return@withLock false
+                    if (withTimeoutOrNull(ownerWaitMs) { boundOwner(live.environmentId) == live.owner(replicaId) } != true) {
+                        return@withLock false
+                    }
+                    val preValid = synchronized(stateLock) {
+                        canAuthorizePromptLocked(live, ledger, binding, stageId, step)
+                    }
+                    if (!preValid) return@withLock false
+                    if (!formalAdmitted) {
+                        val admitMs = remainingMillis(deadline)
+                        if (admitMs <= 0L) return@withLock false
+                        if (!formalAdmission.admitWrite(live, binding, step, admitMs)) return@withLock false
+                        formalAdmitted = true
+                    }
+                    val sendRemainingMs = remainingMillis(deadline)
+                    if (sendRemainingMs <= 0L) return@withLock false
+                    val frame = EnvironmentControlFrame.AcpLocalPromptAuthorize(
+                        AcpLocalPromptAuthorization(binding, stageId, step, sendRemainingMs),
+                    )
+                    val enqueueResult = synchronized(stateLock) {
+                        if (!canAuthorizePromptLocked(live, ledger, binding, stageId, step)) {
+                            ledger.admission.seal(binding.call)
+                            return@synchronized ControlEnqueueResult.Closed
+                        }
+                        when (val result = live.outgoing.tryEnqueueControl(frame, frameBytes)) {
+                            ControlEnqueueResult.Enqueued -> {
+                                check(ledger.admission.takeStep(binding, step) == AcpCallObservation.Recorded)
+                                ledger.promptAuthorized = true
+                                ledger.stagedPrompt = null
+                                enqueued = true
+                                ControlEnqueueResult.Enqueued
+                            }
+                            ControlEnqueueResult.Closed -> {
+                                ledger.admission.seal(binding.call)
+                                ControlEnqueueResult.Closed
+                            }
+                            ControlEnqueueResult.NeedSpace -> ControlEnqueueResult.NeedSpace
+                        }
+                    }
+                    when (enqueueResult) {
+                        ControlEnqueueResult.Enqueued -> Unit
+                        ControlEnqueueResult.Closed -> return@withLock false
+                        ControlEnqueueResult.NeedSpace -> continue
+                    }
+                }
+                true
+            } finally {
+                if (formalAdmitted && !enqueued) {
+                    synchronized(stateLock) { ledger.admission.seal(binding.call) }
+                }
+            }
+        }
     }
 
     /** Sends a priority cooperative cancel bypassing the normal 8-slot FIFO. */
@@ -1420,6 +946,7 @@ public class EnvironmentChannel(
         cancelSeq: Int,
         cancelUnfencedConfirmed: Boolean,
     ): AcpLocalCancelStatus {
+        if (cancelSeq < 1) return AcpLocalCancelStatus.Stale
         val waiter = CompletableDeferred<AcpLocalCancelStatus>()
         val queued = synchronized(stateLock) {
             val handle = live.acpLocalCalls[binding.call.callId] ?: return@synchronized false
@@ -1439,7 +966,7 @@ public class EnvironmentChannel(
         }
         if (!queued) return AcpLocalCancelStatus.Stale
         return try {
-            withTimeoutOrNull(io.github.stream29.kodex.env.protocol.MaxAcpLocalCancelWriteMillis) { waiter.await() }
+            withTimeoutOrNull(MaxAcpLocalCancelWriteMillis) { waiter.await() }
                 ?: AcpLocalCancelStatus.Stale
         } finally {
             synchronized(stateLock) {
@@ -1448,52 +975,155 @@ public class EnvironmentChannel(
         }
     }
 
-    /** Sends one serialized live config option write and awaits its reply. */
+    /**
+     * Serialized WS last-write boundary for one `session/set_config_option` mutation (§7).
+     * Verifies exact content digest, purpose, step order, formal CAS admission, and strictly
+     * shrinking remaining deadline; consumes each step at most once and never resends on lost reply.
+     */
     public suspend fun writeAcpConfig(
         live: LiveAgentSession,
         binding: AcpCallBinding,
         opId: String,
         configId: String,
         value: String,
-        timeoutMs: Long = MaxAcpLocalOperationTimeoutMillis,
+        step: AcpWriteStep,
+        timeoutMs: Long,
+        formalAdmission: AcpFormalWriteAdmission,
     ): AcpLocalConfigOutcome {
-        val waiter = CompletableDeferred<AcpLocalConfigOutcome>()
-        var addedLocalCall = false
-        val registered = synchronized(stateLock) {
-            if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
-                live.generation != binding.call.generation || binding.call.environmentId != live.environmentId
-            ) {
-                return@synchronized false
-            }
-            val existing = live.acpLocalCalls[binding.call.callId]
-            val handle = when {
-                existing == null -> {
-                    addedLocalCall = true
-                    LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }
-                }
-                existing.binding == binding -> existing
-                else -> return@synchronized false
-            }
-            if (opId in handle.configWaiters) return@synchronized false
-            handle.configWaiters[opId] = waiter
-            true
+        if (opId.isBlank() || configId.isBlank() || step.kind != AcpWriteKind.Configure ||
+            !step.matchesPurpose(binding.call.pin)
+        ) {
+            return AcpLocalConfigOutcome.Rejected("invalid_step", "ACP config write step or target is invalid.", retryable = false)
         }
-        if (addedLocalCall) onEnvironmentStateChanged()
-        if (!registered) return AcpLocalConfigOutcome.Stale
-        val boundedTimeout = timeoutMs.coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
-        try {
-            if (boundOwner(live.environmentId) != live.owner(replicaId)) return AcpLocalConfigOutcome.Disconnected
-            val sent = live.outgoing.sendControl(
-                EnvironmentControlFrame.AcpLocalConfigWrite(binding, opId, configId, value, boundedTimeout),
-            )
-            if (!sent) return AcpLocalConfigOutcome.Disconnected
-            return withTimeoutOrNull(boundedTimeout) { waiter.await() }
-                ?: AcpLocalConfigOutcome.Rejected(
-                    "timeout", "Timed out waiting for Daemon ACP config write '$configId'.", retryable = false,
-                )
-        } finally {
-            synchronized(stateLock) {
-                live.acpLocalCalls[binding.call.callId]?.configWaiters?.remove(opId, waiter)
+        if (step.contentSha256 != acpConfigWriteStepSha256(binding.externalSessionId, configId, value)) {
+            return AcpLocalConfigOutcome.Rejected("digest_mismatch", "ACP config write digest does not match step.", retryable = false)
+        }
+        if (timeoutMs <= 0L) {
+            return AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before send.", retryable = false)
+        }
+        val boundedTimeoutMs = minOf(timeoutMs, MaxAcpLocalOperationTimeoutMillis)
+        val deadline = timeSource.markNow() + boundedTimeoutMs.milliseconds
+        val ledger = synchronized(stateLock) {
+            val bound = currentBoundLedgerLocked(live, binding) ?: return@synchronized null
+            if (bound.promptAuthorized) return@synchronized null
+            bound
+        } ?: return AcpLocalConfigOutcome.Stale
+        val busyOtherOp = synchronized(stateLock) {
+            ledger.activeConfigOpId != null && ledger.activeConfigOpId != opId
+        }
+        if (busyOtherOp) {
+            return AcpLocalConfigOutcome.Rejected("busy", "Another ACP config write is active on this attachment.", retryable = false)
+        }
+        val frameBytes = estimateControlFrameBytes(
+            EnvironmentControlFrame.AcpLocalConfigWrite(binding, opId, configId, value, step, boundedTimeoutMs),
+        )
+        val waiter = CompletableDeferred<AcpLocalConfigOutcome>()
+        return ledger.writeMutex.withLock {
+            var formalAdmitted = false
+            var enqueued = false
+            try {
+                while (!enqueued) {
+                    currentCoroutineContext().ensureActive()
+                    val early = synchronized(stateLock) {
+                        checkConfigWritePreconditionsLocked(live, ledger, binding, opId, configId, value, step)
+                    }
+                    if (early != null) return@withLock early
+                    val waitMs = remainingMillis(deadline)
+                    if (waitMs <= 0L) {
+                        return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before send.", retryable = false)
+                    }
+                    when (withTimeoutOrNull(waitMs) { live.outgoing.awaitControlCapacity(frameBytes) }) {
+                        true -> Unit
+                        false -> return@withLock AcpLocalConfigOutcome.Disconnected
+                        null -> return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired awaiting capacity.", retryable = false)
+                    }
+                    val ownerWaitMs = remainingMillis(deadline)
+                    if (ownerWaitMs <= 0L) {
+                        return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before ownership check.", retryable = false)
+                    }
+                    when (withTimeoutOrNull(ownerWaitMs) { boundOwner(live.environmentId) == live.owner(replicaId) }) {
+                        true -> Unit
+                        false -> return@withLock AcpLocalConfigOutcome.Disconnected
+                        null -> return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired during ownership check.", retryable = false)
+                    }
+                    val preAdmission = synchronized(stateLock) {
+                        checkConfigWritePreconditionsLocked(live, ledger, binding, opId, configId, value, step)
+                    }
+                    if (preAdmission != null) return@withLock preAdmission
+                    if (!formalAdmitted) {
+                        val admitMs = remainingMillis(deadline)
+                        if (admitMs <= 0L) {
+                            return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before formal admission.", retryable = false)
+                        }
+                        if (!formalAdmission.admitWrite(live, binding, step, admitMs)) return@withLock AcpLocalConfigOutcome.Stale
+                        formalAdmitted = true
+                    }
+                    val sendRemainingMs = remainingMillis(deadline)
+                    if (sendRemainingMs <= 0L) {
+                        return@withLock AcpLocalConfigOutcome.Rejected("timeout", "ACP config write deadline expired before WS enqueue.", retryable = false)
+                    }
+                    val frame = EnvironmentControlFrame.AcpLocalConfigWrite(binding, opId, configId, value, step, sendRemainingMs)
+                    val outcomeOrRetry: AcpLocalConfigOutcome? = synchronized(stateLock) {
+                        val rechecked = checkConfigWritePreconditionsLocked(live, ledger, binding, opId, configId, value, step)
+                        if (rechecked != null) {
+                            ledger.admission.seal(binding.call)
+                            return@synchronized rechecked
+                        }
+                        val existing = live.acpLocalCalls[binding.call.callId]
+                        val handle = when {
+                            existing == null -> LocalAcpCallHandle(live, binding).also { live.acpLocalCalls[binding.call.callId] = it }
+                            existing.binding == binding -> existing
+                            else -> {
+                                ledger.admission.seal(binding.call)
+                                return@synchronized AcpLocalConfigOutcome.Stale
+                            }
+                        }
+                        if (opId in handle.configWaiters) {
+                            ledger.admission.seal(binding.call)
+                            return@synchronized AcpLocalConfigOutcome.Stale
+                        }
+                        when (live.outgoing.tryEnqueueControl(frame, frameBytes)) {
+                            ControlEnqueueResult.Enqueued -> {
+                                check(ledger.admission.takeStep(binding, step) == AcpCallObservation.Recorded)
+                                ledger.stagedPrompt = null
+                                ledger.activeConfigOpId = opId
+                                handle.configWaiters[opId] = waiter
+                                enqueued = true
+                                null
+                            }
+                            ControlEnqueueResult.Closed -> {
+                                ledger.admission.seal(binding.call)
+                                AcpLocalConfigOutcome.Disconnected
+                            }
+                            ControlEnqueueResult.NeedSpace -> null
+                        }
+                    }
+                    if (outcomeOrRetry != null) return@withLock outcomeOrRetry
+                }
+                val awaitMs = remainingMillis(deadline)
+                val reply = if (awaitMs > 0L) withTimeoutOrNull(awaitMs) { waiter.await() } else null
+                if (reply == null) {
+                    synchronized(stateLock) { ledger.admission.seal(binding.call) }
+                    return@withLock AcpLocalConfigOutcome.Rejected(
+                        "timeout", "Timed out waiting for Daemon ACP config write '$configId'.", retryable = false,
+                    )
+                }
+                synchronized(stateLock) {
+                    if (reply is AcpLocalConfigOutcome.Disconnected) {
+                        ledger.admission.seal(binding.call)
+                    } else {
+                        val settled = SettledWsConfigWrite(binding, configId, value, step, reply)
+                        putBoundedWsConfig(ledger.settledConfigOps, opId, settled)
+                        putBoundedWsConfig(ledger.settledConfigByStep, step, settled)
+                    }
+                }
+                reply
+            } finally {
+                synchronized(stateLock) {
+                    if (formalAdmitted && !enqueued) ledger.admission.seal(binding.call)
+                    if (ledger.activeConfigOpId == opId) ledger.activeConfigOpId = null
+                    live.acpLocalCalls[binding.call.callId]?.configWaiters?.remove(opId, waiter)
+                }
             }
         }
     }
@@ -1522,11 +1152,30 @@ public class EnvironmentChannel(
         live: LiveAgentSession,
         frame: EnvironmentControlFrame.AcpLocalPromptStageResult,
     ) {
-        val waiter = synchronized(stateLock) {
+        val resolvedPair = synchronized(stateLock) {
             val handle = currentLocalCall(live, frame.call, frame.attachmentGeneration) ?: return@synchronized null
-            handle.stageWaiters.remove(frame.outcome.stageId)
-        }
-        waiter?.complete(frame.outcome)
+            val pending = handle.stageWaiters.remove(frame.outcome.stageId) ?: return@synchronized null
+            val resolved = when (val raw = frame.outcome) {
+                is AcpLocalStageOutcome.Staged -> {
+                    val ledger = currentBoundLedgerLocked(live, handle.binding)
+                    val valid = ledger != null &&
+                        !ledger.promptAuthorized &&
+                        ledger.activeConfigOpId == null &&
+                        raw.step.kind == AcpWriteKind.Prompt &&
+                        raw.step.matchesPurpose(handle.binding.call.pin) &&
+                        nextWriteStepIndexOrNull(ledger.admission) == raw.step.index
+                    if (valid) {
+                        ledger.stagedPrompt = raw.stageId to raw.step
+                        raw
+                    } else {
+                        AcpLocalStageOutcome.Stale(raw.stageId)
+                    }
+                }
+                else -> raw
+            }
+            pending to resolved
+        } ?: return
+        resolvedPair.first.complete(resolvedPair.second)
     }
 
     internal fun acceptAcpCancelAck(
@@ -1584,6 +1233,188 @@ public class EnvironmentChannel(
         }
     }
 
+    private data class WsAcpPreparation(
+        val command: String,
+        val args: List<String>,
+        val systemPromptAppend: String?,
+        val isReuse: Boolean,
+        val externalSessionId: String?,
+        val reuseAttachmentGeneration: Long?,
+        val newSessionHistorySha256: String?,
+    )
+
+    private data class SettledWsConfigWrite(
+        val binding: AcpCallBinding,
+        val configId: String,
+        val value: String,
+        val step: AcpWriteStep,
+        val outcome: AcpLocalConfigOutcome,
+    ) {
+        fun matches(binding: AcpCallBinding, configId: String, value: String, step: AcpWriteStep): Boolean =
+            this.binding == binding && this.configId == configId && this.value == value && this.step == step
+    }
+
+    private class AcpWsCallLedger(
+        val call: AcpCallIdentity,
+        val admission: AcpPromptAdmission<WsAcpPreparation>,
+    ) {
+        val writeMutex: Mutex = Mutex()
+        var nativeCompact: Boolean = false
+        var promptAuthorized: Boolean = false
+        var activeConfigOpId: String? = null
+        var stagedPrompt: Pair<String, AcpWriteStep>? = null
+        val settledConfigOps: LinkedHashMap<String, SettledWsConfigWrite> = linkedMapOf()
+        val settledConfigByStep: LinkedHashMap<AcpWriteStep, SettledWsConfigWrite> = linkedMapOf()
+    }
+
+    private fun buildWsAcpPreparation(target: AcpLocalTarget, mode: AcpLocalAcquireMode): WsAcpPreparation =
+        when (mode) {
+            is AcpLocalAcquireMode.Reuse -> WsAcpPreparation(
+                command = target.command,
+                args = target.args.toList(),
+                systemPromptAppend = target.systemPromptAppend,
+                isReuse = true,
+                externalSessionId = mode.externalSessionId,
+                reuseAttachmentGeneration = mode.attachmentGeneration,
+                newSessionHistorySha256 = null,
+            )
+            is AcpLocalAcquireMode.Open -> WsAcpPreparation(
+                command = target.command,
+                args = target.args.toList(),
+                systemPromptAppend = target.systemPromptAppend,
+                isReuse = false,
+                externalSessionId = mode.externalSessionId,
+                reuseAttachmentGeneration = null,
+                newSessionHistorySha256 = mode.newSessionHistory?.let { sha256Hex(it.encodeToByteArray()) },
+            )
+        }
+
+    private fun clearAcpCallLedgersLocked(live: LiveAgentSession) {
+        val removed = acpCallLedgers.remove(live) ?: return
+        for (ledger in removed.values) {
+            ledger.admission.seal(ledger.call)
+            ledger.stagedPrompt = null
+            ledger.settledConfigOps.clear()
+            ledger.settledConfigByStep.clear()
+        }
+    }
+
+    private fun pruneSealedAcpCallLedgersLocked(
+        live: LiveAgentSession,
+        ledgers: LinkedHashMap<ExecutionCallId, AcpWsCallLedger>,
+    ) {
+        if (ledgers.size < MaxRetainedWsCallLedgers) return
+        val iterator = ledgers.entries.iterator()
+        while (iterator.hasNext() && ledgers.size >= MaxRetainedWsCallLedgers) {
+            val (callId, ledger) = iterator.next()
+            if (ledger.admission.isSealed &&
+                ledger.activeConfigOpId == null &&
+                callId !in live.acpAcquires &&
+                callId !in live.acpLocalCalls
+            ) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun sealAcpCallLedgerLocked(live: LiveAgentSession, call: AcpCallIdentity, attachmentGeneration: Long?) {
+        val ledger = acpCallLedgers[live]?.get(call.callId) ?: return
+        if (ledger.call != call) return
+        val boundGen = ledger.admission.binding?.attachmentGeneration
+        if (attachmentGeneration != null && boundGen != null && boundGen != attachmentGeneration) return
+        ledger.admission.seal(call)
+        ledger.stagedPrompt = null
+        ledger.settledConfigOps.clear()
+        ledger.settledConfigByStep.clear()
+    }
+
+    private fun currentBoundLedgerLocked(live: LiveAgentSession, binding: AcpCallBinding): AcpWsCallLedger? {
+        if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live ||
+            live.generation != binding.call.generation || binding.call.environmentId != live.environmentId
+        ) {
+            return null
+        }
+        val ledger = acpCallLedgers[live]?.get(binding.call.callId) ?: return null
+        return ledger.takeIf { !it.admission.isSealed && it.call == binding.call && it.admission.binding == binding }
+    }
+
+    private fun nextWriteStepIndexOrNull(admission: AcpPromptAdmission<WsAcpPreparation>): Long? {
+        if (admission.isSealed || admission.binding == null) return null
+        val previous = admission.lastTaken ?: return 0L
+        if (previous.kind != AcpWriteKind.Configure || previous.index == Long.MAX_VALUE) return null
+        return previous.index + 1L
+    }
+
+    private fun remainingMillis(deadline: ComparableTimeMark): Long = (-deadline.elapsedNow()).inWholeMilliseconds
+
+    private fun canAuthorizePromptLocked(
+        live: LiveAgentSession,
+        ledger: AcpWsCallLedger,
+        binding: AcpCallBinding,
+        stageId: String,
+        step: AcpWriteStep,
+    ): Boolean {
+        if (currentBoundLedgerLocked(live, binding) !== ledger) return false
+        if (live.acpLocalCalls[binding.call.callId]?.binding != binding) return false
+        if (ledger.promptAuthorized || ledger.activeConfigOpId != null) return false
+        if (!step.matchesPurpose(binding.call.pin) || nextWriteStepIndexOrNull(ledger.admission) != step.index) return false
+        return when (step.kind) {
+            AcpWriteKind.Prompt -> ledger.stagedPrompt == (stageId to step)
+            AcpWriteKind.Compact -> ledger.nativeCompact && step.contentSha256 == acpCompactWriteStepSha256(binding.externalSessionId)
+            AcpWriteKind.Configure -> false
+        }
+    }
+
+    private fun checkConfigWritePreconditionsLocked(
+        live: LiveAgentSession,
+        ledger: AcpWsCallLedger,
+        binding: AcpCallBinding,
+        opId: String,
+        configId: String,
+        value: String,
+        step: AcpWriteStep,
+    ): AcpLocalConfigOutcome? {
+        if (currentBoundLedgerLocked(live, binding) !== ledger || ledger.promptAuthorized) {
+            return AcpLocalConfigOutcome.Stale
+        }
+        ledger.settledConfigOps[opId]?.let { cached ->
+            return if (cached.matches(binding, configId, value, step)) cached.outcome else {
+                AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for opId.", retryable = false)
+            }
+        }
+        ledger.settledConfigByStep[step]?.let { cached ->
+            return if (cached.matches(binding, configId, value, step)) cached.outcome else {
+                AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for step.", retryable = false)
+            }
+        }
+        if (ledger.activeConfigOpId != null) {
+            return AcpLocalConfigOutcome.Rejected("busy", "Another ACP config write is active on this attachment.", retryable = false)
+        }
+        val lastTaken = ledger.admission.lastTaken
+        if (lastTaken != null && step.index == lastTaken.index) {
+            return if (lastTaken == step) {
+                AcpLocalConfigOutcome.Stale
+            } else {
+                AcpLocalConfigOutcome.Rejected("conflict", "Conflicting ACP config write for consumed step.", retryable = false)
+            }
+        }
+        val expectedNext = nextWriteStepIndexOrNull(ledger.admission)
+        if (expectedNext == null || step.index < expectedNext) return AcpLocalConfigOutcome.Stale
+        if (step.index != expectedNext) {
+            return AcpLocalConfigOutcome.Rejected(
+                "out_of_order", "ACP config write step ${step.index} does not match expected step $expectedNext.", retryable = false,
+            )
+        }
+        return null
+    }
+
+    private fun <K> putBoundedWsConfig(map: LinkedHashMap<K, SettledWsConfigWrite>, key: K, value: SettledWsConfigWrite) {
+        while (map.size >= MaxRetainedWsConfigResults) {
+            val oldest = map.keys.firstOrNull() ?: break
+            map.remove(oldest)
+        }
+        map[key] = value
+    }
     internal class DetachedSession(
         val failedHandles: List<Pair<PendingCallHandle, RemoteCallState>>,
         val relayFailures: List<Pair<String, RemoteCallState>>,
@@ -1618,85 +1449,59 @@ public class EnvironmentChannel(
     ) {
         val disconnect = EnvironmentDisconnect(reason, details)
         val detached = sessions.detach(live, disconnect, requireCurrent) ?: return
-        settleDetachedSession(live, detached, reason, revokeAllEnvironmentCredentials)
-    }
-
-    internal suspend fun settleDetachedSession(
-        live: LiveAgentSession,
-        detached: DetachedSession,
-        reason: DisconnectReason,
-        revokeAllEnvironmentCredentials: Boolean,
-    ) {
-        onEnvironmentStateChanged()
         // Revoke only generation-bound AgentCli credentials (e.g. ACP bridges). Remote terminal
         // credentials (connectionGeneration == null) survive short WS disconnects until exit/kill/TTL.
-        try {
-            withContext(NonCancellable) {
-                detached.settle(live) { handle, failedState, firstCompletion ->
-                    val classification = when (failedState) {
-                        is RemoteCallState.FailedNotDispatched -> "unsent"
-                        else -> "unknown_outcome"
-                    }
-                    logCallLifecycleDebug(hubLogger) {
-                        "Removed pending environment call: env='${live.environmentId.safeDiagnosticId()}' " +
-                            "generation=${live.generation.value} callId=${handle.callId.safeDiagnosticId()} " +
-                            "reason=session_detached disconnectReason=${reason.name} " +
-                            "classification=$classification firstCompletion=$firstCompletion"
-                    }
+        withContext(NonCancellable) {
+            detached.settle(live) { handle, failedState, firstCompletion ->
+                val classification = when (failedState) {
+                    is RemoteCallState.FailedNotDispatched -> "unsent"
+                    else -> "unknown_outcome"
                 }
-                try {
-                    if (detached.relayFailures.isNotEmpty()) {
-                        cleanup(live, "flush relayed call failures", disconnectFlushTimeout(recheck)) {
-                            flushRelayedCallFailures(live, detached.relayFailures)
-                        }
-                    }
-                    releaseOwner(live)
-                    cleanup(live, "revoke credentials") {
-                        injector.revokeByEnvironment(
-                            live.environmentId,
-                            if (revokeAllEnvironmentCredentials) null else live.generation,
-                        )
-                    }
-                    cleanup(live, "notify ACP disconnect") { notifyAcpDisconnected(live) }
-                } finally {
-                    try {
-                        if (!closeSocket(live.wsSession, EnvironmentClose(1001, reason.name))) {
-                            onEnvironmentUnsettled("environment_detach_socket_close_unconfirmed")
-                        }
-                    } finally {
-                        live.socketCloseDone.complete(Unit)
-                    }
+                logCallLifecycleDebug(hubLogger) {
+                    "Removed pending environment call: env='${live.environmentId.safeDiagnosticId()}' " +
+                        "generation=${live.generation.value} callId=${handle.callId.safeDiagnosticId()} " +
+                        "reason=session_detached disconnectReason=${reason.name} " +
+                        "classification=$classification firstCompletion=$firstCompletion"
                 }
             }
-        } finally {
-            sessions.completeDetachSettlement()
-            onEnvironmentStateChanged()
+            try {
+                if (detached.relayFailures.isNotEmpty()) {
+                    cleanup(live, "flush relayed call failures", disconnectFlushTimeout(recheck)) {
+                        flushRelayedCallFailures(live, detached.relayFailures)
+                    }
+                }
+                releaseOwner(live)
+                cleanup(live, "revoke credentials") {
+                    injector.revokeByEnvironment(
+                        live.environmentId,
+                        if (revokeAllEnvironmentCredentials) null else live.generation,
+                    )
+                }
+                cleanup(live, "notify ACP disconnect") { notifyAcpDisconnected(live) }
+            } finally {
+                try {
+                    closeSocket(live.wsSession, EnvironmentClose(1001, reason.name))
+                } finally {
+                    live.socketCloseDone.complete(Unit)
+                }
+            }
         }
     }
 
-    internal suspend fun releaseOwner(live: LiveAgentSession) {
-        cleanup(live, "release owner") {
-            owners.release(live.environmentId, live.owner(replicaId))
-        }
+    internal suspend fun releaseOwner(live: LiveAgentSession) = cleanup(live, "release owner") {
+        owners.release(live.environmentId, live.owner(replicaId))
     }
 
     private suspend fun cleanup(
         live: LiveAgentSession, operation: String, timeoutMillis: Long = SessionCleanupTimeoutMillis,
         block: suspend () -> Unit,
-    ): Boolean {
-        val opCode = operation.lowercase().replace(' ', '_')
-        return try {
+    ) {
+        try {
             if (withTimeoutOrNull(timeoutMillis) { block() } == null) {
                 hubLogger.warn { "Timed out trying to $operation for ${live.environmentId}/${live.generation}." }
-                onEnvironmentUnsettled("environment_detach_timeout_$opCode")
-                false
-            } else {
-                true
             }
         } catch (failure: Exception) {
             hubLogger.warn(diagnostics.forLog(failure)) { "Failed to $operation for ${live.environmentId}/${live.generation}." }
-            onEnvironmentUnsettled("environment_detach_failed_$opCode")
-            false
         }
     }
 }

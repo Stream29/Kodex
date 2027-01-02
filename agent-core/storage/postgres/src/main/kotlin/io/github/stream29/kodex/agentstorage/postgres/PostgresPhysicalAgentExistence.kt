@@ -33,13 +33,13 @@ private fun ResultSet.getStrictTrue(column: Int): Boolean {
 private fun requireTrustedPhysicalAgentVisibility(
     rows: ResultSet,
     qualifiedAgents: String,
-    schema: String,
+    expectedSchema: String,
 ) {
     if (!rows.getStrictTrue(1)) {
         throw PostgresFailure(
             kind = PostgresErrorKind.InsufficientPrivilege,
             sqlState = "42501",
-            message = "PostgreSQL current_schema() does not match trusted schema '$schema' for physical Agent existence read.",
+            message = "PostgreSQL current_schema() does not match expected schema '$expectedSchema' for physical Agent existence read.",
         )
     }
     if (!rows.getStrictTrue(2)) {
@@ -60,21 +60,22 @@ private fun requireTrustedPhysicalAgentVisibility(
 
 private fun requireTrustedAgentCommitsVisibility(
     rows: ResultSet,
-    qualifiedCommits: String,
+    expectedLogicalCommits: String,
+    qualifiedPhysicalCommits: String,
     schema: String,
 ) {
     if (!rows.getStrictTrue(4)) {
         throw PostgresFailure(
             kind = PostgresErrorKind.InsufficientPrivilege,
             sqlState = "42501",
-            message = "PostgreSQL unqualified 'agent_commits' does not resolve to $qualifiedCommits for physical Agent snapshot read.",
+            message = "PostgreSQL unqualified 'agent_commits' does not resolve to $expectedLogicalCommits for physical Agent snapshot read.",
         )
     }
     if (!rows.getStrictTrue(5)) {
         throw PostgresFailure(
             kind = PostgresErrorKind.InsufficientPrivilege,
             sqlState = "42501",
-            message = "Primary PostgreSQL role lacks INSERT privilege on $qualifiedCommits required for complete Agent state snapshot read in schema '$schema'.",
+            message = "Primary PostgreSQL role lacks INSERT privilege on physical $qualifiedPhysicalCommits required for complete Agent state snapshot read in schema '$schema'.",
         )
     }
 }
@@ -127,6 +128,7 @@ public fun Connection.readPhysicalAgentExists(
     check(!isClosed) { "PostgreSQL connection is closed." }
     check(!isReadOnly) { "Physical Agent existence read requires the primary write connection." }
     require(queryTimeoutSeconds > 0) { "queryTimeoutSeconds must be positive, got $queryTimeoutSeconds." }
+    val expectedSchema = expectedCurrentSchema(schema)
     val qualified = qualifiedAgentsTable(schema)
     val sql =
         """
@@ -143,16 +145,16 @@ public fun Connection.readPhysicalAgentExists(
         """.trimIndent()
     return prepareStatement(sql).use { stmt ->
         stmt.queryTimeout = queryTimeoutSeconds
-        stmt.setString(1, schema)
+        stmt.setString(1, expectedSchema)
         stmt.setString(2, qualified)
         stmt.setString(3, qualified)
-        stmt.setString(4, schema)
+        stmt.setString(4, expectedSchema)
         stmt.setString(5, qualified)
         stmt.setString(6, qualified)
         stmt.setInt(7, agentId.value)
         stmt.executeQuery().use { rows ->
             check(rows.next()) { "Physical Agent existence query returned no row." }
-            requireTrustedPhysicalAgentVisibility(rows, qualified, schema)
+            requireTrustedPhysicalAgentVisibility(rows, qualified, expectedSchema)
             val exists = rows.getBoolean(4)
             check(!rows.wasNull()) { "Physical Agent existence result was unexpectedly null." }
             exists
@@ -173,6 +175,7 @@ public fun Connection.readPhysicalAgentsExist(
     check(!isClosed) { "PostgreSQL connection is closed." }
     check(!isReadOnly) { "Physical Agent existence batch read requires the primary write connection." }
     require(queryTimeoutSeconds > 0) { "queryTimeoutSeconds must be positive, got $queryTimeoutSeconds." }
+    val expectedSchema = expectedCurrentSchema(schema)
     val qualified = qualifiedAgentsTable(schema)
     val uniqueIds = agentIds.mapTo(LinkedHashSet()) { it.value }.toTypedArray()
     val sql =
@@ -195,16 +198,16 @@ public fun Connection.readPhysicalAgentsExist(
     try {
         return prepareStatement(sql).use { stmt ->
             stmt.queryTimeout = queryTimeoutSeconds
-            stmt.setString(1, schema)
+            stmt.setString(1, expectedSchema)
             stmt.setString(2, qualified)
             stmt.setString(3, qualified)
-            stmt.setString(4, schema)
+            stmt.setString(4, expectedSchema)
             stmt.setString(5, qualified)
             stmt.setString(6, qualified)
             stmt.setArray(7, idsArray)
             stmt.executeQuery().use { rows ->
                 check(rows.next()) { "Physical Agent existence batch query returned no row." }
-                requireTrustedPhysicalAgentVisibility(rows, qualified, schema)
+                requireTrustedPhysicalAgentVisibility(rows, qualified, expectedSchema)
                 val resultArray = rows.getArray(4) ?: return emptySet()
                 try {
                     val elements = resultArray.array as? Array<*>
@@ -382,8 +385,10 @@ public fun Connection.readPhysicalAgentSnapshot(
         "Physical Agent snapshot read requires READ COMMITTED isolation."
     }
     require(queryTimeoutSeconds > 0) { "queryTimeoutSeconds must be positive, got $queryTimeoutSeconds." }
+    val expectedSchema = expectedCurrentSchema(schema)
     val qualifiedAgents = qualifiedAgentsTable(schema)
-    val qualifiedCommits = qualifiedTable(schema, "agent_commits")
+    val expectedLogicalCommits = qualifiedTable(expectedSchema, "agent_commits")
+    val qualifiedPhysicalCommits = qualifiedTable(schema, "agent_commits")
     val qualifiedUsers = qualifiedTable(schema, "users")
     val qualifiedTenants = qualifiedTable(schema, "tenants")
     val sql =
@@ -437,16 +442,16 @@ public fun Connection.readPhysicalAgentSnapshot(
         """.trimIndent()
     return prepareStatement(sql).use { stmt ->
         stmt.queryTimeout = queryTimeoutSeconds
-        stmt.setString(1, schema)
+        stmt.setString(1, expectedSchema)
         stmt.setString(2, qualifiedAgents)
         stmt.setString(3, qualifiedAgents)
-        stmt.setString(4, qualifiedCommits)
-        stmt.setString(5, qualifiedCommits)
+        stmt.setString(4, expectedLogicalCommits)
+        stmt.setString(5, qualifiedPhysicalCommits)
         stmt.setInt(6, agentId.value)
         stmt.executeQuery().use { rows ->
             check(rows.next()) { "Physical Agent snapshot query returned no row." }
-            requireTrustedPhysicalAgentVisibility(rows, qualifiedAgents, schema)
-            requireTrustedAgentCommitsVisibility(rows, qualifiedCommits, schema)
+            requireTrustedPhysicalAgentVisibility(rows, qualifiedAgents, expectedSchema)
+            requireTrustedAgentCommitsVisibility(rows, expectedLogicalCommits, qualifiedPhysicalCommits, schema)
             rows.getInt(6)
             if (rows.wasNull()) return PhysicalAgentSnapshot.Missing
             val ownerUserId = rows.getString(7)
@@ -468,7 +473,8 @@ public fun Connection.readPhysicalAgentSnapshot(
 
 /**
  * Reads the same-snapshot physical retention state for [agentId] against the primary write pool
- * using an independent short query on [dispatcher] (no transaction held open across Redis I/O).
+ * using a short explicit logical-surface transaction on [dispatcher] (no transaction held open
+ * across Redis I/O; locks `schema_version` before snapshot and resolves R8 `L`/`F` `search_path`).
  */
 public suspend fun PostgresDatabase.physicalAgentSnapshot(
     agentId: AgentId,
@@ -476,8 +482,9 @@ public suspend fun PostgresDatabase.physicalAgentSnapshot(
 ): PhysicalAgentSnapshot {
     currentCoroutineContext().ensureActive()
     val schemaName = schema
-    val snapshot = withCancelableConnection(
+    val snapshot = withCancelableLogicalTransaction(
         dispatcher = dispatcher,
+        isolation = PostgresTransactionIsolation.ReadCommittedReadOnly,
         prepare = { jdbc ->
             jdbc.readPhysicalAgentSnapshot(
                 schema = schemaName,

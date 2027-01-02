@@ -42,7 +42,7 @@ public enum class CommitType(public val wireName: String) {
         )
         public val WorkCommitTypes: Set<CommitType> = setOf(WorkCompletedTool, WorkEvent, WorkReasoning, WorkUnknown)
         public val StateHistoryCommitTypes: Set<CommitType> =
-            IndexCommitTypes - IndexEventNoSteer + WorkCommitTypes + CompletedSuccess + CompletedFailure + Resume
+            IndexCommitTypes - IndexEventNoSteer - CompactionPoint + WorkCommitTypes + CompletedSuccess + CompletedFailure + Resume
         public val NonMainTrackCommitTypes: Set<CommitType> =
             setOf(IndexEventNoSteer, SnapshotAskUser, LogProviderRequest, LogOther)
         public val DisplayStreamInvalidatingTypes: Set<CommitType> = entries.toSet() - NonMainTrackCommitTypes
@@ -50,9 +50,11 @@ public enum class CommitType(public val wireName: String) {
 }
 
 /** A work record or index entry visible in history. Checkpoints expose only their cut. */
+@Serializable
 public sealed interface HistoryDisplayEvent
 
 /** Index events, assistant messages and [CompactionCut], never a full [CompactionPoint]. */
+@Serializable
 public sealed interface HistoryIndexEvent : HistoryDisplayEvent
 
 @Serializable

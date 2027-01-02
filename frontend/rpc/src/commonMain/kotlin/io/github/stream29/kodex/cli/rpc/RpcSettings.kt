@@ -5,7 +5,6 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.mcpsettings.McpWriteFailureTarget
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogSlotSignal
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarWidthRequests
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.TrailingRefreshScheduler
 import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.createTrailingRefreshScheduler
@@ -287,7 +286,7 @@ public actual class RpcGlobalSettings private constructor(
         rpc: GlobalBusiness,
         notifications: RpcReconnectNotifications,
         backoffJitter: () -> Double,
-        acpInvalidations: Flow<CatalogSlotSignal>,
+        acpInvalidations: Flow<Unit>,
         captureAcpPageRefresh: ((() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)?)?,
     ) {
         if (notifications.isStopped || !owner.isActive) return
@@ -584,7 +583,7 @@ public actual class RpcGlobalSettings private constructor(
             notifications: RpcReconnectNotifications,
             onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
             acpRefreshJitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
-            acpInvalidations: Flow<CatalogSlotSignal> = emptyFlow(),
+            acpInvalidations: Flow<Unit> = emptyFlow(),
             captureAcpPageRefresh: ((() -> Unit) -> ((List<AcpClientConfig>?) -> Unit)?)? = null,
         ): RpcGlobalSettings = coroutineScope {
             require(applicationWidth >= 0)

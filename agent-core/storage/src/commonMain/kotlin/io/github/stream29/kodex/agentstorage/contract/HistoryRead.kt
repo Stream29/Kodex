@@ -17,10 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent.NoSteer.SubagentCreated
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
-import kotlinx.serialization.KSerializer
-import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.encoding.Decoder
-import kotlinx.serialization.encoding.Encoder
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -147,31 +143,6 @@ private fun IndexedAgentCommit.forHistoryDisplay(): HistoryDisplayRow {
         else -> error("Unexpected history display commit: ${value.commitType}")
     }
     return HistoryDisplayRow(commitIndex, event, createdAt, partIndex)
-}
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-internal actual object HistoryDisplayRowSerializer : KSerializer<HistoryDisplayRow> {
-    actual override val descriptor: SerialDescriptor get() = IndexedAgentCommit.serializer().descriptor
-
-    actual override fun serialize(encoder: Encoder, value: HistoryDisplayRow) {
-        // Supply legacy required fields only while encoding, never to storage or recovery.
-        val commit: AgentCommit = when (val event = value.commit) {
-            is CompactionCut -> when (event) {
-                CompactionCut.Native -> CompactionPoint.Native(encryptedContent = "")
-                CompactionCut.Pruned -> CompactionPoint.Pruned(emptyList())
-                CompactionCut.Repaired -> CompactionPoint.Repaired(emptyList())
-                is CompactionCut.Summary -> CompactionPoint.Summary(cut = event)
-                is CompactionCut.Handoff -> CompactionPoint.Handoff(cut = event)
-            }
-            else -> event as AgentCommit
-        }
-        encoder.encodeSerializableValue(
-            IndexedAgentCommit.serializer(), IndexedAgentCommit(value.commitIndex, commit, value.createdAt, value.partIndex),
-        )
-    }
-
-    actual override fun deserialize(decoder: Decoder): HistoryDisplayRow =
-        decoder.decodeSerializableValue(IndexedAgentCommit.serializer()).forHistoryDisplay()
 }
 
 internal actual suspend fun KodexAgentStorage.readHistoryDisplayDefault(

@@ -4,9 +4,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.responses.ResponsesPolicy
-import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
-import io.github.stream29.kodex.provider.llm.renderHandoffs
-import io.github.stream29.kodex.provider.llm.responses.withoutHandoffs
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 
 internal object DeepSeekResponses : ResponsesPolicy {
@@ -27,16 +24,10 @@ internal object DeepSeekResponses : ResponsesPolicy {
         }
 
     override fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, revertClock: Long) =
-        projectDeepSeekHistory(commits.renderHandoffs(agentId, revertClock), model)
+        projectDeepSeekHistory(commits, model, agentId = agentId, revertClock = revertClock)
 
-    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long) = estimateDeepSeekSuffix(prepared)
-
-    override fun canReplayPruned(candidate: CompactionPoint.Pruned, model: OpenAiModelId): Boolean = try {
-        projectDeepSeekHistory(listOf(candidate).withoutHandoffs(), model)
-        true
-    } catch (_: ReplayProjectionFailure) {
-        false
-    }
+    override fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, revertClock: Long) =
+        estimateDeepSeekSuffix(prepared, agentId, revertClock)
 
     override fun output(item: ResponseItem.HistoryItem, index: Int, tools: List<ToolSpec>): ResponseItem.HistoryItem {
         when (item) {

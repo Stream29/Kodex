@@ -6,21 +6,24 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  *
  * Scope:
  * - Functions, normalized `prosrc` SHA-256 allowlists, `proconfig` `search_path` rules, and overloads.
- * - Triggers (required, optional `subagent_directory` when present, and internal FK trigger states).
+ * - Triggers (required user triggers, retired legacy catalog/subagent triggers, `schema_version`
+ *   trigger prohibition, and internal FK trigger states).
  * - Read-only views (ordered columns, non-updatability, `security_invoker`/`security_barrier`, definitions).
- * - Table-level `relkind`, `relpersistence`, RLS/FORCE RLS, inheritance prohibition, and policy presence.
+ * - Table-level `relkind`, `relpersistence`, RLS/FORCE RLS, inheritance prohibition, retired projection
+ *   relations, and policy presence.
  * - Closed 9-policy set on the 4 RLS-enabled tables.
  *
  * Explicit honesty & non-guessing rules:
  * - Trigger `WHEN` clauses pinned by `ExactTriggerDef` compare the full verbatim
  *   `pg_get_triggerdef(oid, false)` definition (never existence-only or substring fragments).
  * - Function ownership (`#3788:37013`): ONLY the 4 v29 functions assert `proowner == users.relowner`
- *   ([SchemaCodeContract.FunctionOwnerExpectation.MatchesRelationOwner]); the other 14 functions use
- *   per-object `pg_has_role(roleOid, proowner, 'USAGE')` in the ACL matrix without adding new startup
- *   owner equalities, with co-created reference provenance exposed separately via
+ *   ([SchemaCodeContract.FunctionOwnerExpectation.MatchesRelationOwner]); the other 9 required
+ *   functions use per-object `pg_has_role(roleOid, proowner, 'USAGE')` in the ACL matrix without
+ *   adding new startup owner equalities, with co-created reference provenance exposed separately via
  *   [diagnoseFunctionOwnerProvenance].
- * - Optional `subagent_directory` may be absent as a complete suite, but orphan optional functions or
- *   triggers left without the `subagent_directory` relation are reported explicitly.
+ * - Legacy projection objects (`catalog_owner_revision`, `subagent_directory`, their 7 functions,
+ *   and their 11 triggers) are hard-cut under R5 M4 and unconditionally rejected by
+ *   [compareRetiredCodeObjects].
  * - View definitions (`PG54-SIX-27`, `#3788:37014:1`): always require a non-empty `pg_get_viewdef`
  *   projection under the controlled target `search_path`; `PostgresLikePredicates` enforces exact
  *   PostgreSQL `LIKE` / `NOT LIKE` semantics (where `_` matches any single code point, never
@@ -67,23 +70,9 @@ internal fun compareSchemaCodeCore(projection: CatalogProjection): CodeMatchResu
     val matchedPolicyOids = linkedSetOf<Long>()
     val matchedRuleOids = linkedSetOf<Long>()
 
-    val hasSubagentDirectory = SubagentDirectoryRelation in projection.objects.relations
-    val functionsToCheck = if (hasSubagentDirectory) {
-        SchemaCodeContract.REQUIRED_FUNCTIONS + SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
-    } else {
-        SchemaCodeContract.REQUIRED_FUNCTIONS
-    }
-    val triggersToCheck = if (hasSubagentDirectory) {
-        SchemaCodeContract.REQUIRED_TRIGGERS + SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_TRIGGERS
-    } else {
-        SchemaCodeContract.REQUIRED_TRIGGERS
-    }
-
-    compareFunctions(projection, functionsToCheck, matchedFunctionOids, diffs)
-    compareTriggers(projection, triggersToCheck, matchedTriggerOids, matchedTriggerConstraintOids, diffs)
-    if (!hasSubagentDirectory) {
-        compareOptionalSubagentDirectoryOrphans(projection, diffs)
-    }
+    compareFunctions(projection, SchemaCodeContract.REQUIRED_FUNCTIONS, matchedFunctionOids, diffs)
+    compareTriggers(projection, SchemaCodeContract.REQUIRED_TRIGGERS, matchedTriggerOids, matchedTriggerConstraintOids, diffs)
+    compareRetiredCodeObjects(projection, diffs)
     compareViews(projection, SchemaCodeContract.REQUIRED_VIEWS, matchedViewOids, matchedRuleOids, diffs)
     compareTableSecurity(projection, SchemaCodeContract.TABLE_SECURITY_CONTRACTS, diffs)
     compareRlsPolicies(projection, SchemaCodeContract.REQUIRED_RLS_POLICIES, matchedPolicyOids, diffs)
@@ -134,8 +123,7 @@ internal fun diagnoseFunctionOwnerProvenance(
 ): List<FunctionOwnerProvenanceDiagnostic> = buildList {
     val namespaceOid = projection.objects.namespaceOid
     val localFunctions = projection.functions.values.filter { it.namespaceOid == namespaceOid }
-    val allContracts = SchemaCodeContract.REQUIRED_FUNCTIONS +
-        SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
+    val allContracts = SchemaCodeContract.REQUIRED_FUNCTIONS
 
     for (contract in allContracts) {
         val matches = localFunctions
@@ -181,7 +169,7 @@ internal fun diagnoseFunctionOwnerProvenance(
     }
 }
 
-private const val SubagentDirectoryRelation = "subagent_directory"
+private const val SchemaVersionRelation = "schema_version"
 
 private fun MutableList<SchemaDifference>.diff(
     objectType: String,
@@ -663,38 +651,84 @@ private fun compareSingleTrigger(
     }
 }
 
-private fun compareOptionalSubagentDirectoryOrphans(
+private fun compareRetiredCodeObjects(
     projection: CatalogProjection,
     out: MutableList<SchemaDifference>,
 ) {
     val namespaceOid = projection.objects.namespaceOid
-    val optionalFunctionNames = SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_FUNCTIONS
-        .mapTo(HashSet()) { it.name }
-    val orphanFunctions = projection.functions.values
-        .filter { it.namespaceOid == namespaceOid && it.name in optionalFunctionNames }
+
+    for (relName in SchemaCodeContract.RETIRED_PROJECTION_RELATIONS.sorted()) {
+        val rel = projection.objects.relations[relName] ?: continue
+        out.diff(
+            "table",
+            relName,
+            "retired_object",
+            "absent",
+            "present (kind=${rel.kind}, oid=${rel.oid})",
+        )
+    }
+
+    val retiredFunctions = projection.functions.values
+        .filter { it.namespaceOid == namespaceOid && it.name in SchemaCodeContract.RETIRED_FUNCTION_NAMES }
         .sortedWith(compareBy({ it.name }, { it.identityArguments }, { it.oid }))
-    for (fn in orphanFunctions) {
+    for (fn in retiredFunctions) {
         out.diff(
             "function",
             functionDisplayName(fn.name, fn.identityArguments),
-            "orphan_optional_object",
-            "absent when '$SubagentDirectoryRelation' is absent",
+            "retired_object",
+            "absent",
             "present (oid=${fn.oid}, ownerOid=${fn.ownerOid})",
         )
     }
 
-    for (contract in SchemaCodeContract.OPTIONAL_SUBAGENT_DIRECTORY_TRIGGERS) {
-        val relation = projection.objects.relations[contract.table] ?: continue
-        val orphanTriggers = projection.triggers
-            .filter { it.relationOid == relation.oid && it.name == contract.name }
+    val reportedTriggerOids = HashSet<Long>()
+    for (ref in SchemaCodeContract.RETIRED_TRIGGERS) {
+        val relation = projection.objects.relations[ref.table] ?: continue
+        val matches = projection.triggers
+            .filter { it.relationOid == relation.oid && it.name == ref.name }
             .sortedBy { it.oid }
-        for (tg in orphanTriggers) {
+        for (tg in matches) {
+            reportedTriggerOids += tg.oid
             out.diff(
                 "trigger",
-                "${contract.table}.${contract.name}",
-                "orphan_optional_object",
-                "absent when '$SubagentDirectoryRelation' is absent",
+                "${ref.table}.${ref.name}",
+                "retired_object",
+                "absent",
                 "present (oid=${tg.oid})",
+            )
+        }
+    }
+
+    val relationNameByOid = projection.objects.relations.values.associate { it.oid to it.name }
+    for (tg in projection.triggers.sortedWith(compareBy({ relationNameByOid[it.relationOid] ?: it.relationOid.toString() }, { it.name }, { it.oid }))) {
+        if (tg.internal || tg.oid in reportedTriggerOids) continue
+        val boundFn = projection.functions[tg.functionOid]
+        if (boundFn != null && boundFn.namespaceOid == namespaceOid && boundFn.name in SchemaCodeContract.RETIRED_FUNCTION_NAMES) {
+            val tableName = relationNameByOid[tg.relationOid] ?: "oid=${tg.relationOid}"
+            reportedTriggerOids += tg.oid
+            out.diff(
+                "trigger",
+                "$tableName.${tg.name}",
+                "retired_object",
+                "absent",
+                "bound to retired function '${boundFn.name}' (oid=${tg.oid})",
+            )
+        }
+    }
+
+    // DBXYZ §3: schema_version must have no unexpected non-internal user triggers.
+    val schemaVersionRel = projection.objects.relations[SchemaVersionRelation]
+    if (schemaVersionRel != null) {
+        val unexpectedTriggers = projection.triggers
+            .filter { it.relationOid == schemaVersionRel.oid && !it.internal && it.oid !in reportedTriggerOids }
+            .sortedWith(compareBy({ it.name }, { it.oid }))
+        for (tg in unexpectedTriggers) {
+            out.diff(
+                "trigger",
+                "$SchemaVersionRelation.${tg.name}",
+                "unexpected_trigger",
+                "absent",
+                "present (oid=${tg.oid}, functionOid=${tg.functionOid})",
             )
         }
     }

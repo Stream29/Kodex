@@ -33,11 +33,16 @@ public const val ParkedStopLeasePrefix: String = "parked-stop:"
 /** Returns whether this lease belongs to the parked Stop mutual-exclusion namespace. */
 public fun TurnLeaseId.isParkedStopLease(): Boolean = value.startsWith(ParkedStopLeasePrefix)
 
+/** Evidence returned by acquisition itself. A later observation cannot identify a fresh handoff. */
+public enum class TurnLeaseOrigin { Fresh, InheritedCancellation, ParkedStop }
+
 @Serializable
 public data class TurnLease(
     public val leaseId: TurnLeaseId,
     public val deadlineEpochMs: Long,
     public val ttlMs: Long,
+    /** Renewal and transport copies do not establish acquisition history. */
+    @kotlinx.serialization.Transient public val origin: TurnLeaseOrigin? = null,
 ) {
     init {
         require(ttlMs > 0L) { "TurnLease.ttlMs must be positive, got $ttlMs." }

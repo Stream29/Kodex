@@ -198,16 +198,38 @@ internal fun OverviewView(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     val schemaVersion = snap.schemaVersion
-                    val hasCounts = schemaVersion != null
-                    val tenantCount = if (hasCounts) snap.tenantCount else null
-                    val deletingTenantCount = if (hasCounts) snap.deletingTenantCount else null
-                    val activeUserCount = if (hasCounts) snap.activeUserCount else null
-                    val deletingUserCount = if (hasCounts) snap.deletingUserCount else null
+                    val hasCompleteCounts = snap.postgresHealthy &&
+                        schemaVersion != null &&
+                        snap.tenantCount != null &&
+                        snap.deletingTenantCount != null &&
+                        snap.activeUserCount != null &&
+                        snap.deletingUserCount != null
+                    val tenantCount = if (hasCompleteCounts) snap.tenantCount else null
+                    val deletingTenantCount = if (hasCompleteCounts) snap.deletingTenantCount else null
+                    val activeUserCount = if (hasCompleteCounts) snap.activeUserCount else null
+                    val deletingUserCount = if (hasCompleteCounts) snap.deletingUserCount else null
+                    val pgValue = when {
+                        !snap.postgresHealthy -> "未连通"
+                        hasCompleteCounts -> "健康"
+                        else -> "状态受限"
+                    }
+                    val pgSubtitle = when {
+                        !snap.postgresHealthy -> "结构版本与统计不可用"
+                        hasCompleteCounts -> "已连通 · 结构版本 $schemaVersion"
+                        schemaVersion == null -> "已连通 · 结构版本与统计不可用"
+                        else -> "已连通 · 结构版本 $schemaVersion · 统计不可用"
+                    }
+                    val pgTone = when {
+                        !overviewFresh -> BadgeTone.Neutral
+                        !snap.postgresHealthy -> BadgeTone.Error
+                        hasCompleteCounts -> BadgeTone.Positive
+                        else -> BadgeTone.Warning
+                    }
                     KpiCard(
                         label = "PostgreSQL",
-                        value = if (snap.postgresHealthy) "健康" else "异常",
-                        subtitle = schemaVersion?.let { "Schema v$it" },
-                        tone = if (!overviewFresh) BadgeTone.Neutral else if (snap.postgresHealthy) BadgeTone.Positive else BadgeTone.Error,
+                        value = pgValue,
+                        subtitle = pgSubtitle,
+                        tone = pgTone,
                     )
                     KpiCard(
                         label = "Redis",
@@ -236,7 +258,7 @@ internal fun OverviewView(
                     KpiCard(
                         label = "租户",
                         value = if (tenantCount != null && deletingTenantCount != null) tenantCount.toString() else "不可用",
-                        subtitle = if (tenantCount != null && deletingTenantCount != null) "删除中 $deletingTenantCount" else null,
+                        subtitle = if (tenantCount != null && deletingTenantCount != null) "删除中 $deletingTenantCount" else "统计不可用",
                         tone = if (!overviewFresh || tenantCount == null || deletingTenantCount == null) {
                             BadgeTone.Neutral
                         } else if (deletingTenantCount > 0L) {
@@ -248,7 +270,7 @@ internal fun OverviewView(
                     KpiCard(
                         label = "活跃用户",
                         value = if (activeUserCount != null && deletingUserCount != null) activeUserCount.toString() else "不可用",
-                        subtitle = if (activeUserCount != null && deletingUserCount != null) "删除中 $deletingUserCount" else null,
+                        subtitle = if (activeUserCount != null && deletingUserCount != null) "删除中 $deletingUserCount" else "统计不可用",
                         tone = if (!overviewFresh || activeUserCount == null || deletingUserCount == null) {
                             BadgeTone.Neutral
                         } else if (deletingUserCount > 0L) {

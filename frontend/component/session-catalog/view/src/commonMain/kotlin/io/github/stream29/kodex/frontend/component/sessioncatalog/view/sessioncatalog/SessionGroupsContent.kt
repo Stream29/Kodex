@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -26,8 +27,11 @@ public actual fun SessionGroupsContent(
 ): Unit = key(viewModel) {
     val focused = rememberUpdatedState(focus)
     val failure = rememberUpdatedState(onFailure)
-    val state by viewModel.state.collectAsState()
-    val environments by viewModel.environments.collectAsState()
+    val (state, environments) = remember(viewModel) {
+        combine(viewModel.state, viewModel.environments) { currentState, currentEnvironments ->
+            currentState to currentEnvironments
+        }
+    }.collectAsState(initial = viewModel.state.value to viewModel.environments.value).value
     LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
     SessionCatalogPanel(
         "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },

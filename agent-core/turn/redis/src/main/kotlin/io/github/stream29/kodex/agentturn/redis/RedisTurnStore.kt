@@ -2,18 +2,30 @@ package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.LiveTurnCompanionCorruption
+import io.github.stream29.kodex.agentturn.contract.LiveTurnObservationSnapshot
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
 import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
+import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.flow.Flow
+import kotlin.jvm.JvmInline
 
 private const val DEFAULT_DEDUP_TTL_MS: Long = 86_400_000L
+
+/** Canonical v0.24.0 Redis Turn execution root (leases, controls, Watchdog, `turn_phase_seq`, wakeups, streaming, and events). */
+public const val DefaultTurnExecutionKeyPrefix: String = RedisTurnWakeups.DEFAULT_TURN_KEY_PREFIX
+
+/** Preserved stable Redis root for per-Agent `:admission:{scope}:{commandId}` deduplication continuity across upgrades. */
+public const val DefaultTurnAdmissionKeyPrefix: String = "kodex:turn"
 
 /** Explicit result algebra for an atomic, lease-fenced batch append to a Redis display stream. */
 public sealed interface RedisTurnStreamAppendResult {
@@ -66,6 +78,68 @@ public const val ManagedRetentionControlsSliceMaxLimit: Int = 64
 
 /** Default `SCAN COUNT` hint used by managed-retention candidate iteration. */
 public const val ManagedRetentionScanDefaultCountHint: Int = 128
+
+/** Hard upper bound for atomic `HLEN` + `HKEYS watchdog:turn_states` full-set discovery (§3.3). */
+public const val LiveDiscoveryMaxRetainedCandidates: Int = 1024
+
+/** Hard upper bound for one atomic batch observation of live/retained turn candidates (§3.3). */
+public const val LiveDiscoveryMaxBatchSize: Int = 128
+
+/**
+ * Verified Redis server `run_id` sampled from `INFO server` (observation and recovery boundary
+ * identity only; never persisted or exposed as an Agent business epoch, §3.5).
+ */
+@JvmInline
+public value class RedisServerRunId(public val value: String) {
+    init {
+        require(isValidRedisServerRunId(value)) {
+            "RedisServerRunId must be a canonical 40-character lowercase hexadecimal string."
+        }
+    }
+}
+
+/**
+ * Outcome of atomically discovering the complete `watchdog:turn_states` candidate set via
+ * `HLEN` + `HKEYS` in one Redis Lua operation (§3.3).
+ *
+ * Never returns a truncated subset when `HLEN` exceeds the configured ceiling and never restricts
+ * business Turn admission.
+ */
+public sealed interface LiveRetainedCandidatesResult {
+    /** Complete deduplicated candidate set observed atomically at [observedAtMs]. */
+    public data class Complete(
+        public val agentIds: Set<AgentId>,
+        public val observedAtMs: Long,
+    ) : LiveRetainedCandidatesResult
+
+    /**
+     * `HLEN watchdog:turn_states` ([candidateCount]) exceeded [limit] before `HKEYS` ran; caller
+     * must enter observation circuit-breaker and alert without fabricating a partial active set.
+     */
+    public data class CircuitBreakerTripped(
+        public val candidateCount: Long,
+        public val limit: Int,
+        public val observedAtMs: Long,
+    ) : LiveRetainedCandidatesResult {
+        init {
+            require(limit in 1..LiveDiscoveryMaxRetainedCandidates) {
+                "CircuitBreakerTripped.limit must be in 1..$LiveDiscoveryMaxRetainedCandidates, got $limit."
+            }
+            require(candidateCount > limit.toLong()) {
+                "CircuitBreakerTripped.candidateCount ($candidateCount) must exceed limit ($limit)."
+            }
+        }
+    }
+
+    /**
+     * Underlying `watchdog:turn_states` key type or member encoding violated store invariants;
+     * fail closed to §3.5 recovery without fabricating a complete set.
+     */
+    public data class Corrupted(
+        public val reason: LiveTurnCompanionCorruption,
+        public val observedAtMs: Long,
+    ) : LiveRetainedCandidatesResult
+}
 
 /** One Redis `SCAN` page of deduplicated candidate Agent IDs for managed retention. */
 public data class ManagedRetentionCandidatePage(
@@ -140,6 +214,40 @@ public enum class ManagedRetentionRetireResult {
 }
 
 /**
+ * Outcome of atomically clearing one stale Redis live/retained/claim/companion execution entry
+ * matched strictly by `(expectedLeaseId, expectedTurnClock)` while preserving `:controls`,
+ * `:controls_ver`, `:admission`, and `:cold_tickets` (§3.4–3.5).
+ */
+public sealed interface StaleExecutionCleanupResult {
+    /**
+     * Exact `(expectedLeaseId, expectedTurnClock)` matched and stale execution state was cleared
+     * atomically without touching `:controls`/`:controls_ver`/`:admission` (re-arming Watchdog and
+     * queueing a wakeup iff `:controls` is non-empty).
+     */
+    public data object Cleared : StaleExecutionCleanupResult
+
+    /**
+     * No live/retained state existed or the stored state did not strictly match
+     * `(expectedLeaseId, expectedTurnClock)`; nothing was mutated.
+     */
+    public data object NotMatched : StaleExecutionCleanupResult
+
+    /**
+     * Matched entry is in `Cancelling` phase and caller did not authorize clearing a proven older
+     * positive clock (`allowOlderCancellingClock == true`); nothing was mutated.
+     */
+    public data object ProtectedCancelling : StaleExecutionCleanupResult
+
+    /**
+     * Companion integrity or key-type violation was detected before any mutation; fail closed to
+     * §3.5 recovery without modifying storage.
+     */
+    public data class Corrupted(
+        public val reason: LiveTurnCompanionCorruption,
+    ) : StaleExecutionCleanupResult
+}
+
+/**
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
@@ -149,8 +257,147 @@ public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
 
     public override fun headInvalidations(agentId: AgentId): Flow<Unit>
 
+    /**
+     * Samples the authoritative Redis server `run_id` from `INFO server` over the shared client
+     * command channel without exposing the full `INFO` payload or creating a new client (§3.5).
+     *
+     * Strictly validates a unique canonical `run_id` inside the `# Server` section; missing,
+     * malformed, duplicate, or unreadable responses fail closed without fabricating a run
+     * generation, and coroutine cancellation propagates.
+     *
+     * @throws IllegalStateException if the store is already closed at entry.
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnStoreException if `INFO server` is
+     *   missing, malformed, duplicated, or omits a valid `run_id`.
+     * @throws kotlinx.coroutines.CancellationException if the caller coroutine is cancelled.
+     */
+    public suspend fun readServerRunId(): RedisServerRunId
+
+    /**
+     * Atomically checks `HLEN watchdog:turn_states` and executes `HKEYS watchdog:turn_states` only
+     * when `HLEN <= maxCandidates` (`1..LiveDiscoveryMaxRetainedCandidates`, default `1024`) (§3.3).
+     *
+     * Returns [LiveRetainedCandidatesResult.CircuitBreakerTripped] without running `HKEYS` when
+     * over limit, and [LiveRetainedCandidatesResult.Corrupted] on key-type or member encoding
+     * corruption. Read-only; never restricts business Turn admission.
+     *
+     * @throws IllegalArgumentException if [maxCandidates] is outside `1..LiveDiscoveryMaxRetainedCandidates`.
+     * @throws IllegalStateException if the store is already closed at entry.
+     */
+    public suspend fun listRetainedTurnCandidates(
+        maxCandidates: Int = LiveDiscoveryMaxRetainedCandidates,
+    ): LiveRetainedCandidatesResult
+
+    /**
+     * Atomically reads live turn, lease deadline, retained state, active Watchdog claim, raw
+     * `watchdog:turn_phase_seq` companion (distinguishing missing from empty-byte values), and the
+     * authoritative Redis server clock for up to [LiveDiscoveryMaxBatchSize] (`128`) candidates in
+     * one Redis Lua call (§3.3).
+     *
+     * Reuses [LiveTurnObservationSnapshot] and U09 fail-closed companion/key-type boundaries:
+     * global or per-agent key-type mismatches surface as `LiveTurnCompanionCheck.Corrupted` with
+     * [LiveTurnCompanionCorruption.KeyTypeMismatch] without masking healthy peers, and corrupted
+     * stored turn/retained JSON fails closed via [IllegalStateException]. Empty input returns an
+     * empty map after verifying the store is open.
+     *
+     * @throws IllegalArgumentException if `agentIds.size > LiveDiscoveryMaxBatchSize`.
+     * @throws IllegalStateException if the store is already closed at entry or stored turn JSON is corrupted.
+     */
+    public suspend fun inspectLiveTurnObservations(
+        agentIds: Collection<AgentId>,
+    ): Map<AgentId, LiveTurnObservationSnapshot>
+
     /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
     public suspend fun clearDeletedAgentWork(agentId: AgentId)
+
+    /**
+     * Atomically claims an expired Watchdog entry strictly for [agentId] (without scanning or
+     * claiming other members), rechecking `ZSCORE watchdog <= now`, key types, companion integrity,
+     * and strict `(expectedLeaseId, expectedTurnClock)` matching before evicting any expired `:turn`
+     * key and advancing the claim deadline by `claimTtlMs` (§3.4–3.5).
+     *
+     * Matching rules:
+     * - `expectedLeaseId == null && expectedTurnClock == null`: matches only a claim-only /
+     *   queued-only entry with no live `:turn` and no retained `watchdog:turn_states` entry.
+     * - `expectedLeaseId != null && expectedTurnClock == null`: matches only an unbound expired
+     *   turn/retained entry with exact [expectedLeaseId] and `turnClock == null`.
+     * - `expectedLeaseId != null && expectedTurnClock != null`: matches only a bound expired
+     *   turn/retained entry with exact [expectedLeaseId] and exact positive [expectedTurnClock].
+     *
+     * Returns `null` without mutating storage when [agentId] is not due in Watchdog or does not
+     * strictly match the expected state.
+     *
+     * @throws IllegalArgumentException if [expectedTurnClock] is non-null while [expectedLeaseId]
+     *   is `null`, or if [expectedTurnClock] is non-positive.
+     * @throws IllegalStateException if this store is closed or stored turn JSON is corrupted.
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnCompanionCorruptedException if key-type
+     *   or companion integrity prevalidation fails before mutation.
+     */
+    public suspend fun claimExpiredWatchdogForAgent(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId? = null,
+        expectedTurnClock: TurnClock? = null,
+    ): WatchdogEntry?
+
+    /**
+     * Atomically clears stale Redis execution state (`:turn`, matching `:sealed_stream`,
+     * `watchdog:turn_states`, `watchdog:claims`, `watchdog:turn_phase_seq`, `:wakeup_queued`) for
+     * [agentId] ONLY when all present live/retained entries strictly match
+     * `(expectedLeaseId, expectedTurnClock)` (§3.4–3.5).
+     *
+     * Preserves `:controls`, `:controls_ver`, `:admission`, `:cold_tickets`, `:head`, and
+     * `:lease_start`; never scans other members; re-arms Watchdog and emits a wakeup iff `:controls`
+     * is non-empty; publishes live turn change notifications on clear.
+     *
+     * Never clears a `Cancelling` entry unless [allowOlderCancellingClock] is `true` with a positive
+     * [expectedTurnClock] already proven strictly older than PG's committed `turnClock` with
+     * `cancelling_handoff_pending == false`.
+     *
+     * @throws IllegalArgumentException if [expectedTurnClock] is non-null and non-positive, or if
+     *   [allowOlderCancellingClock] is `true` while [expectedTurnClock] is `null`.
+     * @throws IllegalStateException if this store is closed or stored turn JSON is corrupted.
+     */
+    public suspend fun clearStaleExecutionIfMatching(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId,
+        expectedTurnClock: TurnClock?,
+        allowOlderCancellingClock: Boolean = false,
+    ): StaleExecutionCleanupResult
+
+    /**
+     * Atomically takes over a released retained `Cancelling` turn strictly matching both
+     * [expectedRetainedLeaseId] and positive [expectedTurnClock] (§3.2, §3.4–3.5).
+     *
+     * Reuses the existing lease-start deletion-fence token (`prepareLeaseStart`), [verifyBeforeStart]
+     * hook, atomic Redis clock, companion preservation/progression (`p:<k>` kept provisional;
+     * `i:<k>:s -> i:<k>:s+1` on lease change), raw JSON format, and live-change notifications.
+     *
+     * Unlike [TurnStore.startTurn], never creates a new `Running` turn and never takes over a
+     * different retained turn: returns `null` without mutating Redis when no retained state exists,
+     * when the retained state is non-cancelling, or when its `(leaseId, turnClock)` no longer
+     * matches `(expectedRetainedLeaseId, expectedTurnClock)`.
+     *
+     * @throws IllegalArgumentException if [leaseId] or [expectedRetainedLeaseId] is a parked-stop
+     *   lease, or if [expectedTurnClock] is non-positive.
+     * @throws IllegalStateException if this store is closed or stored turn JSON is corrupted.
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnStartInvalidatedException if the
+     *   deletion-fence lease-start token was invalidated before atomic acquisition.
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException if a live lease
+     *   currently owns [agentId].
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException if an active
+     *   Watchdog claim holds [agentId] or the matched retained cancelling entry is expired/unhanded-off
+     *   (`ZSCORE watchdog <= now` or absent).
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnCompanionCorruptedException if key-type
+     *   or `watchdog:turn_phase_seq` integrity prevalidation fails before mutation.
+     * @throws io.github.stream29.kodex.agentturn.contract.TurnLiveSequenceExhaustedException if an
+     *   issued companion reached `LiveTurnState.MAX_ACTIVE_SEQ` before mutation.
+     */
+    public suspend fun takeOverRetainedCancellingTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedRetainedLeaseId: TurnLeaseId,
+        expectedTurnClock: TurnClock,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease?
 
     /**
      * Invalidates temporary lease-start tokens for the complete set of already deletion-fenced
@@ -304,28 +551,39 @@ public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
  * without passing JDBC connections into Redis; callers must not substitute tenant-scoped or
  * `activeAgentOwner` lookups.
  *
+ * @param keyPrefix Turn execution root for leases, controls, Watchdog (`active_turns`/`turn_states`/
+ *   `claims`/`turn_phase_seq`), head/sealed-stream/cold-tickets, and events (defaults to
+ *   [DefaultTurnExecutionKeyPrefix], `v24:kodex:turn`).
+ * @param wakeupStreamKey Redis Stream key for competing-worker wakeups under the execution root
+ *   (defaults to `RedisTurnWakeups.streamKeyFor(keyPrefix)`).
  * @param agentExists Optional physical primary-DB existence reader for `agents.agent_id`;
  *   `null` keeps pure-Redis mode with managed retention disabled.
+ * @param admissionKeyPrefix Preserved stable root for `:admission:{scope}:{commandId}` deduplication
+ *   keys (defaults to [DefaultTurnAdmissionKeyPrefix], `kodex:turn`), decoupled from [keyPrefix] so
+ *   scope, fingerprint, and TTL continuity survive execution-root cutovers.
  *
  * Closing the returned store ends its subscriptions without shutting down [client] or its bus.
  */
 public fun RedisTurnStore(
     client: SharedRedisClient,
-    keyPrefix: String = "kodex:turn",
-    wakeupStreamKey: String = RedisTurnWakeups.DEFAULT_STREAM_KEY,
+    keyPrefix: String = DefaultTurnExecutionKeyPrefix,
+    wakeupStreamKey: String = RedisTurnWakeups.streamKeyFor(keyPrefix),
     leaseTtlMs: Long = 5_000L,
     claimTtlMs: Long = 10_000L,
     nowMs: (() -> Long)? = null,
     dedupTtlMs: Long = DEFAULT_DEDUP_TTL_MS,
     agentExists: (suspend (AgentId) -> Boolean)? = null,
+    admissionKeyPrefix: String = DefaultTurnAdmissionKeyPrefix,
 ): RedisTurnStoreHandle {
     require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
+    require(wakeupStreamKey.isNotBlank()) { "Redis wakeupStreamKey must not be blank." }
+    require(admissionKeyPrefix.trimEnd(':').isNotBlank()) { "Redis admissionKeyPrefix must not be blank." }
     require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
     require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
     require(dedupTtlMs > 0L) { "dedupTtlMs must be positive, got $dedupTtlMs." }
     return RedisTurnStoreImpl(
         sharedClient = client,
-        keys = RedisTurnKeys(keyPrefix, wakeupStreamKey),
+        keys = RedisTurnKeys(keyPrefix, wakeupStreamKey, admissionKeyPrefix),
         leaseTtlMs = leaseTtlMs,
         claimTtlMs = claimTtlMs,
         dedupTtlMs = dedupTtlMs,

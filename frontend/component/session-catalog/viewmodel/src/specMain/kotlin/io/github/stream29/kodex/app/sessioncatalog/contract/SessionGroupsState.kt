@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
@@ -30,21 +29,6 @@ public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<Envir
 @Suppress("NOTHING_TO_INLINE")
 public inline fun canStartSessionIn(environmentId: String?, status: EnvironmentStatus?): Boolean =
     environmentId.isNullOrBlank() || status == EnvironmentStatus.Online
-
-/** Authoritative catalog snapshots and their independent BusinessWire invalidation feed. */
-public interface SessionGroupReads {
-    public val environments: StateFlow<List<EnvironmentDescriptor>>
-
-    /**
-     * G87 frame revisions. The shared RPC source assigns each reconnect a fresh revision,
-     * even when its initial wire nonce repeats. Replayed revisions identify covered reads.
-     */
-    public fun unifiedSessionCatalogNonce(): SharedFlow<Long>
-    /** Owner-filtered scoped invalidations (G146). When non-null, views subscribe here instead of G87. */
-    public fun catalogInvalidations(): CatalogInvalidationSource? = null
-    public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
-    public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
-}
 
 /** Structural index only. The lifecycle partition belongs to this query, not to command admission. */
 public data class SessionCatalogRow(
@@ -106,6 +90,12 @@ public data class SessionGroupsState(
     public val showScheduled: Boolean = false,
     public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
     public val failure: Throwable? = null,
+    public val groupAggregates: Map<SessionGroupKey, DisplaySessionGroupAggregate> = emptyMap(),
+    public val environmentAggregates: Map<String, DisplayEnvironmentSessionAggregate> = emptyMap(),
+    public val hasMoreGroups: Boolean = false,
+    public val groupHeadTailKey: DurableSortKey.SessionGroupHeadKey? = null,
+    public val groupPrefixComplete: Boolean = true,
+    public val pageSegmentBounds: Map<SessionGroupKey, QuerySegmentBounds<DurableSortKey.UpdatedAtDescAgentKey>> = emptyMap(),
 ) {
     public fun isLifecycleVisible(kind: SessionLifecycleKind): Boolean = when (kind) {
         SessionLifecycleKind.Active -> true
@@ -164,8 +154,12 @@ public val TaskSessionStatus.displayTitle: String
 public data class TaskSessionGroup(
     public val status: TaskSessionStatus,
     public val rows: List<SessionCatalogRow>,
+    public val totalCount: Long? = null,
 ) {
     public val title: String get() = status.displayTitle
+
+    /** Authoritative full bucket total when aligned aggregates are available, falling back to loaded row count. */
+    public val effectiveCount: Long get() = totalCount ?: rows.size.toLong()
 }
 
 public const val InitialTasksIdleLimit: Int = 20
@@ -179,7 +173,14 @@ public data class TasksCatalogState(
     public val idleLimit: Int = InitialTasksIdleLimit,
     public val hiddenIdleCount: Int = 0,
     public val failure: Throwable? = null,
+    public val bucketCounts: DisplayFourBucketCounts? = null,
+    public val environmentBucketCounts: Map<String, DisplayFourBucketCounts> = emptyMap(),
+    public val totalIdleCount: Long? = null,
 ) {
     public fun isEnvironmentExpanded(key: TaskEnvironmentKey): Boolean =
         manualEnvironmentExpansion[key] ?: true
+
+    /** Authoritative live-corrected counts and independent wait/error/running hints for a Tasks environment header (§5.1–§5.2). */
+    public fun foldedEnvironmentCounts(key: TaskEnvironmentKey): DisplayBucketCounts? =
+        environmentBucketCounts[key.environmentId]?.get(key.status)
 }

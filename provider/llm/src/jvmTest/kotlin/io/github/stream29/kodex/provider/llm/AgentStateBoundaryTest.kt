@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstate.contract.allowsCompactionPhase
 import io.github.stream29.kodex.agentstate.contract.canManuallyCompact
 import io.github.stream29.kodex.agentstate.contract.canResume
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
+import io.github.stream29.kodex.agentstate.contract.ManualCompactionHandling
+import io.github.stream29.kodex.agentstate.contract.manualCompactionHandling
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -25,22 +27,23 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("checkpoints bound replay but explicit decisions override their default success") {
+    test("checkpoints bound replay and remain transparent unless paired with an explicit lifecycle decision") {
         val storage = testStateStorage()
         val clock = storage.currentHead().revertClock
         val decision = Completed.Success
-        val native = CompactionPoint.Native(encryptedContent = "native")
-        val summary = CompactionPoint.Summary("summary")
-        for (point in listOf(native, summary)) {
-            storage.appendTestCommits(testUserMessage("before ${point.commitType}"))
+        val native = testCompactionPoint(CompactionPoint.Native(encryptedContent = "native"))
+        val summary = testCompactionPoint(CompactionPoint.Summary("summary"))
+        val handoff = testCompactionPoint(CompactionPoint.Handoff(1L, 0))
+        for (point in listOf(native, summary, handoff)) {
+            storage.appendTestCommits(testUserMessage("before ${point.artifact}"))
             val checkpoint = storage.appendTestCommits(point)
-            assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, checkpoint))
+            assertEquals(AgentState.UserMessage, storage.getStateAt(clock, checkpoint))
             val resumed = storage.appendTestCommits(point, Resume())
             val completed = storage.appendTestCommits(point, decision)
             assertEquals(AgentState.Resuming, storage.getStateAt(clock, resumed))
             assertEquals(AgentState.Completed.Success, storage.getStateAt(clock, completed))
-            assertEquals(listOf(point), storage.activeMessageWindowAt(resumed))
-            assertEquals(listOf(point), storage.activeMessageWindowAt(completed))
+            assertEquals(listOf<AgentCommit>(point), storage.activeMessageWindowAt(resumed))
+            assertEquals(listOf<AgentCommit>(point), storage.activeMessageWindowAt(completed))
         }
     }
 
@@ -72,7 +75,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         val userAt = source.appendTestCommits(testUserMessage("Question"))
         source.appendTestCommits(StableRetry(1, "retry"), LlmRequestMeta.Usage(42))
         assertEquals(AgentState.UserMessage, source.testState())
-        val compactedAt = source.appendTestCommits(CompactionPoint.Native(encryptedContent = "compact"), Resume())
+        val compactedAt = source.appendTestCommits(testCompactionPoint(CompactionPoint.Native(encryptedContent = "compact")), Resume())
         source.appendTestCommits(StableRetry(2, "observation"))
         assertEquals(AgentState.Resuming, source.testState())
         source.appendTestCommits(Completed.Failure("terminal failure"))
@@ -98,8 +101,8 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
 
         val tool = testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
         val toolAt = storage.appendTestCommits(IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("Context"))), tool)
-        val compactAt = storage.appendTestCommits(CompactionPoint.Native(encryptedContent = "c1"), StableRetry(1, "obs"), Resume())
-        val errorAt = storage.appendTestCommits(CompactionPoint.Native(encryptedContent = "c2"), Completed.Failure("fail"))
+        val compactAt = storage.appendTestCommits(testCompactionPoint(CompactionPoint.Native(encryptedContent = "c1")), StableRetry(1, "obs"), Resume())
+        val errorAt = storage.appendTestCommits(testCompactionPoint(CompactionPoint.Native(encryptedContent = "c2")), Completed.Failure("fail"))
         val clock = storage.currentHead().revertClock
         assertEquals(AgentState.ToolCompleted, storage.getStateAt(clock, toolAt))
         assertEquals(AgentState.Resuming, storage.getStateAt(clock, compactAt))
@@ -167,14 +170,15 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(AgentState.AwaitPending(listOf(await)), phase(CommitType.AssistantMessageCommentary, 12, 11, listOf(await)))
     }
 
-    test("only Repaired, Pruned, and Handoff switch checkpoints are transparent to execution state") {
-        val repaired = CompactionPoint.Repaired(listOf(testUserMessage("repaired")))
-        val pruned = CompactionPoint.Pruned(listOf(testUserMessage("pruned")))
-        val handoff = CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0)
-        val transparentPoints = listOf<CompactionPoint>(repaired, pruned, handoff)
+    test("all unified CompactionPoint variants are transparent to execution state") {
+        val activeOnly = testCompactionPoint(active = listOf(testUserMessage("active")))
+        val handoff = testCompactionPoint(CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0))
+        val native = testCompactionPoint(CompactionPoint.Native(encryptedContent = "n"))
+        val summary = testCompactionPoint(CompactionPoint.Summary("s"))
+        val transparentPoints = listOf(activeOnly, handoff, native, summary)
         val switchSettings = testResponsesSettings(model = OpenAiModelId("switched"))
 
-        // Transparent checkpoints on an empty timeline stay Empty; Native/Summary become Completed.Success.
+        // Unified checkpoints on an empty timeline stay Empty.
         for (point in transparentPoints) {
             val s = testStateStorage()
             val idx = s.appendTestCommits(switchSettings, point, Continuation.Invalid("switch_llm"))
@@ -197,11 +201,6 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
                 val at = s.appendTestCommits(switchSettings, point, Continuation.Invalid("switch_llm"))
                 assertEquals(expectedState, s.getStateAt(clock, at))
             }
-            // Native and Summary still project to Completed.Success.
-            val nativeAt = s.appendTestCommits(CompactionPoint.Native(encryptedContent = "n"))
-            assertEquals(AgentState.Completed.Success, s.getStateAt(clock, nativeAt))
-            val summaryAt = s.appendTestCommits(CompactionPoint.Summary("s"))
-            assertEquals(AgentState.Completed.Success, s.getStateAt(clock, summaryAt))
         }
 
         // Same-group settled tool + transparent switch checkpoint (resume = false) projects to ToolCompleted.
@@ -271,8 +270,6 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             listOf(testAssistantMessage("answer"), Completed.Failure("after answer")),
             listOf(Work.Event.AwaitTimedOut()),
             listOf(tool, Completed.Failure("after tool")),
-            listOf(CompactionPoint.Native(encryptedContent = "native"), Completed.Failure("after native")),
-            listOf(CompactionPoint.Summary("summary"), Completed.Failure("after summary")),
         )
         for (batch in positiveBatches) {
             val s = testStateStorage()
@@ -281,9 +278,10 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         }
 
         val transparentPoints = listOf<CompactionPoint>(
-            CompactionPoint.Repaired(listOf(testUserMessage("repaired"))),
-            CompactionPoint.Pruned(listOf(testUserMessage("pruned"))),
-            CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0),
+            testCompactionPoint(active = listOf(testUserMessage("active"))),
+            testCompactionPoint(CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0)),
+            testCompactionPoint(CompactionPoint.Native(encryptedContent = "native")),
+            testCompactionPoint(CompactionPoint.Summary("summary")),
         )
         for (point in transparentPoints) {
             val rejected = testStateStorage()
@@ -298,18 +296,19 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
 
     test("manual compaction checkpoint fallback crosses reverse batches") {
         val transparent = listOf<CompactionPoint>(
-            CompactionPoint.Repaired(emptyList()),
-            CompactionPoint.Pruned(emptyList()),
-            CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0),
+            testCompactionPoint(),
+            testCompactionPoint(CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0)),
+            testCompactionPoint(CompactionPoint.Native(encryptedContent = "native")),
+            testCompactionPoint(CompactionPoint.Summary("summary")),
         )
-        val cases: List<Pair<CompactionPoint?, Boolean>> = listOf(
+        val cases: List<Pair<AgentCommit?, Boolean>> = listOf(
             null to false,
-            CompactionPoint.Native(encryptedContent = "native") to true,
-            CompactionPoint.Summary("summary") to true,
+            testUserMessage("prior steer") to true,
+            testAssistantMessage("prior answer") to true,
         )
-        for ((ordinary, expected) in cases) {
+        for ((prefixCommit, expected) in cases) {
             val storage = testStateStorage()
-            if (ordinary != null) storage.appendTestCommits(ordinary)
+            if (prefixCommit != null) storage.appendTestCommits(prefixCommit)
             repeat(18) { index -> storage.appendTestCommits(transparent[index % transparent.size]) }
             val at = storage.appendTestCommits(Completed.Failure("failed"))
             assertEquals(expected, storage.manualCompactionEligibleAt(at))
@@ -369,14 +368,15 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             listOf(settings, listOf(Completed.Failure("failed")), listOf(testUserMessage("steer"))) to true,
             listOf(
                 settings,
-                listOf(CompactionPoint.Native(encryptedContent = "native")),
-                listOf(Completed.Failure("failed")),
-            ) to true,
-            listOf(
-                settings,
-                listOf(CompactionPoint.Repaired(emptyList())),
+                listOf(testCompactionPoint(CompactionPoint.Native(encryptedContent = "native"))),
                 listOf(Completed.Failure("failed")),
             ) to false,
+            listOf(
+                settings,
+                listOf(testUserMessage("steer")),
+                listOf(testCompactionPoint(CompactionPoint.Native(encryptedContent = "native"))),
+                listOf(Completed.Failure("failed")),
+            ) to true,
         )
         for ((groups, expected) in forkCases) {
             val rows = groups.flatMapIndexed { groupIndex, group ->
@@ -386,7 +386,12 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             val head = fork.currentHead()
             val position = fork.getStateAndPendingAt(head.revertClock, head.headIndex)
             assertEquals(expected, fork.canManuallyCompact(position, head.revertClock))
+            assertTrue(fork.canManuallyCompact(position, head.revertClock, allowInterruptAndUnchanged = true))
         }
+        assertEquals(ManualCompactionHandling.UnchangedEmpty, AgentState.Empty.manualCompactionHandling())
+        assertEquals(ManualCompactionHandling.InterruptPendingAndCompact, AgentState.ToolPending(listOf(ordinary)).manualCompactionHandling())
+        assertEquals(ManualCompactionHandling.InterruptPendingAndCompact, AgentState.AwaitPending(listOf(await)).manualCompactionHandling())
+        assertEquals(ManualCompactionHandling.Direct, AgentState.UserMessage.manualCompactionHandling())
     }
 }
 

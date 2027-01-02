@@ -17,10 +17,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
+import io.github.stream29.kodex.agentturn.contract.TurnDetailSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseOrigin
+import io.github.stream29.kodex.agentturn.contract.TurnNotAdmittedException
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
@@ -176,6 +179,8 @@ private class AgentSlot {
     var active: TurnState.Active? = null
     /** Mirrors Redis `watchdog:turn_states`: retained across expiry until Watchdog handoff or release. */
     var retainedState: TurnState.Active? = null
+    /** Mirrors Redis `watchdog:turn_phase_seq`: canonical `"p:<k>"` or `"i:<k>:<seq>"` while bound. */
+    var rawCompanion: String? = null
     var claim: WatchdogEntry? = null
     var wakeupUntil: Long? = null
     var head: TimelineHead? = null
@@ -255,16 +260,39 @@ public class InMemoryTurnStore(
 
     override suspend fun currentTimeMs(): Long = access { nowMs() }
 
+    private fun liveTurnWithDeadline(agentId: AgentId, now: Long): Pair<TurnState.Active, Long>? {
+        val active = agents[agentId]?.active ?: return null
+        val deadline = watchdog[agentId] ?: return null
+        return if (now < deadline) active to deadline else null
+    }
+
     private fun liveState(agentId: AgentId, now: Long): TurnState.Active? =
-        agents[agentId]?.active?.takeIf { now < watchdog.getValue(agentId) }
+        liveTurnWithDeadline(agentId, now)?.first
 
     private fun requireLease(agentId: AgentId, leaseId: TurnLeaseId, now: Long): TurnState.Active =
         liveState(agentId, now)?.takeIf { it.leaseId == leaseId } ?: throw TurnInvalidException()
 
-    private fun requireRunningLease(agentId: AgentId, leaseId: TurnLeaseId) {
-        if (requireLease(agentId, leaseId, nowMs()).phase is TurnPhase.Cancelling) {
-            throw TurnCancellingException()
+    private fun requireValidCompanion(
+        agentId: AgentId,
+        turn: TurnState.Active?,
+        rawCompanion: String?,
+    ) {
+        val check = validateLiveTurnCompanion(turn, rawCompanion)
+        if (check is LiveTurnCompanionCheck.Corrupted) {
+            throw TurnCompanionCorruptedException(agentId, check.reason)
         }
+    }
+
+    private fun observeLocked(agentId: AgentId, now: Long): LiveTurnRedisObservation {
+        val slot = agents[agentId]
+        val liveWithDeadline = liveTurnWithDeadline(agentId, now)
+        return LiveTurnRedisObservation(
+            liveTurn = liveWithDeadline?.first,
+            liveLeaseDeadlineMs = liveWithDeadline?.second,
+            retainedState = slot?.retainedState,
+            rawCompanion = slot?.rawCompanion,
+            hasActiveClaim = slot?.claim != null,
+        )
     }
 
     override suspend fun startTurn(
@@ -272,28 +300,59 @@ public class InMemoryTurnStore(
         leaseId: TurnLeaseId,
         verifyBeforeStart: suspend () -> Unit,
     ): TurnLease {
+        require(!leaseId.isParkedStopLease()) {
+            "startTurn does not accept parked-stop leaseId '${leaseId.value}'."
+        }
         access {}
         verifyBeforeStart()
         currentCoroutineContext().ensureActive()
         return access {
             val now = nowMs()
             if (liveState(agentId, now) != null) throw TurnAlreadyActiveException()
-            val slot = slotFor(agentId)
-            val retained = slot.retainedState
-            if (slot.claim != null || (retained != null &&
-                    (slot.active != null || retained.phase !is TurnPhase.Cancelling))) {
+            val existing = agents[agentId]
+            val retained = existing?.retainedState
+            if (existing != null &&
+                (existing.claim != null || existing.active != null || (retained != null &&
+                    (retained.phase !is TurnPhase.Cancelling || (watchdog[agentId] ?: 0L) <= now)))
+            ) {
                 throw TurnRecoveryPendingException()
             }
-            val state = retained?.copy(leaseId = leaseId) ?: TurnState.Active(leaseId)
+            val state: TurnState.Active
+            val nextRawCompanion: String?
+            val origin: TurnLeaseOrigin
+            if (existing != null && retained != null) {
+                when (val planned = planLiveTurnTakeover(retained, leaseId, existing.rawCompanion)) {
+                    is LiveTurnCompanionMutationResult.Applied -> {
+                        state = retained.copy(leaseId = leaseId)
+                        nextRawCompanion = planned.companion?.encode()
+                        origin = TurnLeaseOrigin.InheritedCancellation
+                    }
+                    is LiveTurnCompanionMutationResult.Corrupted ->
+                        throw TurnCompanionCorruptedException(agentId, planned.reason)
+                    is LiveTurnCompanionMutationResult.SequenceExhausted ->
+                        throw TurnLiveSequenceExhaustedException(agentId, planned.current)
+                    is LiveTurnCompanionMutationResult.Rejected ->
+                        throw TurnStoreException(
+                            "Cancellation takeover rejected for agent ${agentId.value}: ${planned.reason}",
+                        )
+                }
+            } else {
+                requireValidCompanion(agentId, null, existing?.rawCompanion)
+                state = TurnState.Active(leaseId)
+                nextRawCompanion = null
+                origin = TurnLeaseOrigin.Fresh
+            }
+            val slot = existing ?: slotFor(agentId)
             val deadline = now + leaseTtlMs
             slot.active = state
             slot.retainedState = state
+            slot.rawCompanion = nextRawCompanion
             slot.claim = null
             slot.wakeupUntil = null
             watchdog[agentId] = deadline
             slot.states.publish(state)
             activeAgentChanges.publish(listOf(agentId))
-            TurnLease(leaseId, deadline, leaseTtlMs)
+            TurnLease(leaseId, deadline, leaseTtlMs, origin = origin)
         }
     }
 
@@ -318,6 +377,7 @@ public class InMemoryTurnStore(
             ) {
                 return@access null
             }
+            requireValidCompanion(agentId, null, existing?.rawCompanion)
             if (expectedControlsVersion != null) {
                 val actualVersion = existing?.version ?: 0L
                 if (actualVersion != expectedControlsVersion) return@access null
@@ -333,21 +393,24 @@ public class InMemoryTurnStore(
             val deadline = now + leaseTtlMs
             slot.active = state
             slot.retainedState = state
+            slot.rawCompanion = null
             slot.claim = null
             slot.wakeupUntil = null
             watchdog[agentId] = deadline
             slot.states.publish(state)
             activeAgentChanges.publish(listOf(agentId))
-            TurnLease(leaseId, deadline, leaseTtlMs)
+            TurnLease(leaseId, deadline, leaseTtlMs, origin = TurnLeaseOrigin.ParkedStop)
         }
     }
 
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease = access {
         val now = nowMs()
-        requireLease(agentId, leaseId, now)
+        val state = requireLease(agentId, leaseId, now)
+        val slot = agents.getValue(agentId)
+        requireValidCompanion(agentId, state, slot.rawCompanion)
         val deadline = now + leaseTtlMs
         watchdog[agentId] = deadline
-        TurnLease(leaseId, deadline, leaseTtlMs)
+        TurnLease(leaseId, deadline, leaseTtlMs, origin = null)
     }
 
     override suspend fun finishTurnIfIdle(
@@ -356,8 +419,12 @@ public class InMemoryTurnStore(
         expectedControlsVersion: Long,
         preserveSealedStream: Boolean,
     ): Boolean = access {
-        requireRunningLease(agentId, leaseId)
+        val state = requireLease(agentId, leaseId, nowMs())
         val slot = agents.getValue(agentId)
+        requireValidCompanion(agentId, state, slot.rawCompanion)
+        if (state.phase is TurnPhase.Cancelling) {
+            throw TurnCancellingException()
+        }
         if (slot.version != expectedControlsVersion) return@access false
         slot.active = null
         disarm(agentId, slot)
@@ -377,6 +444,7 @@ public class InMemoryTurnStore(
             val now = nowMs()
             val state = requireLease(agentId, leaseId, now)
             val slot = agents.getValue(agentId)
+            requireValidCompanion(agentId, state, slot.rawCompanion)
             val cancelling = state.phase is TurnPhase.Cancelling
             if (cancelling && !stopSettled) {
                 throw TurnCancellingException("Turn is cancelling without durable stop settlement")
@@ -398,22 +466,103 @@ public class InMemoryTurnStore(
         return phase
     }
 
-    override suspend fun transitionTurnState(
+    override suspend fun transitionTurnStateWithCompanion(
         agentId: AgentId,
         expected: TurnState.Active,
         next: TurnState.Active,
-    ): Boolean = access {
-        if (liveState(agentId, nowMs()) != expected || !canTransitionTurnState(expected, next)) {
-            return@access false
+        confirmIssued: Boolean,
+    ): TurnStateTransitionResult = access {
+        val spec = when (val prepared = prepareTurnStateTransitionSpec(expected, next, confirmIssued)) {
+            is TurnStateTransitionSpecResult.Valid -> prepared.spec
+            is TurnStateTransitionSpecResult.Rejected ->
+                return@access TurnStateTransitionResult.Rejected(prepared.reason)
         }
+        val now = nowMs()
+        val liveWithDeadline = liveTurnWithDeadline(agentId, now)
+        if (liveWithDeadline == null || liveWithDeadline.first != expected) {
+            return@access TurnStateTransitionResult.CasMismatch
+        }
+        val slot = agents.getValue(agentId)
+        val confirmedPg = if (spec.confirmIssued) {
+            CommittedPgTurn(
+                turnClock = checkNotNull(spec.expectedTurnClock),
+                turnOpen = true,
+                cancellingHandoffPending = false,
+            )
+        } else {
+            null
+        }
+        when (
+            val planned = planLiveTurnStateTransition(
+                expected = expected,
+                next = next,
+                rawCompanion = slot.rawCompanion,
+                confirmIssued = spec.confirmIssued,
+                pg = confirmedPg,
+                leaseDeadlineMs = liveWithDeadline.second,
+                nowMs = now,
+            )
+        ) {
+            is LiveTurnCompanionMutationResult.Corrupted ->
+                TurnStateTransitionResult.Corrupted(planned.reason)
+            is LiveTurnCompanionMutationResult.SequenceExhausted ->
+                TurnStateTransitionResult.SequenceExhausted(planned.current)
+            is LiveTurnCompanionMutationResult.Rejected ->
+                TurnStateTransitionResult.Rejected(planned.reason)
+            is LiveTurnCompanionMutationResult.Applied -> {
+                val stateChanged = expected != next
+                if (stateChanged) {
+                    slot.active = next
+                    slot.retainedState = next
+                }
+                if (planned.companionChanged) {
+                    slot.rawCompanion = planned.companion?.encode()
+                }
+                if (stateChanged) {
+                    slot.states.publish(next)
+                }
+                if (stateChanged || planned.companionChanged) {
+                    activeAgentChanges.publish(listOf(agentId))
+                }
+                TurnStateTransitionResult.Applied(
+                    companion = planned.companion,
+                    liveState = planned.publicState,
+                    companionChanged = planned.companionChanged,
+                )
+            }
+        }
+    }
 
-        if (expected != next) {
-            val slot = agents.getValue(agentId)
-            slot.active = next
-            slot.retainedState = next
-            slot.states.publish(next)
+    override suspend fun confirmLiveTurnIssued(
+        agentId: AgentId,
+        pg: CommittedPgTurn,
+        expectedLeaseId: TurnLeaseId?,
+        previousConfirmed: LiveTurnVersion?,
+    ): LiveTurnConfirmResult = access {
+        val now = nowMs()
+        val observation = observeLocked(agentId, now)
+        val result = planLiveTurnConfirmation(
+            observation = observation,
+            pg = pg,
+            nowMs = now,
+            expectedLeaseId = expectedLeaseId,
+            previousConfirmed = previousConfirmed,
+        )
+        if (result is LiveTurnConfirmResult.Confirmed) {
+            agents.getValue(agentId).rawCompanion = result.companion.encode()
+            activeAgentChanges.publish(listOf(agentId))
         }
-        true
+        result
+    }
+
+    override suspend fun inspectLiveTurnObservation(agentId: AgentId): LiveTurnObservationSnapshot = access {
+        val now = nowMs()
+        val observation = observeLocked(agentId, now)
+        LiveTurnObservationSnapshot(
+            observation = observation,
+            observedAtMs = now,
+            companionCheck = checkLiveTurnObservationCompanion(observation),
+        )
     }
 
     override suspend fun getTurnState(agentId: AgentId): TurnState =
@@ -450,12 +599,25 @@ public class InMemoryTurnStore(
         if (state.leaseId.isParkedStopLease() || state.leaseId != expectedLeaseId) {
             return@access StopResult.LeaseChanged
         }
-        if (state.phase is TurnPhase.Cancelling) return@access StopResult.AlreadyRequested
         val slot = agents.getValue(agentId)
-        val cancelling = state.copy(phase = TurnPhase.Cancelling(reason), geminiDrainFrontier = null)
+        val planned = when (val result = planLiveTurnCancel(state, reason, slot.rawCompanion)) {
+            is LiveTurnCompanionMutationResult.Applied -> result
+            is LiveTurnCompanionMutationResult.Corrupted ->
+                throw TurnCompanionCorruptedException(agentId, result.reason)
+            is LiveTurnCompanionMutationResult.SequenceExhausted ->
+                throw TurnLiveSequenceExhaustedException(agentId, result.current)
+            is LiveTurnCompanionMutationResult.Rejected ->
+                return@access StopResult.LeaseChanged
+        }
+        if (state.phase is TurnPhase.Cancelling) return@access StopResult.AlreadyRequested
+        val cancelling = state.copy(phase = TurnPhase.Cancelling(reason))
         slot.active = cancelling
         slot.retainedState = cancelling
+        if (planned.companionChanged) {
+            slot.rawCompanion = planned.companion?.encode()
+        }
         slot.states.publish(cancelling)
+        activeAgentChanges.publish(listOf(agentId))
         StopResult.Requested
     }
 
@@ -488,6 +650,7 @@ public class InMemoryTurnStore(
                 AdmissionResult.Appended -> {
                     // Never clear unprocessed expired retainedState or active Watchdog claim.
                     val wake = if (liveState(agentId, now) == null &&
+                        slot.active == null &&
                         slot.retainedState == null &&
                         slot.claim == null &&
                         slot.controls.isNotEmpty()
@@ -500,6 +663,7 @@ public class InMemoryTurnStore(
                         false
                     }
                     slot.controlsChanged()
+                    activeAgentChanges.publish(listOf(agentId))
                     ControlAdmission.Accepted to wake
                 }
             }
@@ -570,6 +734,7 @@ public class InMemoryTurnStore(
             )
             if (prepend) slot.controls.add(0, item) else slot.controls.add(item)
             slot.controlsChanged()
+            activeAgentChanges.publish(listOf(agentId))
         }
     }
 
@@ -588,7 +753,9 @@ public class InMemoryTurnStore(
         expectedIndex: Int?,
     ): Boolean = access {
         requireLease(agentId, leaseId, nowMs())
-        agents.getValue(agentId).ackControl(rawToken, expectedVersion, expectedIndex)
+        val removed = agents.getValue(agentId).ackControl(rawToken, expectedVersion, expectedIndex)
+        if (removed) activeAgentChanges.publish(listOf(agentId))
+        removed
     }
 
     override suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot =
@@ -602,8 +769,51 @@ public class InMemoryTurnStore(
         val slot = agents[agentId]
         TurnRecoveryStatus(
             liveTurn = liveState(agentId, now),
-            retainedState = slot?.retainedState,
+            retainedState = slot?.retainedState ?: slot?.active,
             hasActiveClaim = slot?.claim != null,
+        )
+    }
+
+    override suspend fun readTurnDetailSnapshot(agentId: AgentId): TurnDetailSnapshot = access {
+        val now = nowMs()
+        val slot = agents[agentId]
+        val queueVersion = slot?.version ?: 0L
+        if (queueVersion < 0L) {
+            throw TurnNotAdmittedException(
+                "Corrupted negative controls version $queueVersion for agent ${agentId.value}.",
+            )
+        }
+        val controls = if (slot == null || slot.controls.isEmpty()) {
+            emptyList()
+        } else {
+            if (queueVersion == 0L) {
+                throw TurnNotAdmittedException(
+                    "Missing positive controls version for non-empty control queue of agent ${agentId.value}.",
+                )
+            }
+            ArrayList<TurnControl>(slot.controls.size).apply {
+                for ((index, item) in slot.controls.withIndex()) {
+                    val decoded = item.control ?: throw IllegalStateException(
+                        "Corrupted queued control at index $index for agent ${agentId.value}: " +
+                            (item.decodeError ?: "failed to decode control payload"),
+                    )
+                    add(decoded)
+                }
+            }
+        }
+        val observation = observeLocked(agentId, now)
+        when (val companionCheck = checkLiveTurnObservationCompanion(observation)) {
+            is LiveTurnCompanionCheck.Corrupted ->
+                throw TurnCompanionCorruptedException(agentId, companionCheck.reason)
+            LiveTurnCompanionCheck.Absent,
+            is LiveTurnCompanionCheck.Valid,
+            -> Unit
+        }
+        TurnDetailSnapshot(
+            controls = controls,
+            queueVersion = queueVersion,
+            internalActiveOrReserved = observation.liveTurn != null,
+            retainedOrClaimed = observation.retainedState != null || observation.hasActiveClaim,
         )
     }
 
@@ -621,7 +831,10 @@ public class InMemoryTurnStore(
                 removed.add(control)
             }
         }
-        if (removed.isNotEmpty()) slot.controlsChanged()
+        if (removed.isNotEmpty()) {
+            slot.controlsChanged()
+            activeAgentChanges.publish(listOf(agentId))
+        }
         removed
     }
 
@@ -714,10 +927,10 @@ public class InMemoryTurnStore(
             .filter { it.value <= now }
             .sortedWith(compareBy({ it.value }, { it.key.value.toString() }))
             .take(limit.coerceAtLeast(0))
-        val evictedIds = buildList<AgentId> {
+        val notifiedIds = buildList<AgentId> {
             for ((agentId, _) in due) {
                 val slot = agents.getValue(agentId)
-                if (slot.active != null) add(agentId)
+                if (slot.active != null || slot.claim == null) add(agentId)
             }
         }
         val evicted = mutableListOf<AgentSlot>()
@@ -733,13 +946,17 @@ public class InMemoryTurnStore(
             entry
         }
         evicted.forEach { if (it.active == null) it.states.publish(TurnState.NotActive) }
-        if (evictedIds.isNotEmpty()) activeAgentChanges.publish(evictedIds)
+        if (notifiedIds.isNotEmpty()) activeAgentChanges.publish(notifiedIds)
         claims
     }
 
     private fun claimedSlot(entry: WatchdogEntry, now: Long): AgentSlot? =
         agents[entry.agentId]?.takeIf { slot ->
-            liveState(entry.agentId, now) == null && slot.claim == entry && now < entry.expectedDeadlineMs
+            liveState(entry.agentId, now) == null &&
+                slot.active == null &&
+                slot.claim == entry &&
+                watchdog[entry.agentId] == entry.expectedDeadlineMs &&
+                now < entry.expectedDeadlineMs
         }
 
     override suspend fun wakeWatchdogWorkIfClaimed(
@@ -750,7 +967,11 @@ public class InMemoryTurnStore(
         val wake = access {
             val now = nowMs()
             val slot = claimedSlot(entry, now) ?: return false
-            val stopped = slot.retainedState?.phase is TurnPhase.Cancelling
+            val retained = slot.retainedState
+            val stopped = retained?.phase is TurnPhase.Cancelling
+            if (stopped) {
+                requireValidCompanion(entry.agentId, retained, slot.rawCompanion)
+            }
             if (stopped && recovery != null) return false
             val covered = recovery != null && slot.controls.any { item ->
                     val it = item.control
@@ -762,12 +983,16 @@ public class InMemoryTurnStore(
                 ) == AdmissionResult.Appended
             if (recovery != null && !covered && !added) return false
             if (slot.controls.isEmpty() && !stopped && !wakeEvenIfIdle) return false
-            if (!stopped) slot.retainedState = null
+            if (!stopped) {
+                slot.retainedState = null
+                slot.rawCompanion = null
+            }
             slot.claim = null
             slot.wakeupUntil = null
             watchdog[entry.agentId] = now + claimTtlMs
             val wake = slot.requestWakeup(now)
             if (added) slot.controlsChanged()
+            activeAgentChanges.publish(listOf(entry.agentId))
             wake
         }
         if (wake) onWakeup?.invoke(entry.agentId)
@@ -778,6 +1003,7 @@ public class InMemoryTurnStore(
         val slot = claimedSlot(entry, nowMs()) ?: return@access false
         if (slot.controls.isNotEmpty() || slot.retainedState?.phase is TurnPhase.Cancelling) return@access false
         disarm(entry.agentId, slot)
+        activeAgentChanges.publish(listOf(entry.agentId))
         true
     }
 
@@ -788,11 +1014,13 @@ public class InMemoryTurnStore(
             slot.controls.clear()
             slot.controlsChanged()
         }
+        activeAgentChanges.publish(listOf(entry.agentId))
         true
     }
 
     private fun disarm(agentId: AgentId, slot: AgentSlot) {
         slot.retainedState = null
+        slot.rawCompanion = null
         slot.claim = null
         slot.wakeupUntil = null
         watchdog.remove(agentId)

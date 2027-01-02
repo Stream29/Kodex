@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.frontend.component.widgets.ui.LocalAgentSummaryReader
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
@@ -45,9 +46,12 @@ public actual fun NewSessionStatusContent(
     onOpenSettings: () -> Unit,
 ) {
     val settings = viewModel.settings.collectAsState().value
+    val workspace = (LocalAgentSummaryReader.current as? ApplicationWorkspaceSnapshot)
+        ?.takeIf { it.viewModel.newSession === viewModel }
+    val environments = workspace?.environments ?: viewModel.environments.collectAsState().value
     ApplicationDraftStatusContent(
         settings, viewModel.runtimeConfiguration, renderer, onBrowseWorkingDirectory, onOpenSettings,
         settings.cwd?.environmentId ?: viewModel.environmentId.collectAsState().value,
-        viewModel.environments.collectAsState().value,
+        environments,
     )
 }

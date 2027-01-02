@@ -308,7 +308,7 @@ public actual fun ApplicationSidebarOverlaysContent(
         }
         is ApplicationOverlayMenu.Index -> {
             val agent = selectedAgent
-            val tab = application?.navigation?.collectAsState()?.value?.selectedTab
+            val tab = application?.let { currentWorkspaceNavigation(it) }?.selectedTab
             val origin = menu.opening.interaction
             val valid = agent != null && origin.target.viewModel === agent.historyIndex && origin.isPlaced && isSideVisible(menu.side)
             LaunchedEffect(menu, valid) { if (!valid) state.dismissMenu(menu) }

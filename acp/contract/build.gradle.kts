@@ -17,6 +17,7 @@ kotlin {
             api(project(":agent-core-identity"))
             api(libs.atomicfu)
             implementation(project(":utils-diagnostics"))
+            implementation(libs.kotlincrypto.sha2)
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)

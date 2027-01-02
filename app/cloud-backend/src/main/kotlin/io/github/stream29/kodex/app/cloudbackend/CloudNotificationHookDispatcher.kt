@@ -5,10 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.notification.Notification
 import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
-import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
-import io.github.stream29.kodex.app.backend.persistence.PresealLease
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -60,74 +57,41 @@ internal class CloudNotificationHookDispatcher(
     private val ownerOf: suspend (AgentId) -> UserContext?,
     private val agents: AgentReadService,
     private val queueCapacity: Int = NotificationHookQueueCapacity,
-    private val preseal: AdmissionPresealController? = null,
-    private val executeHook: suspend (UserContext, UserNotificationHook, String) -> RemoteHookDeliveryResult,
+    private val executeHook: suspend (UserContext, UserNotificationHook, String) -> Unit,
 ) {
     init {
         require(queueCapacity > 0) { "queueCapacity must be positive, got $queueCapacity." }
     }
 
-    private data class QueuedNotification(
-        val event: TurnFact,
-        val presealLease: PresealLease?,
-    )
-
     private val dispatcherScope: CoroutineScope = parentScope.supervisorChildScope()
     private val queueLock = Any()
-    private val pending = ArrayDeque<QueuedNotification>(queueCapacity)
+    private val pending = ArrayDeque<TurnFact>(queueCapacity)
     private val signal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val droppedCounter = AtomicLong(0L)
-    @Volatile
-    private var presealed = false
     @Volatile
     private var closed = false
 
     val droppedCount: Long get() = droppedCounter.get()
 
-    /**
-     * Stops new hook admissions atomically without discarding already-accepted items.
-     * Accepted items retain their [PresealLease] until actually dispatched.
-     */
-    fun preseal() {
-        synchronized(queueLock) {
-            presealed = true
-        }
-    }
-
-    /** Re-opens admissions after an authorized reversible pre-seal revoke. */
-    fun reopenPreseal() {
-        synchronized(queueLock) {
-            if (!closed) presealed = false
-        }
-    }
-
     /** Non-blocking admission. Preserve terminal events ahead of non-terminal events on overflow. */
     fun submit(event: TurnFact): Boolean {
         var dropped: TurnFact? = null
-        var evictedLease: PresealLease? = null
         var droppedTotal = 0L
         var accepted = false
         synchronized(queueLock) {
-            if (closed || presealed || preseal?.isSealed == true) return false
+            if (closed) return false
             if (pending.size < queueCapacity) {
-                val lease = preseal?.let { it.tryEnter(PresealInFlightKind.BackgroundDispatch) ?: return false }
-                pending.addLast(QueuedNotification(event, lease))
+                pending.addLast(event)
                 accepted = true
             } else {
-                val nonTerminalIndex = pending.indexOfFirst { !it.event.isTerminal }
+                val nonTerminalIndex = pending.indexOfFirst { !it.isTerminal }
                 if (event.isTerminal) {
-                    val lease = preseal?.let { it.tryEnter(PresealInFlightKind.BackgroundDispatch) ?: return false }
-                    val evicted = if (nonTerminalIndex >= 0) pending.removeAt(nonTerminalIndex) else pending.removeFirst()
-                    dropped = evicted.event
-                    evictedLease = evicted.presealLease
-                    pending.addLast(QueuedNotification(event, lease))
+                    dropped = if (nonTerminalIndex >= 0) pending.removeAt(nonTerminalIndex) else pending.removeFirst()
+                    pending.addLast(event)
                     accepted = true
                 } else if (nonTerminalIndex >= 0) {
-                    val lease = preseal?.let { it.tryEnter(PresealInFlightKind.BackgroundDispatch) ?: return false }
-                    val evicted = pending.removeAt(nonTerminalIndex)
-                    dropped = evicted.event
-                    evictedLease = evicted.presealLease
-                    pending.addLast(QueuedNotification(event, lease))
+                    dropped = pending.removeAt(nonTerminalIndex)
+                    pending.addLast(event)
                     accepted = true
                 } else {
                     // Queue is full of terminal events; preserve them by dropping incoming non-terminal event.
@@ -137,7 +101,6 @@ internal class CloudNotificationHookDispatcher(
                 droppedTotal = droppedCounter.incrementAndGet()
             }
         }
-        evictedLease?.close()
         dropped?.let { evicted ->
             hookDispatcherLogger.warn {
                 "Notification hook queue overflow (capacity=$queueCapacity, droppedTotal=$droppedTotal): " +
@@ -153,36 +116,27 @@ internal class CloudNotificationHookDispatcher(
 
     fun start() {
         dispatcherScope.launch(CoroutineName("cloud-notification-hook-worker")) {
-            try {
-                while (true) {
-                    val queued = synchronized(queueLock) {
-                        if (pending.isNotEmpty()) pending.removeFirst() else null
-                    }
-                    if (queued == null) {
-                        if (closed) break
-                        val wakeup = signal.receiveCatching()
-                        if (wakeup.isClosed) break
-                        continue
-                    }
-                    try {
-                        dispatchEvent(queued.event)
-                    } catch (cancelled: CancellationException) {
-                        preseal?.recordUnknownExternalEffect("notification_hook_cancelled_unknown")
-                        throw cancelled
-                    } catch (_: StorageHandoff) {
-                        // Primary storage version fence: accepted item could not be settled cleanly.
-                        preseal?.recordUnknownExternalEffect("notification_hook_handoff_unknown")
-                    } catch (failure: Exception) {
-                        preseal?.recordUnknownExternalEffect("notification_hook_prepare_unknown")
-                        hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
-                            "Could not dispatch notification hook event for agent=${queued.event.agentId}."
-                        }
-                    } finally {
-                        queued.presealLease?.close()
+            while (true) {
+                val event = synchronized(queueLock) {
+                    if (pending.isNotEmpty()) pending.removeFirst() else null
+                }
+                if (event == null) {
+                    if (closed) break
+                    val wakeup = signal.receiveCatching()
+                    if (wakeup.isClosed) break
+                    continue
+                }
+                try {
+                    dispatchEvent(event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: StorageHandoff) {
+                    // Primary storage version fence: exit this item cleanly without warning or retry.
+                } catch (failure: Exception) {
+                    hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
+                        "Could not dispatch notification hook event for agent=${event.agentId}."
                     }
                 }
-            } finally {
-                releaseRemainingQueuedLeases()
             }
         }
     }
@@ -190,27 +144,7 @@ internal class CloudNotificationHookDispatcher(
     suspend fun closeAndJoin() {
         synchronized(queueLock) { closed = true }
         signal.close()
-        try {
-            dispatcherScope.cancelAndJoin()
-        } finally {
-            releaseRemainingQueuedLeases()
-        }
-    }
-
-    private fun releaseRemainingQueuedLeases() {
-        val leftover = synchronized(queueLock) {
-            if (pending.isEmpty()) {
-                emptyList()
-            } else {
-                pending.toList().also { pending.clear() }
-            }
-        }
-        if (leftover.isNotEmpty()) {
-            preseal?.recordUnknownExternalEffect("notification_hook_unsettled")
-        }
-        for (item in leftover) {
-            item.presealLease?.close()
-        }
+        dispatcherScope.cancelAndJoin()
     }
 
     private suspend fun dispatchEvent(event: TurnFact) {
@@ -223,21 +157,12 @@ internal class CloudNotificationHookDispatcher(
         val payloadJson = Json.encodeToString(HookNotification.serializer(), notification.toHookNotification())
         for (hook in selected) {
             try {
-                when (executeHook(owner, hook, payloadJson)) {
-                    RemoteHookDeliveryResult.Completed,
-                    is RemoteHookDeliveryResult.FailedNotSent,
-                    is RemoteHookDeliveryResult.FailedConfirmed,
-                    -> Unit
-                    is RemoteHookDeliveryResult.OutcomeUnknown -> {
-                        preseal?.recordUnknownExternalEffect("notification_hook_outcome_unknown")
-                    }
-                }
+                executeHook(owner, hook, payloadJson)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (handoff: StorageHandoff) {
                 throw handoff
             } catch (failure: Throwable) {
-                preseal?.recordUnknownExternalEffect("notification_hook_execution_unknown")
                 hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
                     "Notification hook '${hook.name}' failed for env='${hook.environmentId}' agent=${event.agentId}."
                 }
@@ -246,27 +171,14 @@ internal class CloudNotificationHookDispatcher(
     }
 }
 
-/**
- * Classifies remote hook execution for pre-seal external-effect accounting (`P1-7`):
- * distinguishes confirmed completion and confirmed non-dispatch from dispatched-but-unknown outcomes.
- */
-internal sealed interface RemoteHookDeliveryResult {
-    data object Completed : RemoteHookDeliveryResult
-    data class FailedNotSent(val diagnostic: String) : RemoteHookDeliveryResult
-    data class FailedConfirmed(val diagnostic: String) : RemoteHookDeliveryResult
-    data class OutcomeUnknown(val diagnostic: String) : RemoteHookDeliveryResult
-}
-
 internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
     owner: UserContext,
     hook: UserNotificationHook,
     payloadJson: String,
-): RemoteHookDeliveryResult = withContext(userContextElement(owner)) {
+): String? = withContext(userContextElement(owner)) {
     val environmentId = EnvironmentId(hook.environmentId)
     // Queued events can outlive the environment binding seen when the hooks were selected.
-    if (!channel.inventory.canBindEnvironment(owner, environmentId)) {
-        return@withContext RemoteHookDeliveryResult.FailedNotSent("Environment unavailable.")
-    }
+    if (!channel.inventory.canBindEnvironment(owner, environmentId)) return@withContext "Environment unavailable."
     val gateway = EnvironmentFileSystem(
         hub = channel,
         environmentId = environmentId,
@@ -280,21 +192,10 @@ internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
         ),
     )
     when (result) {
-        is RemoteExecutionResult.Failure -> when (result.state) {
-            is io.github.stream29.kodex.env.protocol.RemoteCallState.FailedNotDispatched ->
-                RemoteHookDeliveryResult.FailedNotSent(result.agentFacingMessage)
-            is io.github.stream29.kodex.env.protocol.RemoteCallState.FailedToolError ->
-                RemoteHookDeliveryResult.FailedConfirmed(result.agentFacingMessage)
-            is io.github.stream29.kodex.env.protocol.RemoteCallState.FailedDisconnectedUnknownOutcome,
-            is io.github.stream29.kodex.env.protocol.RemoteCallState.CancelledByBackend,
-            -> RemoteHookDeliveryResult.OutcomeUnknown(result.agentFacingMessage)
-            is io.github.stream29.kodex.env.protocol.RemoteCallState.Succeeded ->
-                RemoteHookDeliveryResult.Completed
-        }
+        is RemoteExecutionResult.Failure -> result.agentFacingMessage
         is RemoteExecutionResult.Success -> {
             val code = result.value.exitCode
-            if (code == 0) RemoteHookDeliveryResult.Completed
-            else RemoteHookDeliveryResult.FailedConfirmed("Command exited with exit code $code.")
+            if (code == 0) null else "Command exited with exit code $code."
         }
     }
 }
@@ -304,18 +205,8 @@ internal fun UserNotificationHook.remoteFailureDiagnostic(message: String): Stri
     return "hook '${field(name)}' failed on env='${field(environmentId)}': ${field(message)}"
 }
 
-internal suspend fun EnvironmentConnectionHub.executeBackendHook(
-    owner: UserContext,
-    hook: UserNotificationHook,
-    payload: String,
-): RemoteHookDeliveryResult = invokeRemoteHook(owner, hook, payload).also { outcome ->
-    when (outcome) {
-        RemoteHookDeliveryResult.Completed -> Unit
-        is RemoteHookDeliveryResult.FailedNotSent ->
-            hookDispatcherLogger.warn { "Remote notification ${hook.remoteFailureDiagnostic(outcome.diagnostic)}" }
-        is RemoteHookDeliveryResult.FailedConfirmed ->
-            hookDispatcherLogger.warn { "Remote notification ${hook.remoteFailureDiagnostic(outcome.diagnostic)}" }
-        is RemoteHookDeliveryResult.OutcomeUnknown ->
-            hookDispatcherLogger.warn { "Remote notification (unknown outcome) ${hook.remoteFailureDiagnostic(outcome.diagnostic)}" }
+internal suspend fun EnvironmentConnectionHub.executeBackendHook(owner: UserContext, hook: UserNotificationHook, payload: String) {
+    invokeRemoteHook(owner, hook, payload)?.let { message ->
+        hookDispatcherLogger.warn { "Remote notification ${hook.remoteFailureDiagnostic(message)}" }
     }
 }

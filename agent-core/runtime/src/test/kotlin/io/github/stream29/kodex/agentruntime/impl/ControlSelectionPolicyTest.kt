@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.readDurablePosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -53,6 +54,8 @@ val controlSelectionPolicyTest by testSuite {
         val noteThenRevert = snapshot(note, revert)
         assertEquals(1, selectRunnable(toolPhase, read, noteThenRevert, cur)?.index)
         assertEquals(null, selectRunnable(toolPhase, read, snapshot(note, revert.copy(targetRevertClock = stale)), cur))
+        assertEquals(1, selectRunnable(toolPhase, read, snapshot(note, compact), cur)?.index)
+        assertEquals(null, selectRunnable(toolPhase, read, snapshot(note, compact.copy(targetRevertClock = stale)), cur))
         assertEquals(null, selectRunnable(toolPhase, read, snapshot(input, revert), cur))
         assertEquals(null, selectRunnable(toolPhase, read, snapshot(note), cur))
 
@@ -71,13 +74,18 @@ val controlSelectionPolicyTest by testSuite {
         }
     }
 
-    test("hasValidPreemptingHead ignores ProgressNote without shadowing subsequent Steer or Revert") {
+    test("checkControlPreemption ignores ProgressNote without shadowing subsequent Steer or Revert") {
         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-        val frontier = storage.currentMainTrackFrontier()
-        val revertClock = frontier.revertClock
+        val position = storage.readDurablePosition()
+        val revertClock = position.boundary.frontier.revertClock
         val note = TurnControl.ProgressNote("n1", revertClock, "first")
-        suspend fun preempts(vararg controls: TurnControl) =
-            storage.hasValidPreemptingHead(listOf(note, *controls), frontier, scriptedAdmission)
+        suspend fun preempts(vararg controls: TurnControl): Boolean = checkControlPreemption(
+            position = position,
+            snapshot = snapshot(note, *controls),
+            storage = storage,
+            admission = scriptedAdmission,
+            scope = ControlPreemptionScope.Sampling,
+        ).isBlocked
 
         assertFalse(preempts())
         assertTrue(preempts(steer("s1").copy(targetRevertClock = revertClock)))

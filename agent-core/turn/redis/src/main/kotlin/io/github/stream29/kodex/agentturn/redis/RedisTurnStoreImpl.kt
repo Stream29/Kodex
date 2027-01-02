@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseOrigin
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
@@ -75,6 +76,8 @@ private const val COLD_RETRY_MAX_DELAY_MS: Long = 80L
 private const val COLD_TICKET_CLEANUP_TIMEOUT_MS: Long = 500L
 private const val DRAIN_ACTIVE_SCAN_LIMIT: Int = 256
 private const val LEASE_START_TTL_MS: Long = 60_000L
+private val START_TURN_ORIGINS: Set<TurnLeaseOrigin> = setOf(TurnLeaseOrigin.Fresh, TurnLeaseOrigin.InheritedCancellation)
+private val PARKED_STOP_ORIGINS: Set<TurnLeaseOrigin> = setOf(TurnLeaseOrigin.ParkedStop)
 private const val LEASE_START_INVALIDATION_BATCH_SIZE: Int = 256
 private val LEASE_START_INVALIDATION_BATCH_TIMEOUT = 5.seconds
 
@@ -108,6 +111,11 @@ internal class RedisTurnStoreImpl(
         )
     }
 
+    override suspend fun readServerRunId(): RedisServerRunId {
+        val rawInfo: String? = commands().info("server").awaitRedisCancellable()
+        return parseRedisServerRunIdFromInfo(rawInfo)
+    }
+
     override suspend fun startTurn(
         agentId: AgentId,
         leaseId: TurnLeaseId,
@@ -127,25 +135,105 @@ internal class RedisTurnStoreImpl(
         verifyBeforeStart: suspend () -> Unit,
     ): TurnLease? {
         checkOpen()
+        require(!leaseId.isParkedStopLease()) {
+            "startTurn does not accept parked-stop leaseId '${leaseId.value}'."
+        }
         val encodedState = encodeTurn(TurnState.Active(leaseId))
         val token = prepareLeaseStart(agentId)
         verifyBeforeStart()
         currentCoroutineContext().ensureActive()
         checkOpen()
-        val deadline = runTurnScript<Long>(
+        val result = runTurnScript<List<String>>(
             agentId,
             LUA_START_TURN,
-            ScriptOutputType.INTEGER,
+            ScriptOutputType.MULTI,
             encodedState,
             if (requireWatchdogMember) "1" else "0",
             token,
             includeLeaseStart = true,
         )
-        if (deadline == -3L) throw TurnStartInvalidatedException()
-        if (deadline == -2L) return null
-        if (deadline == 0L) throw TurnAlreadyActiveException()
-        if (deadline == -1L) throw TurnRecoveryPendingException()
-        return TurnLease(leaseId, deadline, leaseTtlMs)
+        check(result.size == 4) {
+            "Unexpected startTurn reply size ${result.size} for agentId=${agentId.value}."
+        }
+        return when (val status = result[0]) {
+            "START_INVALIDATED" -> throw TurnStartInvalidatedException()
+            "NO_WATCHDOG" -> null
+            "ALREADY_ACTIVE" -> throw TurnAlreadyActiveException()
+            "RECOVERY_PENDING" -> throw TurnRecoveryPendingException()
+            "ACQUIRED" -> {
+                decodeReturnedCompanionOrNull(result[3], agentId)
+                parseAcquiredTurnLease(
+                    agentId = agentId,
+                    leaseId = leaseId,
+                    originToken = result[1],
+                    deadlineToken = result[2],
+                    allowedOrigins = START_TURN_ORIGINS,
+                    operation = "startTurn",
+                )
+            }
+            else -> throw IllegalStateException("Unexpected startTurn status '$status' for agentId=${agentId.value}.")
+        }
+    }
+
+    override suspend fun takeOverRetainedCancellingTurn(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        expectedRetainedLeaseId: TurnLeaseId,
+        expectedTurnClock: TurnClock,
+        verifyBeforeStart: suspend () -> Unit,
+    ): TurnLease? {
+        checkOpen()
+        require(!leaseId.isParkedStopLease()) {
+            "takeOverRetainedCancellingTurn does not accept parked-stop leaseId '${leaseId.value}'."
+        }
+        require(!expectedRetainedLeaseId.isParkedStopLease()) {
+            "takeOverRetainedCancellingTurn does not accept parked-stop expectedRetainedLeaseId '${expectedRetainedLeaseId.value}'."
+        }
+        require(expectedTurnClock.value > 0L) {
+            "takeOverRetainedCancellingTurn requires positive expectedTurnClock, got ${expectedTurnClock.value}."
+        }
+        val token = prepareLeaseStart(agentId)
+        verifyBeforeStart()
+        currentCoroutineContext().ensureActive()
+        checkOpen()
+        val result = runTurnScript<List<String>>(
+            agentId,
+            LUA_TAKEOVER_RETAINED_CANCELLING_TURN,
+            ScriptOutputType.MULTI,
+            leaseId.value,
+            expectedRetainedLeaseId.value,
+            expectedTurnClock.value.toString(),
+            token,
+            includeLeaseStart = true,
+        )
+        check(result.size == 2) {
+            "Unexpected takeOverRetainedCancellingTurn reply size ${result.size} for agentId=${agentId.value}."
+        }
+        val codeOrDeadline = result[0]
+        when (codeOrDeadline) {
+            "-3" -> throw TurnStartInvalidatedException()
+            "-2" -> return null
+            "0" -> throw TurnAlreadyActiveException()
+            "-1" -> throw TurnRecoveryPendingException()
+        }
+        val deadline = codeOrDeadline.toLongOrNull()
+            ?: throw IllegalStateException(
+                "Unexpected takeOverRetainedCancellingTurn deadline '$codeOrDeadline' for agentId=${agentId.value}.",
+            )
+        val returnedCompanion = decodeReturnedCompanionOrNull(result[1], agentId)
+            ?: throw TurnCompanionCorruptedException(
+                agentId = agentId,
+                reason = LiveTurnCompanionCorruption.MissingForBoundTurn,
+                message = "Missing companion value returned after cancelling takeover for agentId=${agentId.value}.",
+            )
+        if (returnedCompanion.turnClock != expectedTurnClock) {
+            throw TurnCompanionCorruptedException(
+                agentId = agentId,
+                reason = LiveTurnCompanionCorruption.TurnClockMismatch,
+                message = "Returned companion ${returnedCompanion.encode()} disagreed with expectedTurnClock=${expectedTurnClock.value} for agentId=${agentId.value}.",
+            )
+        }
+        return TurnLease(leaseId, deadline, leaseTtlMs, origin = TurnLeaseOrigin.InheritedCancellation)
     }
 
     override suspend fun acquireParkedStopLease(
@@ -164,26 +252,67 @@ internal class RedisTurnStoreImpl(
         verifyBeforeStart()
         currentCoroutineContext().ensureActive()
         checkOpen()
-        val deadline = runTurnScript<Long>(
+        val result = runTurnScript<List<String>>(
             agentId,
             if (managedRetention) LUA_ACQUIRE_PARKED_STOP_LEASE_MANAGED else LUA_ACQUIRE_PARKED_STOP_LEASE,
-            ScriptOutputType.INTEGER,
+            ScriptOutputType.MULTI,
             encodedState,
             expectedControlsVersion?.toString().orEmpty(),
             token,
             includeLeaseStart = true,
         )
-        return when (deadline) {
-            -2L -> throw TurnStartInvalidatedException()
-            0L -> null
-            else -> TurnLease(leaseId, deadline, leaseTtlMs)
+        check(result.size == 3) {
+            "Unexpected acquireParkedStopLease reply size ${result.size} for agentId=${agentId.value}."
         }
+        return when (val status = result[0]) {
+            "START_INVALIDATED" -> throw TurnStartInvalidatedException()
+            "NOT_ACQUIRED" -> null
+            "ACQUIRED" -> parseAcquiredTurnLease(
+                agentId = agentId,
+                leaseId = leaseId,
+                originToken = result[1],
+                deadlineToken = result[2],
+                allowedOrigins = PARKED_STOP_ORIGINS,
+                operation = "acquireParkedStopLease",
+            )
+            else -> throw IllegalStateException(
+                "Unexpected acquireParkedStopLease status '$status' for agentId=${agentId.value}.",
+            )
+        }
+    }
+
+    private fun parseAcquiredTurnLease(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        originToken: String,
+        deadlineToken: String,
+        allowedOrigins: Set<TurnLeaseOrigin>,
+        operation: String,
+    ): TurnLease {
+        val origin = when (originToken) {
+            "FRESH" -> TurnLeaseOrigin.Fresh
+            "INHERITED_CANCELLATION" -> TurnLeaseOrigin.InheritedCancellation
+            "PARKED_STOP" -> TurnLeaseOrigin.ParkedStop
+            else -> throw IllegalStateException(
+                "Unexpected $operation origin '$originToken' for agentId=${agentId.value}.",
+            )
+        }
+        if (origin !in allowedOrigins) {
+            throw IllegalStateException(
+                "Disallowed $operation origin '$origin' for agentId=${agentId.value}.",
+            )
+        }
+        val deadline = deadlineToken.toLongOrNull()
+            ?: throw IllegalStateException(
+                "Unexpected $operation deadline '$deadlineToken' for agentId=${agentId.value}.",
+            )
+        return TurnLease(leaseId, deadline, leaseTtlMs, origin = origin)
     }
 
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
         val deadline = runTurnScript<Long>(agentId, LUA_HEARTBEAT_TURN, ScriptOutputType.INTEGER, leaseId.value)
         if (deadline == 0L) throw TurnInvalidException()
-        return TurnLease(leaseId, deadline, leaseTtlMs)
+        return TurnLease(leaseId, deadline, leaseTtlMs, origin = null)
     }
 
     override suspend fun finishTurnIfIdle(
@@ -245,18 +374,241 @@ internal class RedisTurnStoreImpl(
         ) == 1L
     }
 
-    override suspend fun transitionTurnState(agentId: AgentId, expected: TurnState.Active, next: TurnState.Active): Boolean {
+    override suspend fun transitionTurnStateWithCompanion(
+        agentId: AgentId,
+        expected: TurnState.Active,
+        next: TurnState.Active,
+        confirmIssued: Boolean,
+    ): TurnStateTransitionResult {
         checkOpen()
-        if (!canTransitionTurnState(expected, next)) return false
+        val spec = when (val prepared = prepareTurnStateTransitionSpec(expected, next, confirmIssued)) {
+            is TurnStateTransitionSpecResult.Valid -> prepared.spec
+            is TurnStateTransitionSpecResult.Rejected -> return TurnStateTransitionResult.Rejected(prepared.reason)
+        }
         val expectedRaw = if (expected.phase is TurnPhase.Cancelling) {
             // Cancellation and takeover re-encode with Lua cjson. CAS the exact bytes we validated.
-            val raw = liveTurnRaw(agentId) ?: return false
-            if (decodeTurn(raw, agentId, keys.turnKey(agentId)) != expected) return false
+            val raw = liveTurnRaw(agentId) ?: return TurnStateTransitionResult.CasMismatch
+            if (decodeTurn(raw, agentId, keys.turnKey(agentId)) != expected) {
+                return TurnStateTransitionResult.CasMismatch
+            }
             raw
-        } else encodeTurn(expected)
-        return runTurnScript<Long>(
-            agentId, LUA_TRANSITION_TURN, ScriptOutputType.INTEGER, expectedRaw, encodeTurn(next),
-        ) == 1L
+        } else {
+            encodeTurn(expected)
+        }
+        val result = try {
+            runTurnScript<List<String>>(
+                agentId,
+                LUA_TRANSITION_TURN,
+                ScriptOutputType.MULTI,
+                expectedRaw,
+                encodeTurn(next),
+                if (spec.publicChanged) "1" else "0",
+                if (spec.confirmIssued) "1" else "0",
+            )
+        } catch (corrupted: TurnCompanionCorruptedException) {
+            return TurnStateTransitionResult.Corrupted(corrupted.reason)
+        } catch (exhausted: TurnLiveSequenceExhaustedException) {
+            return TurnStateTransitionResult.SequenceExhausted(exhausted.current)
+        }
+        check(result.size == 3) {
+            "Unexpected transitionTurnState reply size ${result.size} for agentId=${agentId.value}."
+        }
+        val companionChanged = parseBinaryFlag(result[2], "companionChanged", agentId)
+        return when (result[0]) {
+            "0" -> {
+                check(result[1].isEmpty() && !companionChanged) {
+                    "Unexpected transitionTurnState CAS mismatch reply $result for agentId=${agentId.value}."
+                }
+                TurnStateTransitionResult.CasMismatch
+            }
+            "1" -> {
+                val finalCompanionRaw = result[1]
+                val nextClock = spec.nextTurnClock
+                if (nextClock == null) {
+                    if (finalCompanionRaw.isNotEmpty()) {
+                        return TurnStateTransitionResult.Corrupted(
+                            LiveTurnCompanionCorruption.UnexpectedCompanionEntry,
+                        )
+                    }
+                    check(!companionChanged) {
+                        "Unexpected companionChanged=true for unbound transition (agentId=${agentId.value})."
+                    }
+                    TurnStateTransitionResult.Applied(
+                        companion = null,
+                        liveState = null,
+                        companionChanged = false,
+                    )
+                } else {
+                    if (finalCompanionRaw.isEmpty()) {
+                        return TurnStateTransitionResult.Corrupted(
+                            LiveTurnCompanionCorruption.MissingForBoundTurn,
+                        )
+                    }
+                    val companion = LiveTurnCompanionState.parseOrNull(finalCompanionRaw)
+                        ?: return TurnStateTransitionResult.Corrupted(
+                            LiveTurnCompanionCorruption.MalformedEncoding,
+                        )
+                    if (companion.turnClock != nextClock) {
+                        return TurnStateTransitionResult.Corrupted(
+                            LiveTurnCompanionCorruption.TurnClockMismatch,
+                        )
+                    }
+                    when (companion) {
+                        is LiveTurnCompanionState.Provisional -> {
+                            if (spec.confirmIssued) {
+                                return TurnStateTransitionResult.Corrupted(
+                                    LiveTurnCompanionCorruption.MalformedEncoding,
+                                )
+                            }
+                            check(companionChanged == spec.reservesProvisional) {
+                                "Unexpected companionChanged=$companionChanged for provisional transition " +
+                                    "(reservesProvisional=${spec.reservesProvisional}, agentId=${agentId.value})."
+                            }
+                            TurnStateTransitionResult.Applied(
+                                companion = companion,
+                                liveState = null,
+                                companionChanged = companionChanged,
+                            )
+                        }
+                        is LiveTurnCompanionState.Issued -> {
+                            if (spec.publicChanged) {
+                                check(companionChanged) {
+                                    "Expected companionChanged=true for public issued transition (agentId=${agentId.value})."
+                                }
+                            } else if (!spec.confirmIssued || companion.phaseSeq > 0L) {
+                                check(!companionChanged) {
+                                    "Expected companionChanged=false for non-advancing issued transition " +
+                                        "(agentId=${agentId.value})."
+                                }
+                            }
+                            TurnStateTransitionResult.Applied(
+                                companion = companion,
+                                liveState = next.toLiveTurnActive(companion),
+                                companionChanged = companionChanged,
+                            )
+                        }
+                    }
+                }
+            }
+            else -> throw IllegalStateException(
+                "Unexpected transitionTurnState status '${result[0]}' for agentId=${agentId.value}.",
+            )
+        }
+    }
+
+    override suspend fun confirmLiveTurnIssued(
+        agentId: AgentId,
+        pg: CommittedPgTurn,
+        expectedLeaseId: TurnLeaseId?,
+        previousConfirmed: LiveTurnVersion?,
+    ): LiveTurnConfirmResult {
+        checkOpen()
+        if (pg.turnClock.value == 0L) {
+            val snapshot = inspectLiveTurnObservation(agentId)
+            val companionCheck = snapshot.companionCheck
+            if (companionCheck is LiveTurnCompanionCheck.Corrupted) {
+                return LiveTurnConfirmResult.Corrupted(companionCheck.reason)
+            }
+            return planLiveTurnConfirmation(
+                observation = snapshot.observation,
+                pg = pg,
+                nowMs = snapshot.observedAtMs,
+                expectedLeaseId = expectedLeaseId,
+                previousConfirmed = previousConfirmed,
+            )
+        }
+        val result = try {
+            requireNotNull(
+                getConnection().evalLuaScript<String, String, List<String>>(
+                    LUA_CONFIRM_TURN_ISSUED,
+                    ScriptOutputType.MULTI,
+                    arrayOf(
+                        keys.turnKey(agentId),
+                        keys.watchdogKey,
+                        keys.watchdogStatesKey,
+                        keys.watchdogPhaseSeqKey,
+                        keys.turnChannel(agentId),
+                        keys.activeTurnsChannel,
+                    ),
+                    arrayOf(
+                        clockOverride(),
+                        agentId.value.toString(),
+                        pg.turnClock.value.toString(),
+                        expectedLeaseId?.value.orEmpty(),
+                        if (pg.turnOpen && !pg.cancellingHandoffPending) "1" else "0",
+                        encodeLiveTurnVersionArg(previousConfirmed),
+                    ),
+                ),
+            )
+        } catch (cause: RedisCommandExecutionException) {
+            when (val translated = translateTurnScriptExecutionException(agentId, cause)) {
+                is TurnCompanionCorruptedException -> return LiveTurnConfirmResult.Corrupted(translated.reason)
+                else -> throw translated
+            }
+        }
+        check(result.size == 4) {
+            "Unexpected confirmLiveTurnIssued reply size ${result.size} for agentId=${agentId.value}."
+        }
+        return when (val status = result[0]) {
+            "CONFIRMED", "ALREADY_ISSUED" -> {
+                val companionRaw = result[1]
+                val targetRaw = result[2]
+                val source = result[3]
+                val sourceKey = when (source) {
+                    "live" -> keys.turnKey(agentId)
+                    "retained" -> keys.watchdogStatesKey
+                    else -> throw IllegalStateException(
+                        "Unexpected confirmLiveTurnIssued source '$source' for agentId=${agentId.value}.",
+                    )
+                }
+                val companion = LiveTurnCompanionState.parseOrNull(companionRaw) as? LiveTurnCompanionState.Issued
+                    ?: return LiveTurnConfirmResult.Corrupted(LiveTurnCompanionCorruption.MalformedEncoding)
+                if (companion.turnClock != pg.turnClock) {
+                    return LiveTurnConfirmResult.Corrupted(LiveTurnCompanionCorruption.TurnClockMismatch)
+                }
+                if (status == "CONFIRMED" && companion.phaseSeq != 0L) {
+                    return LiveTurnConfirmResult.Corrupted(LiveTurnCompanionCorruption.MalformedEncoding)
+                }
+                val turn = decodeTurn(targetRaw, agentId, sourceKey)
+                val liveState = turn.toLiveTurnActive(companion)
+                if (status == "CONFIRMED") {
+                    LiveTurnConfirmResult.Confirmed(companion, liveState)
+                } else {
+                    LiveTurnConfirmResult.AlreadyIssued(companion, liveState)
+                }
+            }
+            "ABSENT" -> {
+                check(result[1].isEmpty() && result[2].isEmpty() && result[3].isEmpty()) {
+                    "Unexpected confirmLiveTurnIssued ABSENT reply $result for agentId=${agentId.value}."
+                }
+                LiveTurnConfirmResult.NotFound
+            }
+            "REJECTED" -> {
+                check(result[3] == "live" || result[3] == "retained") {
+                    "Unexpected confirmLiveTurnIssued rejection source '${result[3]}' for agentId=${agentId.value}."
+                }
+                when (val reason = result[1]) {
+                    "PARKED_STOP" -> LiveTurnConfirmResult.Rejected(LiveTurnRejection.ParkedStopLease)
+                    "UNBOUND" -> LiveTurnConfirmResult.Rejected(LiveTurnRejection.UnboundTurnClock)
+                    "LEASE_MISMATCH" -> LiveTurnConfirmResult.Rejected(LiveTurnRejection.LeaseMismatch)
+                    "TURN_CLOCK_MISMATCH" -> LiveTurnConfirmResult.Rejected(LiveTurnRejection.TurnClockMismatch)
+                    "TURN_NOT_OPEN" -> LiveTurnConfirmResult.Rejected(
+                        if (pg.cancellingHandoffPending) {
+                            LiveTurnRejection.CancellingHandoffPending
+                        } else {
+                            LiveTurnRejection.TurnNotOpen
+                        },
+                    )
+                    "LEASE_EXPIRED" -> LiveTurnConfirmResult.Rejected(LiveTurnRejection.LeaseExpired)
+                    else -> throw IllegalStateException(
+                        "Unexpected confirmLiveTurnIssued rejection '$reason' for agentId=${agentId.value}.",
+                    )
+                }
+            }
+            else -> throw IllegalStateException(
+                "Unexpected confirmLiveTurnIssued status '$status' for agentId=${agentId.value}.",
+            )
+        }
     }
 
     private suspend fun liveTurnRaw(agentId: AgentId): String? {
@@ -484,12 +836,26 @@ internal class RedisTurnStoreImpl(
         agentId: AgentId,
         expectedLeaseId: TurnLeaseId?,
         reason: TurnStopReason,
-    ): StopResult = StopResult.valueOf(
-        runTurnScript(
-            agentId, LUA_SIGNAL_CANCEL, ScriptOutputType.VALUE, expectedLeaseId?.value.orEmpty(),
+    ): StopResult {
+        val result = runTurnScript<List<String>>(
+            agentId,
+            LUA_SIGNAL_CANCEL,
+            ScriptOutputType.MULTI,
+            expectedLeaseId?.value.orEmpty(),
             TurnControlJson.encodeToString(TurnStopReason.serializer(), reason),
-        ),
-    )
+        )
+        check(result.size == 2) {
+            "Unexpected signalCancel reply size ${result.size} for agentId=${agentId.value}."
+        }
+        decodeReturnedCompanionOrNull(result[1], agentId)
+        return when (val status = result[0]) {
+            "Requested" -> StopResult.Requested
+            "AlreadyRequested" -> StopResult.AlreadyRequested
+            "LeaseChanged" -> StopResult.LeaseChanged
+            "NoActiveLease" -> StopResult.NoActiveLease
+            else -> throw IllegalStateException("Unexpected signalCancel result '$status' for agentId=${agentId.value}.")
+        }
+    }
 
     private suspend fun ackEntries(
         agentId: AgentId, leaseId: TurnLeaseId, expectedVersion: Long?, vararg pairs: String,
@@ -667,12 +1033,335 @@ internal class RedisTurnStoreImpl(
         return RawControlsSnapshot(version = version, entries = entries)
     }
 
-    override suspend fun inspectTurnRecoveryState(agentId: AgentId): TurnRecoveryStatus {
+    override suspend fun readTurnDetailSnapshot(agentId: AgentId): TurnDetailSnapshot {
+        val script = if (managedRetention) LUA_READ_TURN_DETAIL_SNAPSHOT_MANAGED else LUA_READ_TURN_DETAIL_SNAPSHOT
+        val reply = runTurnScript<List<String>>(agentId, script, ScriptOutputType.MULTI)
+        return decodeTurnDetailSnapshotReply(
+            agentId = agentId,
+            controlsKey = keys.controlsKey(agentId),
+            reply = reply,
+            managedRetention = managedRetention,
+            agentExists = agentExists,
+        )
+    }
+
+    private suspend fun inspectRawTurnRecoveryTuple(agentId: AgentId): List<String> {
         val result = runTurnScript<List<String>>(agentId, LUA_INSPECT_TURN_RECOVERY_STATE, ScriptOutputType.MULTI)
-        val live = result[0].takeIf { it.isNotEmpty() }?.let { decodeTurn(it, agentId, keys.turnKey(agentId)) }
-        val retained = result[1].takeIf { it.isNotEmpty() }?.let { decodeTurn(it, agentId, keys.watchdogStatesKey) }
-        val claimed = result[2] == "1"
+        check(result.size == 11) {
+            "Unexpected inspectTurnRecoveryState reply size ${result.size} for agentId=${agentId.value}."
+        }
+        return result
+    }
+
+    override suspend fun inspectTurnRecoveryState(agentId: AgentId): TurnRecoveryStatus {
+        val result = inspectRawTurnRecoveryTuple(agentId)
+        val livePresent = parseBinaryFlag(result[7], "livePresent", agentId)
+        val retainedPresent = parseBinaryFlag(result[8], "retainedPresent", agentId)
+        val rawTurnPresent = parseBinaryFlag(result[9], "rawTurnPresent", agentId)
+        if (!livePresent) {
+            check(result[0].isEmpty()) {
+                "Unexpected live payload when livePresent=0 for agentId=${agentId.value}."
+            }
+        }
+        if (!retainedPresent) {
+            check(result[1].isEmpty()) {
+                "Unexpected retained payload when retainedPresent=0 for agentId=${agentId.value}."
+            }
+        }
+        if (!rawTurnPresent) {
+            check(result[10].isEmpty()) {
+                "Unexpected rawTurn payload when rawTurnPresent=0 for agentId=${agentId.value}."
+            }
+        }
+        val live = if (livePresent) decodeTurn(result[0], agentId, keys.turnKey(agentId)) else null
+        val retained = when {
+            retainedPresent -> decodeTurn(result[1], agentId, keys.watchdogStatesKey)
+            rawTurnPresent -> decodeTurn(result[10], agentId, keys.turnKey(agentId))
+            else -> null
+        }
+        val claimed = parseBinaryFlag(result[2], "claimed", agentId)
         return TurnRecoveryStatus(liveTurn = live, retainedState = retained, hasActiveClaim = claimed)
+    }
+
+    override suspend fun inspectLiveTurnObservation(agentId: AgentId): LiveTurnObservationSnapshot {
+        val result = try {
+            inspectRawTurnRecoveryTuple(agentId)
+        } catch (corrupted: TurnCompanionCorruptedException) {
+            return corruptedObservationSnapshot(
+                observedAtMs = currentTimeMs(),
+                reason = corrupted.reason,
+            )
+        }
+        val companionPresent = parseBinaryFlag(result[6], "companionPresent", agentId)
+        val livePresent = parseBinaryFlag(result[7], "livePresent", agentId)
+        val retainedPresent = parseBinaryFlag(result[8], "retainedPresent", agentId)
+        if (!livePresent) {
+            check(result[0].isEmpty() && result[4].isEmpty()) {
+                "Unexpected live payload when livePresent=0 for agentId=${agentId.value}."
+            }
+        }
+        if (!retainedPresent) {
+            check(result[1].isEmpty()) {
+                "Unexpected retained payload when retainedPresent=0 for agentId=${agentId.value}."
+            }
+        }
+        if (!companionPresent) {
+            check(result[3].isEmpty()) {
+                "Unexpected companion payload when companionPresent=0 for agentId=${agentId.value}."
+            }
+        }
+        val live = if (livePresent) decodeTurn(result[0], agentId, keys.turnKey(agentId)) else null
+        val retained = if (retainedPresent) decodeTurn(result[1], agentId, keys.watchdogStatesKey) else null
+        val claimed = parseBinaryFlag(result[2], "claimed", agentId)
+        val rawCompanion = if (companionPresent) result[3] else null
+        val liveDeadlineMs = if (livePresent) {
+            result[4].toLongOrNull()
+                ?: throw IllegalStateException(
+                    "Unexpected liveLeaseDeadlineMs '${result[4]}' for agentId=${agentId.value}.",
+                )
+        } else {
+            null
+        }
+        val observedAtMs = result[5].toLongOrNull()
+            ?: throw IllegalStateException("Unexpected observedAtMs '${result[5]}' for agentId=${agentId.value}.")
+        val observation = LiveTurnRedisObservation(
+            liveTurn = live,
+            liveLeaseDeadlineMs = liveDeadlineMs,
+            retainedState = retained,
+            rawCompanion = rawCompanion,
+            hasActiveClaim = claimed,
+        )
+        return LiveTurnObservationSnapshot(
+            observation = observation,
+            observedAtMs = observedAtMs,
+            companionCheck = checkLiveTurnObservationCompanion(observation),
+        )
+    }
+
+    override suspend fun listRetainedTurnCandidates(maxCandidates: Int): LiveRetainedCandidatesResult {
+        checkOpen()
+        require(maxCandidates in 1..LiveDiscoveryMaxRetainedCandidates) {
+            "maxCandidates must be in 1..$LiveDiscoveryMaxRetainedCandidates, got $maxCandidates."
+        }
+        val result = try {
+            requireNotNull(
+                getConnection().evalLuaScript<String, String, List<String>>(
+                    LUA_LIST_RETAINED_TURN_CANDIDATES,
+                    ScriptOutputType.MULTI,
+                    arrayOf(keys.watchdogStatesKey),
+                    arrayOf(clockOverride(), maxCandidates.toString()),
+                ),
+            )
+        } catch (cause: RedisCommandExecutionException) {
+            val message = cause.message
+            if (message != null && COMPANION_ARGUMENT_ERROR in message) {
+                throw IllegalArgumentException(
+                    "Invalid listRetainedTurnCandidates argument: $message",
+                    cause,
+                )
+            }
+            throw cause
+        }
+        check(result.size >= 3) {
+            "Unexpected listRetainedTurnCandidates reply size ${result.size}."
+        }
+        val observedAtMs = result[1].toLongOrNull()
+            ?: throw IllegalStateException("Unexpected listRetainedTurnCandidates observedAtMs '${result[1]}'.")
+        return when (val status = result[0]) {
+            "KEY_TYPE_MISMATCH" -> {
+                check(result.size == 3) {
+                    "Unexpected listRetainedTurnCandidates KEY_TYPE_MISMATCH reply size ${result.size}."
+                }
+                LiveRetainedCandidatesResult.Corrupted(
+                    reason = LiveTurnCompanionCorruption.KeyTypeMismatch,
+                    observedAtMs = observedAtMs,
+                )
+            }
+            "OVERFLOW" -> {
+                check(result.size == 3) {
+                    "Unexpected listRetainedTurnCandidates OVERFLOW reply size ${result.size}."
+                }
+                val candidateCount = result[2].toLongOrNull()
+                    ?.takeIf { it > maxCandidates.toLong() }
+                    ?: throw IllegalStateException(
+                        "Unexpected listRetainedTurnCandidates overflow count '${result[2]}' for limit $maxCandidates.",
+                    )
+                LiveRetainedCandidatesResult.CircuitBreakerTripped(
+                    candidateCount = candidateCount,
+                    limit = maxCandidates,
+                    observedAtMs = observedAtMs,
+                )
+            }
+            "OK" -> {
+                val expectedCount = result[2].toLongOrNull()
+                    ?.takeIf { it in 0L..maxCandidates.toLong() }
+                    ?: throw IllegalStateException(
+                        "Unexpected listRetainedTurnCandidates count '${result[2]}' for limit $maxCandidates.",
+                    )
+                check(result.size.toLong() == 3L + expectedCount) {
+                    "Unexpected listRetainedTurnCandidates reply size ${result.size} for expectedCount=$expectedCount."
+                }
+                val ids = LinkedHashSet<AgentId>(expectedCount.toInt())
+                for (index in 3 until result.size) {
+                    val parsed = parseCanonicalAgentId(result[index])
+                        ?: return LiveRetainedCandidatesResult.Corrupted(
+                            reason = LiveTurnCompanionCorruption.MalformedEncoding,
+                            observedAtMs = observedAtMs,
+                        )
+                    ids.add(parsed)
+                }
+                check(ids.size.toLong() == expectedCount) {
+                    "Unexpected duplicate members in listRetainedTurnCandidates reply (expected=$expectedCount, actual=${ids.size})."
+                }
+                LiveRetainedCandidatesResult.Complete(
+                    agentIds = ids,
+                    observedAtMs = observedAtMs,
+                )
+            }
+            else -> throw IllegalStateException("Unexpected listRetainedTurnCandidates status '$status'.")
+        }
+    }
+
+    override suspend fun inspectLiveTurnObservations(
+        agentIds: Collection<AgentId>,
+    ): Map<AgentId, LiveTurnObservationSnapshot> {
+        checkOpen()
+        require(agentIds.size <= LiveDiscoveryMaxBatchSize) {
+            "Batch live turn inspection supports at most $LiveDiscoveryMaxBatchSize agents per call, got ${agentIds.size}."
+        }
+        if (agentIds.isEmpty()) return emptyMap()
+        val distinctIds = if (agentIds is Set<AgentId>) agentIds.toList() else agentIds.distinct()
+        val scriptKeys = Array(4 + distinctIds.size) { index ->
+            when (index) {
+                0 -> keys.watchdogKey
+                1 -> keys.watchdogStatesKey
+                2 -> keys.watchdogClaimsKey
+                3 -> keys.watchdogPhaseSeqKey
+                else -> keys.turnKey(distinctIds[index - 4])
+            }
+        }
+        val scriptArgs = Array(1 + distinctIds.size) { index ->
+            if (index == 0) clockOverride() else distinctIds[index - 1].value.toString()
+        }
+        val result = try {
+            requireNotNull(
+                getConnection().evalLuaScript<String, String, List<String>>(
+                    LUA_INSPECT_LIVE_TURN_OBSERVATIONS_BATCH,
+                    ScriptOutputType.MULTI,
+                    scriptKeys,
+                    scriptArgs,
+                ),
+            )
+        } catch (cause: RedisCommandExecutionException) {
+            val message = cause.message
+            if (message != null && COMPANION_ARGUMENT_ERROR in message) {
+                throw IllegalArgumentException(
+                    "Invalid inspectLiveTurnObservations argument: $message",
+                    cause,
+                )
+            }
+            throw cause
+        }
+        check(result.size >= 2) {
+            "Unexpected inspectLiveTurnObservations reply size ${result.size}."
+        }
+        val observedAtMs = result[1].toLongOrNull()
+            ?: throw IllegalStateException("Unexpected inspectLiveTurnObservations observedAtMs '${result[1]}'.")
+        return when (val status = result[0]) {
+            "KEY_TYPE_MISMATCH" -> {
+                check(result.size == 2) {
+                    "Unexpected inspectLiveTurnObservations KEY_TYPE_MISMATCH reply size ${result.size}."
+                }
+                val corrupted = corruptedObservationSnapshot(
+                    observedAtMs = observedAtMs,
+                    reason = LiveTurnCompanionCorruption.KeyTypeMismatch,
+                )
+                LinkedHashMap<AgentId, LiveTurnObservationSnapshot>(distinctIds.size).apply {
+                    for (agentId in distinctIds) {
+                        put(agentId, corrupted)
+                    }
+                }
+            }
+            "OK" -> {
+                val expectedSize = 2 + distinctIds.size * 9
+                check(result.size == expectedSize) {
+                    "Unexpected inspectLiveTurnObservations reply size ${result.size} for ${distinctIds.size} agents (expected $expectedSize)."
+                }
+                val snapshots = LinkedHashMap<AgentId, LiveTurnObservationSnapshot>(distinctIds.size)
+                for (index in distinctIds.indices) {
+                    val agentId = distinctIds[index]
+                    val base = 2 + index * 9
+                    val keyTypeMismatch = parseBinaryFlag(result[base], "keyTypeMismatch", agentId)
+                    val livePresent = parseBinaryFlag(result[base + 1], "livePresent", agentId)
+                    val liveRaw = result[base + 2]
+                    val liveDeadlineRaw = result[base + 3]
+                    val retainedPresent = parseBinaryFlag(result[base + 4], "retainedPresent", agentId)
+                    val retainedRaw = result[base + 5]
+                    val claimed = parseBinaryFlag(result[base + 6], "claimed", agentId)
+                    val companionPresent = parseBinaryFlag(result[base + 7], "companionPresent", agentId)
+                    val companionRaw = result[base + 8]
+                    if (keyTypeMismatch) {
+                        check(
+                            !livePresent &&
+                                !retainedPresent &&
+                                !claimed &&
+                                !companionPresent &&
+                                liveRaw.isEmpty() &&
+                                liveDeadlineRaw.isEmpty() &&
+                                retainedRaw.isEmpty() &&
+                                companionRaw.isEmpty(),
+                        ) {
+                            "Unexpected non-empty fields on keyTypeMismatch row for agentId=${agentId.value}."
+                        }
+                        snapshots[agentId] = corruptedObservationSnapshot(
+                            observedAtMs = observedAtMs,
+                            reason = LiveTurnCompanionCorruption.KeyTypeMismatch,
+                        )
+                        continue
+                    }
+                    if (!livePresent) {
+                        check(liveRaw.isEmpty() && liveDeadlineRaw.isEmpty()) {
+                            "Unexpected live payload when livePresent=0 for agentId=${agentId.value}."
+                        }
+                    }
+                    if (!retainedPresent) {
+                        check(retainedRaw.isEmpty()) {
+                            "Unexpected retained payload when retainedPresent=0 for agentId=${agentId.value}."
+                        }
+                    }
+                    if (!companionPresent) {
+                        check(companionRaw.isEmpty()) {
+                            "Unexpected companion payload when companionPresent=0 for agentId=${agentId.value}."
+                        }
+                    }
+                    val live = if (livePresent) decodeTurn(liveRaw, agentId, keys.turnKey(agentId)) else null
+                    val liveDeadlineMs = if (livePresent) {
+                        liveDeadlineRaw.toLongOrNull()
+                            ?: throw IllegalStateException(
+                                "Unexpected liveLeaseDeadlineMs '$liveDeadlineRaw' for agentId=${agentId.value}.",
+                            )
+                    } else {
+                        null
+                    }
+                    val retained = if (retainedPresent) decodeTurn(retainedRaw, agentId, keys.watchdogStatesKey) else null
+                    val rawCompanion = if (companionPresent) companionRaw else null
+                    val observation = LiveTurnRedisObservation(
+                        liveTurn = live,
+                        liveLeaseDeadlineMs = liveDeadlineMs,
+                        retainedState = retained,
+                        rawCompanion = rawCompanion,
+                        hasActiveClaim = claimed,
+                    )
+                    snapshots[agentId] = LiveTurnObservationSnapshot(
+                        observation = observation,
+                        observedAtMs = observedAtMs,
+                        companionCheck = checkLiveTurnObservationCompanion(observation),
+                    )
+                }
+                snapshots
+            }
+            else -> throw IllegalStateException("Unexpected inspectLiveTurnObservations status '$status'.")
+        }
     }
 
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> =
@@ -856,13 +1545,30 @@ internal class RedisTurnStoreImpl(
         checkOpen()
         if (limit <= 0) return emptyList()
         val claimId = UUID.randomUUID().toString()
-        val result = requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
-            LUA_CLAIM_EXPIRED_WATCHDOG, ScriptOutputType.MULTI,
-            arrayOf(keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey, keys.activeTurnsChannel),
-            arrayOf(clockOverride(), claimTtlMs.toString(), limit.toString(), keys.prefix, claimId),
-        ))
-        val deadline = result.first().toLong()
-        return result.drop(1).chunked(3).map { (member, present, raw) ->
+        val result = try {
+            requireNotNull(
+                getConnection().evalLuaScript<String, String, List<String>>(
+                    LUA_CLAIM_EXPIRED_WATCHDOG,
+                    ScriptOutputType.MULTI,
+                    arrayOf(
+                        keys.watchdogKey,
+                        keys.watchdogStatesKey,
+                        keys.watchdogClaimsKey,
+                        keys.activeTurnsChannel,
+                        keys.watchdogPhaseSeqKey,
+                    ),
+                    arrayOf(clockOverride(), claimTtlMs.toString(), limit.toString(), keys.prefix, claimId),
+                ),
+            )
+        } catch (cause: RedisCommandExecutionException) {
+            throw translateWatchdogBatchExecutionException(cause)
+        }
+        check(result.isNotEmpty() && (result.size - 1) % 4 == 0) {
+            "Unexpected claimExpiredWatchdog reply size ${result.size}."
+        }
+        val deadline = result.first().toLongOrNull()
+            ?: throw IllegalStateException("Unexpected claimExpiredWatchdog deadline '${result.first()}'.")
+        return result.drop(1).chunked(4).map { (member, present, raw, _) ->
             val agentId = AgentId(member.toInt())
             val expiredTurn = if (present == "1") decodeTurn(raw, agentId, keys.watchdogStatesKey) else null
             WatchdogEntry(agentId, deadline, claimId, expiredTurn)
@@ -885,12 +1591,94 @@ internal class RedisTurnStoreImpl(
     override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean =
         resolveWatchdog(entry, "remove")
 
-    override suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean =
-        resolveWatchdog(entry, "discard")
+    override suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean {
+        val existsReader = agentExists
+        if (existsReader != null && existsReader(entry.agentId)) return false
+        return resolveWatchdog(entry, "discard")
+    }
 
     override suspend fun clearDeletedAgentWork(agentId: AgentId) {
         val script = if (managedRetention) LUA_CLEAR_DELETED_AGENT_WORK_MANAGED else LUA_CLEAR_DELETED_AGENT_WORK
         runTurnScript<Long>(agentId, script, ScriptOutputType.INTEGER, includeLeaseStart = true)
+    }
+
+    override suspend fun claimExpiredWatchdogForAgent(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId?,
+        expectedTurnClock: TurnClock?,
+    ): WatchdogEntry? {
+        checkOpen()
+        if (expectedTurnClock != null) {
+            require(expectedLeaseId != null) {
+                "claimExpiredWatchdogForAgent requires expectedLeaseId when expectedTurnClock is specified."
+            }
+            require(expectedTurnClock.value > 0L) {
+                "claimExpiredWatchdogForAgent requires positive expectedTurnClock, got ${expectedTurnClock.value}."
+            }
+        }
+        val claimId = UUID.randomUUID().toString()
+        val result = runTurnScript<List<String>>(
+            agentId,
+            LUA_CLAIM_EXPIRED_WATCHDOG_FOR_AGENT,
+            ScriptOutputType.MULTI,
+            claimId,
+            if (expectedLeaseId != null) "1" else "0",
+            expectedLeaseId?.value.orEmpty(),
+            expectedTurnClock?.value?.toString().orEmpty(),
+        )
+        check(result.size == 5) {
+            "Unexpected claimExpiredWatchdogForAgent reply size ${result.size} for agentId=${agentId.value}."
+        }
+        if (result[0] == "0") return null
+        check(result[0] == "1") {
+            "Unexpected claimExpiredWatchdogForAgent status '${result[0]}' for agentId=${agentId.value}."
+        }
+        val deadline = result[1].toLongOrNull()
+            ?: throw IllegalStateException(
+                "Unexpected claimExpiredWatchdogForAgent deadline '${result[1]}' for agentId=${agentId.value}.",
+            )
+        val present = parseBinaryFlag(result[2], "claimExpiredWatchdogForAgent.present", agentId)
+        val expiredTurn = if (present) decodeTurn(result[3], agentId, keys.watchdogStatesKey) else null
+        return WatchdogEntry(agentId, deadline, claimId, expiredTurn)
+    }
+
+    override suspend fun clearStaleExecutionIfMatching(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId,
+        expectedTurnClock: TurnClock?,
+        allowOlderCancellingClock: Boolean,
+    ): StaleExecutionCleanupResult {
+        checkOpen()
+        if (expectedTurnClock != null) {
+            require(expectedTurnClock.value > 0L) {
+                "clearStaleExecutionIfMatching requires positive expectedTurnClock, got ${expectedTurnClock.value}."
+            }
+        }
+        if (allowOlderCancellingClock) {
+            require(expectedTurnClock != null && expectedTurnClock.value > 0L) {
+                "allowOlderCancellingClock requires a positive expectedTurnClock strictly older than PG."
+            }
+        }
+        val result = try {
+            runTurnScript<String>(
+                agentId,
+                if (managedRetention) LUA_CLEAR_STALE_EXECUTION_MANAGED else LUA_CLEAR_STALE_EXECUTION,
+                ScriptOutputType.VALUE,
+                expectedLeaseId.value,
+                expectedTurnClock?.value?.toString().orEmpty(),
+                if (allowOlderCancellingClock) "1" else "0",
+            )
+        } catch (corrupted: TurnCompanionCorruptedException) {
+            return StaleExecutionCleanupResult.Corrupted(corrupted.reason)
+        }
+        return when (result) {
+            "CLEARED" -> StaleExecutionCleanupResult.Cleared
+            "NOT_MATCHED" -> StaleExecutionCleanupResult.NotMatched
+            "PROTECTED_CANCELLING" -> StaleExecutionCleanupResult.ProtectedCancelling
+            else -> throw IllegalStateException(
+                "Unexpected clearStaleExecutionIfMatching result '$result' for agentId=${agentId.value}.",
+            )
+        }
     }
 
     override suspend fun invalidateLeaseStarts(agentIds: Set<AgentId>) {
@@ -959,6 +1747,7 @@ internal class RedisTurnStoreImpl(
                     keys.watchdogKey,
                     keys.watchdogStatesKey,
                     keys.watchdogClaimsKey,
+                    keys.watchdogPhaseSeqKey,
                 ),
                 arrayOf(agentId.value.toString()),
             ),
@@ -1061,6 +1850,7 @@ internal class RedisTurnStoreImpl(
                     keys.watchdogKey,
                     keys.watchdogStatesKey,
                     keys.watchdogClaimsKey,
+                    keys.watchdogPhaseSeqKey,
                 ),
                 arrayOf(clockOverride(), agentId.value.toString(), expectedVersion),
             ),
@@ -1095,6 +1885,8 @@ internal class RedisTurnStoreImpl(
                     keys.watchdogClaimsKey,
                     keys.headChannel(agentId),
                     keys.controlsChannel(agentId),
+                    keys.activeTurnsChannel,
+                    keys.watchdogPhaseSeqKey,
                 ),
                 arrayOf(
                     agentId.value.toString(),
@@ -1285,44 +2077,47 @@ internal class RedisTurnStoreImpl(
         require(nextState.phase == TurnPhase.RequestLlm(null) && canTransitionTurnState(expectedState, nextState)) {
             "Next state must clear only the active RequestLlm stream."
         }
+        val publicChanged = hasPublicLiveTurnChange(expectedState, nextState)
         val response = try {
-            getConnection().evalLuaScript<String, String, String>(
-                LUA_SEAL_TURN_STREAM,
-                ScriptOutputType.VALUE,
-                arrayOf(
-                    keys.turnKey(agentId),
-                    keys.watchdogKey,
-                    keys.watchdogStatesKey,
-                    keys.turnChannel(agentId),
-                    streamKey,
-                    wakeupChannel,
-                    keys.sealedStreamKey(agentId),
-                ),
-                arrayOf(
-                    clockOverride(),
-                    agentId.value.toString(),
-                    leaseId.value,
-                    encodeTurn(expectedState),
-                    encodeTurn(nextState),
-                    stream.revertClock.value.toString(),
-                    stream.turnClock.value.toString(),
-                    stream.flowId,
-                    stream.mainTrackIndex.toString(),
-                    commitIndex.toString(),
-                    sealedThrough.toString(),
-                    confirmedOffset.toString(),
+            requireNotNull(
+                getConnection().evalLuaScript<String, String, List<String>>(
+                    LUA_SEAL_TURN_STREAM,
+                    ScriptOutputType.MULTI,
+                    arrayOf(
+                        keys.turnKey(agentId),
+                        keys.watchdogKey,
+                        keys.watchdogStatesKey,
+                        keys.turnChannel(agentId),
+                        streamKey,
+                        wakeupChannel,
+                        keys.sealedStreamKey(agentId),
+                        keys.watchdogPhaseSeqKey,
+                        keys.activeTurnsChannel,
+                    ),
+                    arrayOf(
+                        clockOverride(),
+                        agentId.value.toString(),
+                        leaseId.value,
+                        encodeTurn(expectedState),
+                        encodeTurn(nextState),
+                        stream.revertClock.value.toString(),
+                        stream.turnClock.value.toString(),
+                        stream.flowId,
+                        stream.mainTrackIndex.toString(),
+                        commitIndex.toString(),
+                        sealedThrough.toString(),
+                        confirmedOffset.toString(),
+                        if (publicChanged) "1" else "0",
+                    ),
                 ),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (cause: Exception) {
             if (cause is RedisCommandExecutionException) {
-                val message = cause.message
-                if (message != null && STORED_JSON_DECODE_ERROR in message) {
-                    throw IllegalStateException(
-                        "Cannot decode Redis turn data for agentId=${agentId.value}: $message",
-                        cause,
-                    )
+                val translated = translateTurnScriptExecutionException(agentId, cause)
+                if (translated !== cause) {
+                    throw translated
                 }
             }
             if (cause.isUnknownRenewalTransportFailure()) {
@@ -1330,14 +2125,23 @@ internal class RedisTurnStoreImpl(
             }
             throw cause
         }
-        return when (response) {
-            "SEALED" -> TurnStreamSealResult.Sealed
-            "ALREADY_SEALED" -> TurnStreamSealResult.AlreadySealed
+        check(response.size == 2) {
+            "Unexpected stream seal reply size ${response.size} for agentId=${agentId.value}."
+        }
+        return when (val status = response[0]) {
+            "SEALED" -> {
+                decodeReturnedCompanionOrNull(response[1], agentId)
+                TurnStreamSealResult.Sealed
+            }
+            "ALREADY_SEALED" -> {
+                decodeReturnedCompanionOrNull(response[1], agentId)
+                TurnStreamSealResult.AlreadySealed
+            }
             "FENCED" -> TurnStreamSealResult.FencedRejected
             "MISSING" -> TurnStreamSealResult.StreamMissing
             "CONFLICT" -> TurnStreamSealResult.Rejected("tail_mismatch")
             "CHANGED" -> TurnStreamSealResult.Rejected("state_changed")
-            else -> throw IllegalStateException("Unexpected stream seal result: $response")
+            else -> throw IllegalStateException("Unexpected stream seal result '$status' for agentId=${agentId.value}.")
         }
     }
 
@@ -1391,7 +2195,7 @@ internal class RedisTurnStoreImpl(
         deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
         includeLeaseStart: Boolean = false,
     ): T = try {
-        val baseKeys = arrayOf(
+        val scriptKeys = arrayOf(
             keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
             keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
             keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
@@ -1399,8 +2203,9 @@ internal class RedisTurnStoreImpl(
             keys.activeTurnsChannel,
             keys.sealedStreamKey(agentId),
             keys.coldTicketsKey(agentId),
+            if (includeLeaseStart) keys.leaseStartKey(agentId) else "",
+            keys.watchdogPhaseSeqKey,
         )
-        val scriptKeys = if (includeLeaseStart) baseKeys + keys.leaseStartKey(agentId) else baseKeys
         requireNotNull(getConnection().evalLuaScript<String, String, T>(
             script, outputType,
             scriptKeys,
@@ -1410,20 +2215,123 @@ internal class RedisTurnStoreImpl(
             ),
         ))
     } catch (cause: RedisCommandExecutionException) {
-        val message = cause.message ?: throw cause
-        when {
+        throw translateTurnScriptExecutionException(agentId, cause)
+    }
+
+    private fun decodeReturnedCompanionOrNull(raw: String, agentId: AgentId): LiveTurnCompanionState? {
+        if (raw.isEmpty()) return null
+        return LiveTurnCompanionState.parseOrNull(raw)
+            ?: throw TurnCompanionCorruptedException(
+                agentId = agentId,
+                reason = LiveTurnCompanionCorruption.MalformedEncoding,
+                message = "Malformed companion value returned by Redis for agentId=${agentId.value}: '$raw'.",
+            )
+    }
+
+    private fun parseBinaryFlag(raw: String, field: String, agentId: AgentId): Boolean = when (raw) {
+        "1" -> true
+        "0" -> false
+        else -> throw IllegalStateException("Unexpected $field flag '$raw' for agentId=${agentId.value}.")
+    }
+
+    private fun corruptedObservationSnapshot(
+        observedAtMs: Long,
+        reason: LiveTurnCompanionCorruption,
+    ): LiveTurnObservationSnapshot = LiveTurnObservationSnapshot(
+        observation = LiveTurnRedisObservation(
+            liveTurn = null,
+            liveLeaseDeadlineMs = null,
+            retainedState = null,
+            rawCompanion = null,
+            hasActiveClaim = false,
+        ),
+        observedAtMs = observedAtMs,
+        companionCheck = LiveTurnCompanionCheck.Corrupted(reason),
+    )
+
+    private fun translateTurnScriptExecutionException(
+        agentId: AgentId,
+        cause: RedisCommandExecutionException,
+    ): Throwable {
+        val message = cause.message ?: return cause
+        return when {
+            TURN_KEY_TYPE_ERROR in message ->
+                TurnCompanionCorruptedException(
+                    agentId = agentId,
+                    reason = LiveTurnCompanionCorruption.KeyTypeMismatch,
+                    message = "Redis key type mismatch for agentId=${agentId.value}: $message",
+                    cause = cause,
+                )
+            COMPANION_CORRUPT_ERROR in message -> {
+                val reason = parseCompanionCorruptionFromError(message)
+                if (reason != null) {
+                    TurnCompanionCorruptedException(
+                        agentId = agentId,
+                        reason = reason,
+                        message = "Corrupted live turn companion state for agentId=${agentId.value} ($reason): $message",
+                        cause = cause,
+                    )
+                } else {
+                    IllegalStateException(
+                        "Unexpected Redis companion corruption error for agentId=${agentId.value}: $message",
+                        cause,
+                    )
+                }
+            }
+            COMPANION_SEQ_EXHAUSTED_ERROR in message -> {
+                val current = parseExhaustedCompanionFromError(message)
+                if (current != null) {
+                    TurnLiveSequenceExhaustedException(
+                        agentId = agentId,
+                        current = current,
+                        message = "Live turn phaseSeq exhausted for agentId=${agentId.value} at ${current.encode()}: $message",
+                        cause = cause,
+                    )
+                } else {
+                    IllegalStateException(
+                        "Malformed Redis live turn phaseSeq exhaustion error for agentId=${agentId.value}: $message",
+                        cause,
+                    )
+                }
+            }
+            COMPANION_ARGUMENT_ERROR in message ->
+                IllegalArgumentException(
+                    "Invalid live turn companion script argument for agentId=${agentId.value}: $message",
+                    cause,
+                )
             STORED_JSON_DECODE_ERROR in message ->
-                throw IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
+                IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
             CONTROLS_VER_MISSING_NONEMPTY_ERROR in message ->
-                throw TurnNotAdmittedException("Controls version is missing for non-empty queue (agentId=${agentId.value}).", cause)
+                TurnNotAdmittedException("Controls version is missing for non-empty queue (agentId=${agentId.value}).", cause)
             CONTROLS_VER_MISSING_ERROR in message ->
-                throw TurnNotAdmittedException("Controls version is missing before queue mutation (agentId=${agentId.value}).", cause)
+                TurnNotAdmittedException("Controls version is missing before queue mutation (agentId=${agentId.value}).", cause)
             CONTROLS_VER_INVALID_ERROR in message ->
-                throw TurnNotAdmittedException("Controls version is corrupted or non-canonical (agentId=${agentId.value}).", cause)
+                TurnNotAdmittedException("Controls version is corrupted or non-canonical (agentId=${agentId.value}).", cause)
             CONTROLS_VER_OVERFLOW_ERROR in message ->
-                throw TurnNotAdmittedException("Controls version reached Long.MAX_VALUE and cannot increment (agentId=${agentId.value}).", cause)
-            else -> throw cause
+                TurnNotAdmittedException("Controls version reached Long.MAX_VALUE and cannot increment (agentId=${agentId.value}).", cause)
+            else -> cause
         }
+    }
+
+    private fun translateWatchdogBatchExecutionException(cause: RedisCommandExecutionException): Throwable {
+        val message = cause.message ?: return cause
+        if (TURN_KEY_TYPE_ERROR in message) {
+            val agentId = parseKeyTypeErrorKey(message)?.let(keys::parseTurnOrSealedAgentId)
+            return if (agentId != null) {
+                TurnCompanionCorruptedException(
+                    agentId = agentId,
+                    reason = LiveTurnCompanionCorruption.KeyTypeMismatch,
+                    message = "Redis key type mismatch for agentId=${agentId.value}: $message",
+                    cause = cause,
+                )
+            } else {
+                TurnStoreException("Redis key type mismatch in claimExpiredWatchdog: $message", cause)
+            }
+        }
+        if (COMPANION_CORRUPT_ERROR in message) {
+            return IllegalStateException("Unexpected Redis companion error in claimExpiredWatchdog: $message", cause)
+        }
+        return cause
     }
 
     private suspend fun commands() = getConnection().async()

@@ -9,9 +9,10 @@ import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -35,12 +36,20 @@ private class CommitGroup(
     val sourceEventIdsByPart: Map<Int, String> = emptyMap(),
 ) {
     val types = records.map { it.commit.commitType }
-    val groupParts: List<CommitGroupPart> = records.map { CommitGroupPart(it.partIndex, it.commit.commitType) }
     val isMainTrack = types.any { it !in CommitType.NonMainTrackCommitTypes }
 
     // Imported groups can be sparse. Never increment a part number to form an exclusive bound.
     fun offsetAfter(part: Int): Int = records.binarySearchBy(part) { it.partIndex }
         .let { if (it < 0) -it - 1 else it + 1 }
+}
+
+private fun normalizeCommitForStorage(commit: AgentCommit): AgentCommit {
+    val decoded = commit.commitType.decodePayloadJson(commit.encodePayloadJson())
+    return if (commit is KodexAgentSettings && decoded is KodexAgentSettings) {
+        decoded.copy(name = commit.name.sanitizePostgresText())
+    } else {
+        decoded
+    }
 }
 
 private fun commitGroup(
@@ -51,20 +60,160 @@ private fun commitGroup(
 ): CommitGroup = CommitGroup(
     index,
     commits.mapIndexed { partIndex, commit ->
-        val decoded = commit.commitType.decodePayloadJson(commit.encodePayloadJson())
-        val stored = if (commit is KodexAgentSettings && decoded is KodexAgentSettings) {
-            decoded.copy(name = commit.name.sanitizePostgresText())
-        } else {
-            decoded
-        }
-        IndexedAgentCommit(index, stored, timestamp, partIndex)
+        IndexedAgentCommit(index, normalizeCommitForStorage(commit), timestamp, partIndex)
     },
     sourceEventIdsByPart,
 )
 
+private fun Instant.isValidTerminalBindingInstant(): Boolean =
+    this != Instant.DISTANT_PAST && this != Instant.DISTANT_FUTURE
+
+private fun validateTerminalPendingReplacement(
+    oldPending: PendingRecord,
+    newPending: PendingRecord,
+    commitTimestamp: Instant,
+) {
+    when {
+        oldPending is PendingSpawnTerminal && newPending is PendingSpawnTerminal -> {
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments,
+            ) {
+                "PendingSpawnTerminal replacement must preserve call identity and arguments."
+            }
+            val oldRef = oldPending.terminalId
+            val oldStartedAt = oldPending.startedAt
+            val newRef = newPending.terminalId
+            val newStartedAt = newPending.startedAt
+            if (oldRef != null) {
+                check(oldStartedAt != null && oldStartedAt.isValidTerminalBindingInstant()) {
+                    "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${oldPending.callId} terminal=${oldRef.value}."
+                }
+                require(
+                    newRef == oldRef &&
+                        newPending.dispatchTicket == oldPending.dispatchTicket &&
+                        newStartedAt == oldStartedAt,
+                ) {
+                    "Already-bound PendingSpawnTerminal must not change terminalId, dispatchTicket, or startedAt."
+                }
+            } else if (newRef != null) {
+                require(newStartedAt != null && newStartedAt.isValidTerminalBindingInstant()) {
+                    "PendingSpawnTerminal binding requires a finite startedAt."
+                }
+                require(newStartedAt == commitTimestamp) {
+                    "PendingSpawnTerminal binding startedAt ($newStartedAt) must match commit timestamp ($commitTimestamp)."
+                }
+            }
+        }
+        oldPending is PendingSpawnTerminal && newPending is PendingSpawnTerminalAwait -> {
+            val oldRef = requireNotNull(oldPending.terminalId) {
+                "PendingSpawnTerminal must be bound before transitioning to PendingSpawnTerminalAwait."
+            }
+            val oldStartedAt = oldPending.startedAt
+            check(oldStartedAt != null && oldStartedAt.isValidTerminalBindingInstant()) {
+                "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${oldPending.callId} terminal=${oldRef.value}."
+            }
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments &&
+                    newPending.terminalId == oldRef,
+            ) {
+                "PendingSpawnTerminalAwait must preserve bound call identity, arguments, and terminalId."
+            }
+            require(newPending.startedAt == oldStartedAt) {
+                "PendingSpawnTerminalAwait startedAt (${newPending.startedAt}) must preserve persisted binding startedAt ($oldStartedAt)."
+            }
+        }
+        oldPending is PendingSpawnTerminalAwait && newPending is PendingSpawnTerminalAwait -> {
+            check(oldPending.startedAt.isValidTerminalBindingInstant()) {
+                "Persisted PendingSpawnTerminalAwait has invalid startedAt for call=${oldPending.callId} terminal=${oldPending.terminalId.value}."
+            }
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments &&
+                    newPending.terminalId == oldPending.terminalId,
+            ) {
+                "PendingSpawnTerminalAwait replacement must preserve call identity, arguments, and terminalId."
+            }
+            require(newPending.startedAt == oldPending.startedAt) {
+                "PendingSpawnTerminalAwait replacement must preserve persisted startedAt (${oldPending.startedAt})."
+            }
+        }
+        oldPending is PendingSpawnTerminal -> {
+            throw IllegalArgumentException(
+                "PendingSpawnTerminal can only be bound or transitioned to PendingSpawnTerminalAwait.",
+            )
+        }
+        oldPending is PendingSpawnTerminalAwait -> {
+            throw IllegalArgumentException(
+                "PendingSpawnTerminalAwait cannot be replaced with ${newPending::class.simpleName}.",
+            )
+        }
+        newPending is PendingSpawnTerminal -> {
+            val newStartedAt = newPending.startedAt
+            if (newStartedAt != null) {
+                require(newStartedAt.isValidTerminalBindingInstant()) {
+                    "PendingSpawnTerminal requires a finite startedAt."
+                }
+            }
+        }
+        newPending is PendingSpawnTerminalAwait -> {
+            require(newPending.startedAt.isValidTerminalBindingInstant()) {
+                "PendingSpawnTerminalAwait requires a finite startedAt."
+            }
+        }
+    }
+}
+
+private fun validateTerminalPendingSnapshotTransition(
+    previous: () -> List<PendingRecord>,
+    next: List<PendingRecord>,
+    commitTimestamp: Instant,
+) {
+    if (next.none { it is PendingSpawnTerminal || it is PendingSpawnTerminalAwait }) return
+    val priorTerminals = previous().mapNotNull { record ->
+        when (record) {
+            is PendingSpawnTerminal -> (record.callId to record.itemId) to record
+            is PendingSpawnTerminalAwait -> (record.callId to record.itemId) to record
+            else -> null
+        }
+    }.groupBy({ it.first }, { it.second })
+    for (item in next) {
+        when (item) {
+            is PendingSpawnTerminal -> {
+                val prior = priorTerminals[item.callId to item.itemId]?.singleOrNull()
+                if (prior != null) {
+                    validateTerminalPendingReplacement(prior, item, commitTimestamp)
+                } else {
+                    val itemStartedAt = item.startedAt
+                    if (itemStartedAt != null) {
+                        require(itemStartedAt.isValidTerminalBindingInstant()) {
+                            "PendingSpawnTerminal requires a finite startedAt."
+                        }
+                    }
+                }
+            }
+            is PendingSpawnTerminalAwait -> {
+                val prior = priorTerminals[item.callId to item.itemId]?.singleOrNull()
+                if (prior != null) {
+                    validateTerminalPendingReplacement(prior, item, commitTimestamp)
+                } else {
+                    require(item.startedAt.isValidTerminalBindingInstant()) {
+                        "PendingSpawnTerminalAwait requires a finite startedAt."
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+}
+
 /** All reads and writes of this timeline are serialized by [mutex]. */
 private class InMemoryTimeline(
-    private val owner: AgentId?,
+    val owner: AgentId?,
     val groups: MutableList<CommitGroup>,
     initialExecution: Pair<AgentCwd, RecordedLlmConfig>? = null,
 ) {
@@ -72,7 +221,8 @@ private class InMemoryTimeline(
     val revertClock = MutableStateFlow(0L)
     val tail = MutableStateFlow(groups.lastOrNull()?.index ?: 0L)
     var turn = TurnClock(0L)
-    var lastStopped = TurnClock(0L)
+    var turnStatus: TurnStatus = TurnStatus.Parked
+    var cancellingHandoffPending: Boolean = false
     var askClock: Long = groups.asSequence()
         .flatMap { it.records.asSequence() }
         .mapNotNull { it.commit as? AskUserSnapshot }
@@ -82,177 +232,82 @@ private class InMemoryTimeline(
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
     // Narrow manual compaction receipts: survive revertTo, never copied on fork, deleted with timeline.
     val manualCompactionReceipts = mutableMapOf<Pair<AgentId, String>, ManualCompactionReceipt>()
-    // Per-kind sorted narrow dispatch-fact index maintained incrementally on init/append/revertTo for O(log N + L) paging.
-    private val dispatchFactIndex: Array<MutableList<DispatchFactRow>> =
-        Array(DispatchFactKind.entries.size) { ArrayList() }
-
-    init {
-        for (group in groups) {
-            indexGroupDispatchFacts(group)
-        }
-    }
-
-    private fun indexGroupDispatchFacts(group: CommitGroup) {
-        val groupParts = group.groupParts
-        for (record in group.records) {
-            val sourceEventId = group.sourceEventIdsByPart[record.partIndex]
-            val fact = record.commit.toDispatchFactOrNull(sourceEventId) ?: continue
-            dispatchFactIndex[fact.kind.ordinal].add(
-                DispatchFactRow(
-                    position = record.position,
-                    fact = fact,
-                    groupParts = groupParts,
-                ),
-            )
-        }
-    }
-
-    private fun truncateDispatchFactIndexAfter(commitIndex: Long) {
-        for (list in dispatchFactIndex) {
-            if (list.isEmpty() || list.last().commitIndex <= commitIndex) continue
-            var left = 0
-            var right = list.size
-            while (left < right) {
-                val mid = (left + right) ushr 1
-                if (list[mid].commitIndex <= commitIndex) left = mid + 1 else right = mid
-            }
-            if (left < list.size) {
-                list.subList(left, list.size).clear()
-            }
-        }
-    }
-
-    private fun lowerBoundAfter(list: List<DispatchFactRow>, afterExclusive: HistoryPosition): Int {
-        var left = 0
-        var right = list.size
-        while (left < right) {
-            val mid = (left + right) ushr 1
-            if (list[mid].position <= afterExclusive) left = mid + 1 else right = mid
-        }
-        return left
-    }
-
-    private fun upperBoundInclusive(
-        list: List<DispatchFactRow>,
-        fromIndex: Int,
-        upperInclusive: HistoryPosition,
-    ): Int {
-        var left = fromIndex
-        var right = list.size
-        while (left < right) {
-            val mid = (left + right) ushr 1
-            if (list[mid].position <= upperInclusive) left = mid + 1 else right = mid
-        }
-        return left
-    }
-
-    fun dispatchFactPage(
-        through: TimelineHead,
-        kinds: Set<DispatchFactKind>,
-        afterExclusive: HistoryPosition?,
-        throughPartIndex: Int,
-        limit: Int,
-        direction: CommitGroupPageDirection,
-    ): DispatchFactPage {
-        require(throughPartIndex >= 0) { "throughPartIndex must be non-negative: $throughPartIndex." }
-        require(limit >= 0) { "Limit $limit must be non-negative." }
-        if (kinds.isEmpty()) return DispatchFactPage(emptyList(), hasMore = false)
-        val upper = clampDispatchReadUpperBound(through, headIndex, afterExclusive, throughPartIndex)
-            ?: return DispatchFactPage(emptyList(), hasMore = false)
-
-        val maxStreams = kinds.size
-        val activeLists = ArrayList<List<DispatchFactRow>>(maxStreams)
-        val los = IntArray(maxStreams)
-        val his = IntArray(maxStreams)
-        var totalAvailable = 0L
-        for (kind in kinds) {
-            val list = dispatchFactIndex[kind.ordinal]
-            if (list.isEmpty()) continue
-            val lo = if (afterExclusive == null) 0 else lowerBoundAfter(list, afterExclusive)
-            if (lo >= list.size) continue
-            val hi = upperBoundInclusive(list, lo, upper)
-            if (lo >= hi) continue
-            val streamIndex = activeLists.size
-            activeLists.add(list)
-            los[streamIndex] = lo
-            his[streamIndex] = hi
-            totalAvailable += (hi - lo).toLong()
-        }
-
-        val activeCount = activeLists.size
-        if (activeCount == 0) return DispatchFactPage(emptyList(), hasMore = false)
-        if (limit == 0) return DispatchFactPage(emptyList(), hasMore = true)
-
-        if (activeCount == 1) {
-            val list = activeLists[0]
-            val lo = los[0]
-            val hi = his[0]
-            val available = hi - lo
-            val takeCount = minOf(available, limit)
-            val hasMore = limit != Int.MAX_VALUE && available > limit
-            val items = when (direction) {
-                CommitGroupPageDirection.First -> list.subList(lo, lo + takeCount).toList()
-                CommitGroupPageDirection.Last -> list.subList(hi - takeCount, hi).toList()
-            }
-            return DispatchFactPage(items, hasMore)
-        }
-
-        val targetCount = minOf(totalAvailable, limit.toLong()).toInt()
-        val hasMore = limit != Int.MAX_VALUE && totalAvailable > limit.toLong()
-        val result = ArrayList<DispatchFactRow>(targetCount)
-        when (direction) {
-            CommitGroupPageDirection.First -> {
-                val cursors = IntArray(activeCount) { los[it] }
-                while (result.size < targetCount) {
-                    var bestStream = -1
-                    var bestRow: DispatchFactRow? = null
-                    for (s in 0 until activeCount) {
-                        val cursor = cursors[s]
-                        if (cursor >= his[s]) continue
-                        val candidate = activeLists[s][cursor]
-                        if (bestRow == null || candidate.position < bestRow.position) {
-                            bestRow = candidate
-                            bestStream = s
-                        }
-                    }
-                    if (bestStream < 0) break
-                    result.add(checkNotNull(bestRow))
-                    cursors[bestStream]++
-                }
-            }
-            CommitGroupPageDirection.Last -> {
-                val cursors = IntArray(activeCount) { his[it] - 1 }
-                while (result.size < targetCount) {
-                    var bestStream = -1
-                    var bestRow: DispatchFactRow? = null
-                    for (s in 0 until activeCount) {
-                        val cursor = cursors[s]
-                        if (cursor < los[s]) continue
-                        val candidate = activeLists[s][cursor]
-                        if (bestRow == null || candidate.position > bestRow.position) {
-                            bestRow = candidate
-                            bestStream = s
-                        }
-                    }
-                    if (bestStream < 0) break
-                    result.add(checkNotNull(bestRow))
-                    cursors[bestStream]--
-                }
-                result.reverse()
-            }
-        }
-        return DispatchFactPage(result, hasMore)
-    }
+    // Private per-agent K slot; never serialized in history and never copied on fork.
+    val acpCursor = InMemoryAcpSessionCursor()
 
     val headIndex: Long get() = groups.lastOrNull()?.index ?: 0L
+    fun headPosition(): HistoryPosition? = groups.lastOrNull()?.records?.lastOrNull()?.position
+    fun lastStoppedClock(): TurnClock =
+        if (turnStatus == TurnStatus.Open) TurnClock((turn.value - 1L).coerceAtLeast(0L)) else turn
     fun head(): TimelineHead = TimelineHead(RevertClock(revertClock.value), headIndex)
     fun frontier(): MainTrackFrontier = MainTrackFrontier(RevertClock(revertClock.value), turn, mainIndex)
+    fun turnHandoffStatus(): TurnHandoffStatus = TurnHandoffStatus(
+        revertClock = RevertClock(revertClock.value),
+        turnClock = turn,
+        turnOpen = turnStatus != TurnStatus.Parked,
+        cancellingHandoffPending = cancellingHandoffPending,
+    )
+    fun pendingBoundary(): PendingBoundary {
+        val commit = latestPendingCommit()
+        val items = (commit?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+        return PendingBoundary(commit?.position, items)
+    }
+    fun currentBoundary(): ExecutionBoundary = ExecutionBoundary(
+        frontier = frontier(),
+        head = headPosition(),
+        status = turnStatus,
+        pending = pendingBoundary(),
+    )
+
+    fun groupAtExactIndex(commitIndex: Long): CommitGroup? {
+        val pos = positionAtOrAfter(commitIndex)
+        return if (pos in groups.indices && groups[pos].index == commitIndex) groups[pos] else null
+    }
+
+    private fun endExclusiveFor(throughIndex: Long): Int =
+        if (throughIndex <= 0L) 0 else if (throughIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(throughIndex + 1L)
+
+    fun headPositionAt(throughIndex: Long): HistoryPosition? {
+        val end = endExclusiveFor(throughIndex)
+        return if (end <= 0) null else groups[end - 1].records.lastOrNull()?.position
+    }
+
+    fun mainTrackIndexAt(throughIndex: Long): MainTrackCommitIndex {
+        val end = endExclusiveFor(throughIndex)
+        for (i in end - 1 downTo 0) {
+            if (groups[i].isMainTrack) return groups[i].index
+        }
+        return 0L
+    }
+
+    fun pendingBoundaryAt(throughIndex: Long): PendingBoundary {
+        val end = endExclusiveFor(throughIndex)
+        for (i in end - 1 downTo 0) {
+            val record = groups[i].records.lastOrNull { it.commit is Snapshot.PendingTools }
+            if (record != null) {
+                return PendingBoundary(record.position, (record.commit as Snapshot.PendingTools).items)
+            }
+        }
+        return PendingBoundary(null, emptyList())
+    }
 
     fun committedSourceEventIds(candidates: Set<String>): Set<String> {
         if (candidates.isEmpty()) return emptySet()
         val found = HashSet<String>()
         for (group in groups) {
             for (sourceId in group.sourceEventIdsByPart.values) {
+                if (sourceId in candidates) found += sourceId
+            }
+        }
+        return found
+    }
+
+    fun committedSourceEventIdsBefore(throughIndex: Long, candidates: Set<String>): Set<String> {
+        if (throughIndex <= 0L || candidates.isEmpty()) return emptySet()
+        val end = endExclusiveFor(throughIndex)
+        val found = HashSet<String>()
+        for (i in 0 until end) {
+            for (sourceId in groups[i].sourceEventIdsByPart.values) {
                 if (sourceId in candidates) found += sourceId
             }
         }
@@ -277,6 +332,17 @@ private class InMemoryTimeline(
         return null
     }
 
+    fun findSourceRowAtOrBefore(sourceEventId: String, through: HistoryPosition): IndexedAgentCommit? {
+        for (group in groups.asReversed()) {
+            if (group.index > through.commitIndex) continue
+            val part = group.sourceEventIdsByPart.entries.firstOrNull { (partIndex, value) ->
+                value == sourceEventId && HistoryPosition(group.index, partIndex) <= through
+            }?.key ?: continue
+            return group.records.single { it.partIndex == part }
+        }
+        return null
+    }
+
     fun materializeDrafts(drafts: List<PendingToolDraft>, now: Instant): Snapshot.PendingTools =
         Snapshot.PendingTools(
             drafts.map { draft ->
@@ -290,6 +356,37 @@ private class InMemoryTimeline(
     fun requireRevertClock(expected: RevertClock?) {
         val actual = RevertClock(revertClock.value)
         if (expected != null && expected != actual) throw RevertClockMismatchException(expected, actual)
+    }
+
+    fun requireBoundary(expected: ExecutionBoundary, requireOpen: Boolean = false) {
+        requireRevertClock(expected.frontier.revertClock)
+        val actual = currentBoundary()
+        val expectsOpen = requireOpen || expected.status == TurnStatus.Open
+        val stopped = expectsOpen &&
+            actual.frontier.turnClock == expected.frontier.turnClock &&
+            expected.frontier.turnClock.value > 0L &&
+            actual.status != TurnStatus.Open
+        if (actual.frontier.turnClock != expected.frontier.turnClock ||
+            actual.status != expected.status ||
+            (requireOpen && actual.status != TurnStatus.Open) ||
+            actual.frontier.mainTrackIndex != expected.frontier.mainTrackIndex
+        ) {
+            throw MainTrackFrontierMismatchException(
+                expected.frontier.turnClock,
+                expected.frontier.mainTrackIndex,
+                actual.frontier,
+                stopped = stopped,
+            )
+        }
+        if (actual.head != expected.head || actual.pending != expected.pending) {
+            throw MainTrackFrontierMismatchException(
+                expected.frontier.turnClock,
+                expected.frontier.mainTrackIndex,
+                actual.frontier,
+                expectedReplayThrough = (expected.head?.commitIndex ?: 0L).takeIf { actual.head != expected.head },
+                actualHeadIndex = (actual.head?.commitIndex ?: 0L).takeIf { actual.head != expected.head },
+            )
+        }
     }
 
     fun requireFrontier(
@@ -318,7 +415,7 @@ private class InMemoryTimeline(
             }
         }
         requireRevertClock(revertClock)
-        val stopped = expectedLeaseId != null && turnClock == turn && turnClock.value > 0 && lastStopped == turnClock
+        val stopped = expectedLeaseId != null && turnClock == turn && turnClock.value > 0L && turnStatus != TurnStatus.Open
         if (turnClock != turn || (mainTrackIndex != null && mainTrackIndex != mainIndex) || stopped) {
             throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier(), stopped = stopped)
         }
@@ -356,40 +453,8 @@ private class InMemoryTimeline(
     inline fun <reified T : AgentCommit> latestRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group -> group.records.lastOrNull { it.commit is T } }
 
-    fun latestActiveAcpContinuation(through: Long = headIndex): IndexedContinuation<Continuation.Acp>? {
-        val checkpoint = parts(through, setOf(CommitType.CompactionPoint), null, Int.MAX_VALUE, 1, true).singleOrNull()
-        val row = parts(through, setOf(CommitType.Continuation), checkpoint?.position, Int.MAX_VALUE, 1, true)
-            .singleOrNull() ?: return null
-        val cursor = row.activeContinuationAfter(checkpoint?.position) as? Continuation.Acp ?: return null
-        return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
-    }
-
-    fun resolveNonCompactionAcpOrigin(
-        active: IndexedContinuation<Continuation.Acp>,
-    ): IndexedContinuation<Continuation.Acp>? {
-        var candidate = active
-        while (true) {
-            val pos = positionAtOrAfter(candidate.commitIndex)
-            val hasCompactionInGroup = pos in groups.indices &&
-                groups[pos].index == candidate.commitIndex &&
-                CommitType.CompactionPoint in groups[pos].types
-            if (!hasCompactionInGroup) return candidate
-            if (candidate.commitIndex <= 1L) return null
-            val previous = latestActiveAcpContinuation(candidate.commitIndex - 1L) ?: return null
-            val prevCursor = previous.cursor
-            if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
-                prevCursor.clientConfigId != active.cursor.clientConfigId ||
-                prevCursor.cwd != active.cursor.cwd ||
-                prevCursor.waitingForAskIds != active.cursor.waitingForAskIds
-            ) {
-                return null
-            }
-            candidate = previous
-        }
-    }
-
     fun askUsersAt(throughIndex: Long): List<AskUserEntry> {
-        val end = if (throughIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(throughIndex + 1L)
+        val end = endExclusiveFor(throughIndex)
         for (i in end - 1 downTo 0) {
             val snapshot = groups[i].records.asReversed().firstNotNullOfOrNull { it.commit as? AskUserSnapshot }
             if (snapshot != null) return snapshot.entries
@@ -397,21 +462,46 @@ private class InMemoryTimeline(
         return emptyList()
     }
 
-    fun settleCurrentTurnLocked(turnClock: TurnClock, timestamp: Instant = Clock.System.now()): Boolean {
-        if (turnClock.value <= 0L || turn != turnClock || lastStopped == turn) return false
-        lastStopped = turn
-        val active = latestActiveAcpContinuation()
-        if (active != null && active.cursor.waitingForAskIds == emptySet<AskId>()) {
-            val origin = resolveNonCompactionAcpOrigin(active)
-            if (origin != null && origin.cursor.waitingForAskIds == emptySet<AskId>()) {
-                val baselineIds = askUsersAt(origin.commitIndex).mapTo(HashSet()) { it.askId }
-                val latestEntries = askUsersAt(Long.MAX_VALUE)
-                val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
-                if (filtered != null) {
-                    append(listOf(AskUserSnapshot(filtered)), timestamp)
-                }
+    fun askUsersAt(through: HistoryPosition): List<AskUserEntry> {
+        val end = endExclusiveFor(through.commitIndex)
+        for (i in end - 1 downTo 0) {
+            val snapshot = groups[i].records.asReversed().firstNotNullOfOrNull { record ->
+                if (record.position <= through) record.commit as? AskUserSnapshot else null
+            }
+            if (snapshot != null) return snapshot.entries
+        }
+        return emptyList()
+    }
+
+    fun readAcpQuestionsLocked(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+    ): AcpQuestionObligations {
+        val head = expected.head ?: return AcpQuestionObligations(null, emptySet(), emptySet())
+        return resolveAcpQuestionObligations(
+            owner = owner,
+            expected = expected,
+            cursor = cursor,
+            askEntries = askUsersAt(head),
+            hasSourceThroughHead = { key, bound -> findSourceRowAtOrBefore(key, bound) != null },
+        )
+    }
+
+    fun sealOpenTurnLocked(
+        turnClock: TurnClock,
+        target: TurnStatus,
+        timestamp: Instant = Clock.System.now(),
+    ): Boolean {
+        require(target != TurnStatus.Open) { "sealOpenTurnLocked target must not be Open." }
+        if (turnClock.value <= 0L || turn != turnClock || turnStatus != TurnStatus.Open) return false
+        if (acpCursor.current == null) {
+            val filtered = withdrawAllPendingAcpNativeAsks(askUsersAt(Long.MAX_VALUE))
+            if (filtered != null) {
+                append(listOf(AskUserSnapshot(filtered)), timestamp)
             }
         }
+        turnStatus = target
+        acpCursor.onTurnSealed()
         return true
     }
 
@@ -425,13 +515,40 @@ private class InMemoryTimeline(
     fun latestStateRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group ->
             group.records
-                .filterNot {
-                    it.commit is CompactionPoint.Repaired ||
-                        it.commit is CompactionPoint.Pruned ||
-                        it.commit is CompactionPoint.Handoff
-                }
+                .filterNot { it.commit is CompactionPoint }
                 .executionPositionInGroup { it.commit.commitType }
         }
+
+    fun findMatchingFailureReceiptLocked(
+        currentRevertClock: RevertClock,
+        turnClock: TurnClock,
+    ): IndexedAgentCommit? {
+        if (turnClock.value <= 0L) return null
+        val receiptId = turnFailureReceiptSourceEventId(currentRevertClock, turnClock)
+        val row = findSourceRow(receiptId) ?: return null
+        return row.takeIf { it.commit is Completed.Failure }
+    }
+
+    fun findProvenSuccessWonCommitIndexLocked(
+        currentRevertClock: RevertClock,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): MainTrackCommitIndex? {
+        val lowerBound = successLowerBoundFor(currentRevertClock) ?: return null
+        require(lowerBound >= 0L) {
+            "successLowerBound must be non-negative, got $lowerBound."
+        }
+        if (latestPending().isNotEmpty()) return null
+        val stateRecord = latestStateRecord() ?: return null
+        val isCompletedSuccess = when (stateRecord.commit.commitType) {
+            CommitType.CompletedSuccess,
+            CommitType.AssistantMessageFinal,
+            CommitType.CompactionPoint,
+            -> true
+            else -> false
+        }
+        if (!isCompletedSuccess) return null
+        return stateRecord.commitIndex.takeIf { it > lowerBound }
+    }
 
     private fun syncExecution(settings: KodexAgentSettings?) {
         if (settings != null) execution = settings.cwd to settings.runner.providerConfig
@@ -495,6 +612,21 @@ private class InMemoryTimeline(
         )
     }
 
+    fun resolveSourceEventIdsBefore(
+        throughIndex: Long,
+        commits: List<AgentCommit>,
+        explicitSourceEventIds: Map<Int, String>,
+    ): Map<Int, String> {
+        val candidates = collectBatchSourceEventIdCandidates(commits, explicitSourceEventIds, ::inferTerminalSource)
+        if (candidates.isEmpty()) return emptyMap()
+        return resolveBatchSourceEventIds(
+            commits = commits,
+            explicitSourceEventIds = explicitSourceEventIds,
+            committedSourceEventIds = committedSourceEventIdsBefore(throughIndex, candidates),
+            inferSource = ::inferTerminalSource,
+        )
+    }
+
     fun append(
         commits: List<AgentCommit>,
         timestamp: Instant,
@@ -502,13 +634,28 @@ private class InMemoryTimeline(
     ): CommitGroup {
         check(headIndex < Long.MAX_VALUE) { "Agent storage index is exhausted." }
         val persisted = validateCommitBatch(commits, ::latestPending)
+        return appendValidated(persisted, timestamp, explicitSourceEventIds)
+    }
+
+    fun appendValidated(
+        persisted: List<AgentCommit>,
+        timestamp: Instant,
+        explicitSourceEventIds: Map<Int, String> = emptyMap(),
+    ): CommitGroup {
+        check(headIndex < Long.MAX_VALUE) { "Agent storage index is exhausted." }
+        persisted.filterIsInstance<Snapshot.PendingTools>().singleOrNull()?.let { pendingSnapshot ->
+            validateTerminalPendingSnapshotTransition(
+                previous = ::latestPending,
+                next = pendingSnapshot.items,
+                commitTimestamp = timestamp,
+            )
+        }
         val resolvedSourceIds = resolveSourceEventIds(commits = persisted, explicitSourceEventIds = explicitSourceEventIds)
         val group = commitGroup(headIndex + 1, persisted, timestamp, resolvedSourceIds)
         groups.add(group)
-        indexGroupDispatchFacts(group)
         if (group.isMainTrack) mainIndex = group.index
-        syncExecution(commits.filterIsInstance<KodexAgentSettings>().singleOrNull())
-        commits.filterIsInstance<AskUserSnapshot>().singleOrNull()?.let { snapshot ->
+        syncExecution(persisted.filterIsInstance<KodexAgentSettings>().singleOrNull())
+        persisted.filterIsInstance<AskUserSnapshot>().singleOrNull()?.let { snapshot ->
             askClock = maxOf(askClock, snapshot.entries.maxOfOrNull { it.askId.value } ?: 0L)
         }
         tail.value = group.index
@@ -533,11 +680,7 @@ private class InMemoryTimeline(
         }?.items.orEmpty()
         val retainedState = retained.firstNotNullOfOrNull { group ->
             group.records
-                .filterNot {
-                    it.commit is CompactionPoint.Repaired ||
-                        it.commit is CompactionPoint.Pruned ||
-                        it.commit is CompactionPoint.Handoff
-                }
+                .filterNot { it.commit is CompactionPoint }
                 .executionPositionInGroup { it.commit.commitType }
                 ?.commit
         }
@@ -584,8 +727,6 @@ private class InMemoryTimeline(
         val commits = buildList<AgentCommit> {
             if (keptAsks !== retainedAsks) add(AskUserSnapshot(keptAsks))
             if (cursor is Continuation && cursor !is Continuation.Invalid) {
-                add(Continuation.Invalid("revert", (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex?.coerceAtMost(commitIndex)))
-            } else if (cursor is CompactionPoint && cursor.windowState?.acp != null) {
                 add(Continuation.Invalid("revert"))
             }
             if (retainedPending.isNotEmpty()) {
@@ -620,7 +761,7 @@ private class InMemoryTimeline(
             }
         }
         groups.subList(end, groups.size).clear()
-        truncateDispatchFactIndexAfter(commitIndex)
+        acpCursor.clearAll()
         mainIndex = lastMainIndex()
         syncExecution(latestSettings())
         if (commits.isNotEmpty()) {
@@ -636,9 +777,9 @@ public actual class InMemoryKodexAgentStorage private constructor(
     public actual override val agentId: AgentId?,
     private val requireAccess: () -> Unit,
     private val onUnstableChanged: (IndexedAgentCommit?) -> Unit,
-) : MutableObservableKodexAgentStorage {
-    public actual override val revertClockFlow: StateFlow<Long> = timeline.revertClock.asStateFlow()
-    public actual override val latestIndexFlow: StateFlow<Long> = timeline.tail.asStateFlow()
+) : MutableKodexAgentStorage {
+    public actual val revertClockFlow: StateFlow<Long> = timeline.revertClock.asStateFlow()
+    public actual val latestIndexFlow: StateFlow<Long> = timeline.tail.asStateFlow()
 
     public actual constructor(initialSettings: KodexAgentSettings, agentId: AgentId?) : this(
         InMemoryTimeline(agentId, mutableListOf(initialGroup(initialSettings))),
@@ -668,7 +809,188 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual override suspend fun currentHead(): TimelineHead = access { head() }
     public actual override suspend fun currentMainTrackFrontier(): MainTrackFrontier = access { frontier() }
-    public actual override suspend fun currentTurnStop(): TurnStopSnapshot = access { TurnStopSnapshot(turn, lastStopped) }
+    public actual override suspend fun currentTurnStop(): TurnStopSnapshot = access { TurnStopSnapshot(turn, lastStoppedClock()) }
+    public actual override suspend fun currentTurnHandoffStatus(): TurnHandoffStatus = access { turnHandoffStatus() }
+    public actual override suspend fun executionBoundary(): ExecutionBoundary = access { currentBoundary() }
+    public actual override suspend fun readAcpCursor(expected: ExecutionBoundary): AcpSessionCursor? = access {
+        requireBoundary(expected)
+        acpCursor.current
+    }
+    public actual override suspend fun readAcpQuestions(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+    ): AcpQuestionObligations = access {
+        requireBoundary(expected)
+        readAcpQuestionsLocked(expected, cursor)
+    }
+    public actual override suspend fun takeAcpCursorIfAt(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+        expectedLeaseId: String,
+        preReclaim: ManualCompactionPreReclaimSource?,
+    ): Unit {
+        require(expected.status == TurnStatus.Open) { "takeAcpCursorIfAt requires an Open ExecutionBoundary." }
+        require(expectedLeaseId.isNotBlank()) { "expectedLeaseId must not be blank." }
+        access {
+            requireBoundary(expected, requireOpen = true)
+            val obligations = readAcpQuestionsLocked(expected, cursor)
+            acpCursor.requireTakeable(cursor, expected, frontier(), obligations)
+            if (preReclaim != null) {
+                val orderedPreReclaimIds = manualCompactionPreReclaimSourceIds(preReclaim.commandId).values
+                val committedPreReclaim = committedSourceEventIds(orderedPreReclaimIds.toSet())
+                val existingConflict = preReclaim.sourceEventId.takeIf { it in committedPreReclaim }
+                    ?: orderedPreReclaimIds.firstOrNull { it in committedPreReclaim }
+                if (existingConflict != null) throw DuplicateSourceEventException(existingConflict)
+                val preCommits = listOf(Continuation.Invalid(CompactionDetachInvalidationReason))
+                val preSources = manualCompactionPreReclaimSourceMap(preCommits, preReclaim)
+                append(preCommits, Clock.System.now(), explicitSourceEventIds = preSources)
+            }
+            acpCursor.clearOnTake()
+        }
+    }
+    public actual override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+        require(write.pendingDrafts == null || write.commits.none { it is Snapshot.PendingTools }) {
+            "pendingDrafts cannot be combined with an explicit Snapshot.PendingTools."
+        }
+        return access {
+            requireBoundary(write.expected, requireOpen = true)
+            val acpChange = write.acp
+            if (acpChange != null) {
+                acpCursor.requireMatches(acpChange.expected, write.expected, frontier())
+            }
+            val timestamp = Clock.System.now()
+            val effectiveCommits = write.pendingDrafts?.let { drafts ->
+                write.commits + materializeDrafts(drafts, timestamp)
+            } ?: write.commits
+            val withAskEffects = if (acpChange != null && acpChange.questions != AcpNativeAskBatchEffect.None) {
+                applyAcpNativeAskBatchEffect(effectiveCommits, acpChange.questions, askUsers())
+            } else {
+                effectiveCommits
+            }
+            val persisted = validateCommitBatch(withAskEffects, ::latestPending)
+            check(headIndex < Long.MAX_VALUE) { "Agent storage index is exhausted." }
+            if (acpChange != null) {
+                acpCursor.validateReplacement(acpChange.replacement, HistoryPosition(headIndex + 1L, persisted.lastIndex))
+            }
+            val group = appendValidatedNotifying(persisted, timestamp, explicitSourceEventIds = write.sourceEventIds)
+            if (acpChange != null) {
+                acpCursor.applyChange(acpChange)
+            }
+            group.index
+        }
+    }
+    public actual override suspend fun reconcileExecution(write: ExecutionWrite): ExecutionWriteResult {
+        require(write.pendingDrafts == null || write.commits.none { it is Snapshot.PendingTools }) {
+            "pendingDrafts cannot be combined with an explicit Snapshot.PendingTools."
+        }
+        return access {
+            val expected = write.expected
+            val actual = currentBoundary()
+            if (actual.frontier.revertClock != expected.frontier.revertClock) {
+                return@access ExecutionWriteResult.Unknown
+            }
+            if (actual.head == expected.head) {
+                return@access if (actual.frontier.mainTrackIndex == expected.frontier.mainTrackIndex &&
+                    actual.pending == expected.pending
+                ) {
+                    ExecutionWriteResult.NotWritten
+                } else {
+                    ExecutionWriteResult.Unknown
+                }
+            }
+            if (actual.frontier.turnClock != expected.frontier.turnClock) {
+                return@access ExecutionWriteResult.Unknown
+            }
+            val expectedHeadIndex = expected.head?.commitIndex ?: 0L
+            if (headIndex <= expectedHeadIndex) {
+                return@access ExecutionWriteResult.Unknown
+            }
+            if (headPositionAt(expectedHeadIndex) != expected.head ||
+                mainTrackIndexAt(expectedHeadIndex) != expected.frontier.mainTrackIndex ||
+                pendingBoundaryAt(expectedHeadIndex) != expected.pending
+            ) {
+                return@access ExecutionWriteResult.Unknown
+            }
+            val candidateIndex = expectedHeadIndex + 1L
+            val candidateGroup = groupAtExactIndex(candidateIndex)
+                ?: return@access ExecutionWriteResult.Unknown
+            val candidateTimestamp = candidateGroup.records.first().createdAt
+            val baseCommits = write.pendingDrafts?.let { drafts ->
+                write.commits + materializeDrafts(drafts, candidateTimestamp)
+            } ?: write.commits
+            val acpChange = write.acp
+            val withAskEffects = if (acpChange != null && acpChange.questions != AcpNativeAskBatchEffect.None) {
+                applyAcpNativeAskBatchEffect(baseCommits, acpChange.questions, askUsersAt(expectedHeadIndex))
+            } else {
+                baseCommits
+            }
+            val expectedPersisted = try {
+                validateCommitBatch(withAskEffects) { expected.pending.items }
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            val expectedSources = expectedPersisted?.let {
+                try {
+                    resolveSourceEventIdsBefore(expectedHeadIndex, it, write.sourceEventIds)
+                } catch (_: DuplicateSourceEventException) {
+                    null
+                }
+            }
+            val groupMatches = expectedPersisted != null &&
+                expectedSources != null &&
+                candidateGroup.records.size == expectedPersisted.size &&
+                candidateGroup.sourceEventIdsByPart == expectedSources &&
+                expectedPersisted.indices.all { partIndex ->
+                    val record = candidateGroup.records[partIndex]
+                    record.partIndex == partIndex &&
+                        record.commit == normalizeCommitForStorage(expectedPersisted[partIndex])
+                }
+            if (groupMatches) {
+                if (acpChange == null) {
+                    return@access ExecutionWriteResult.Written(candidateIndex)
+                }
+                val candidateHead = candidateGroup.records.last().position
+                if (actual.head == candidateHead || actual.frontier.mainTrackIndex == mainTrackIndexAt(candidateIndex)) {
+                    return@access if (acpCursor.current == acpChange.replacement) {
+                        ExecutionWriteResult.Written(candidateIndex)
+                    } else {
+                        ExecutionWriteResult.Unknown
+                    }
+                }
+                return@access if (write.sourceEventIds.isNotEmpty()) {
+                    ExecutionWriteResult.Written(candidateIndex)
+                } else {
+                    ExecutionWriteResult.Unknown
+                }
+            }
+            if (write.sourceEventIds.isNotEmpty() &&
+                committedSourceEventIds(write.sourceEventIds.values.toSet()).isNotEmpty()
+            ) {
+                return@access ExecutionWriteResult.Unknown
+            }
+            ExecutionWriteResult.NotWritten
+        }
+    }
+    public actual override suspend fun sealTurnIfAt(
+        expected: ExecutionBoundary,
+        target: TurnStatus,
+    ): Boolean {
+        require(target != TurnStatus.Open) { "sealTurnIfAt target must be Parked or Interrupted." }
+        return access {
+            if (currentBoundary() != expected || cancellingHandoffPending) return@access false
+            when (expected.status) {
+                TurnStatus.Open -> sealOpenTurnLocked(expected.frontier.turnClock, target)
+                TurnStatus.Interrupted -> if (target == TurnStatus.Parked) {
+                    turnStatus = TurnStatus.Parked
+                    acpCursor.onTurnSealed()
+                    true
+                } else {
+                    false
+                }
+                TurnStatus.Parked -> false
+            }
+        }
+    }
     public actual override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit? = access {
         requireRevertClock(through.revertClock)
         findSourceRow(sourceEventId, through.headIndex)
@@ -703,58 +1025,48 @@ public actual class InMemoryKodexAgentStorage private constructor(
         if (expectedTurnClock != null && expectedTurnClock != turn) {
             throw MainTrackFrontierMismatchException(expectedTurnClock, null, frontier())
         }
+        check(!cancellingHandoffPending) {
+            "Cancelling handoff is still pending for turn ${turn.value}."
+        }
         check(turn.value < Long.MAX_VALUE) { "GENERATION_EXHAUSTED: Agent storage turn clock is exhausted." }
         verifyLease?.invoke()
-        settleCurrentTurnLocked(turn)
-        lastStopped = turn
+        if (turnStatus == TurnStatus.Open) {
+            sealOpenTurnLocked(turn, TurnStatus.Parked)
+        }
         turn = TurnClock(turn.value + 1L)
+        turnStatus = TurnStatus.Open
         head() to frontier()
     }
 
     public actual override suspend fun stopTurn(turnClock: TurnClock): Boolean = access {
-        settleCurrentTurnLocked(turnClock)
+        sealOpenTurnLocked(turnClock, TurnStatus.Parked)
     }
 
-    public actual override suspend fun readBackAcpDispatch(
-        before: MainTrackFrontier,
-        expectedCursor: Continuation.Acp,
-        verifyLease: () -> Unit,
-    ): AcpDispatchReadback {
-        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
-        return access {
-            requireRevertClock(before.revertClock)
-            val now = frontier()
-            val turnOpen = turn.value > 0L && lastStopped != turn
-            val stopped = turn == before.turnClock && before.turnClock.value > 0L && lastStopped == turn
-            if (turn != before.turnClock || !turnOpen) {
-                throw MainTrackFrontierMismatchException(
-                    before.turnClock,
-                    before.mainTrackIndex,
-                    now,
-                    stopped = stopped,
-                )
-            }
-            verifyLease()
-            if (
-                now.mainTrackIndex <= before.mainTrackIndex ||
-                expectedCursor.waitingForAskIds != emptySet<AskId>() ||
-                expectedCursor.lastDispatchedCommitIndex == null
-            ) {
-                return@access AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, emptyList())
-            }
-            val parts = ArrayList<IndexedAgentCommit>(2)
-            for (pos in positionsIn((before.mainTrackIndex + 1L)..now.mainTrackIndex)) {
-                for (record in groups[pos].records) {
-                    if (record.commit.commitType in CommitType.DisplayStreamInvalidatingTypes) {
-                        parts.add(record)
-                        if (parts.size == 2) {
-                            return@access AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
-                        }
-                    }
-                }
-            }
-            AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
+    public actual suspend fun preSealTurnStop(
+        turnClock: TurnClock,
+        isCancelling: Boolean,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): TurnHandoffStatus = access {
+        if (turnClock.value <= 0L || turn != turnClock) {
+            return@access turnHandoffStatus()
         }
+        val lockedRevertClock = RevertClock(revertClock.value)
+        val hasReceipt = findMatchingFailureReceiptLocked(lockedRevertClock, turnClock) != null
+        val hasSuccessWon = if (isCancelling && !hasReceipt && !cancellingHandoffPending) {
+            findProvenSuccessWonCommitIndexLocked(lockedRevertClock, successLowerBoundFor) != null
+        } else {
+            false
+        }
+        if (turnStatus == TurnStatus.Open) {
+            sealOpenTurnLocked(turnClock, TurnStatus.Parked)
+        } else if (turnStatus == TurnStatus.Interrupted) {
+            turnStatus = TurnStatus.Parked
+            acpCursor.onTurnSealed()
+        }
+        if (!cancellingHandoffPending && isCancelling && !hasReceipt && !hasSuccessWon) {
+            cancellingHandoffPending = true
+        }
+        turnHandoffStatus()
     }
 
     public actual suspend fun getWorkspace(): AgentCwd = getExecutionBinding().first
@@ -797,18 +1109,6 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): List<IndexedAgentCommit> = access {
         requireRevertClock(through.revertClock)
         parts(through.headIndex, types, afterExclusive, throughPartIndex, limit, direction == CommitGroupPageDirection.Last)
-    }
-
-    public actual override suspend fun readDispatchFactPage(
-        through: TimelineHead,
-        kinds: Set<DispatchFactKind>,
-        afterExclusive: HistoryPosition?,
-        throughPartIndex: Int,
-        limit: Int,
-        direction: CommitGroupPageDirection,
-    ): DispatchFactPage = access {
-        requireRevertClock(through.revertClock)
-        dispatchFactPage(through, kinds, afterExclusive, throughPartIndex, limit, direction)
     }
 
     public actual override suspend fun readCommitGroupPage(
@@ -982,19 +1282,22 @@ public actual class InMemoryKodexAgentStorage private constructor(
         (if (newest) matchingGroups.asReversed() else matchingGroups).flatten()
     }
 
-    private fun InMemoryTimeline.applyAcpAskEffects(commits: List<AgentCommit>): List<AgentCommit> {
-        if (!commits.mayAffectAcpNativeAsks()) return commits
-        val effect = classifyAcpNativeAskBatchEffect(latestActiveAcpContinuation()?.cursor, commits)
-        return if (effect == AcpNativeAskBatchEffect.None) commits
-        else applyAcpNativeAskBatchEffect(commits, effect, askUsers())
-    }
-
     private fun InMemoryTimeline.appendGroupNotifying(
         commits: List<AgentCommit>,
         timestamp: Instant,
         explicitSourceEventIds: Map<Int, String> = emptyMap(),
     ): CommitGroup {
         val group = append(commits, timestamp, explicitSourceEventIds)
+        group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.let(onUnstableChanged)
+        return group
+    }
+
+    private fun InMemoryTimeline.appendValidatedNotifying(
+        persisted: List<AgentCommit>,
+        timestamp: Instant,
+        explicitSourceEventIds: Map<Int, String> = emptyMap(),
+    ): CommitGroup {
+        val group = appendValidated(persisted, timestamp, explicitSourceEventIds)
         group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.let(onUnstableChanged)
         return group
     }
@@ -1045,8 +1348,10 @@ public actual class InMemoryKodexAgentStorage private constructor(
         } else {
             commits
         }
-        val finalCommits = applyAcpAskEffects(effectiveCommits)
-        appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+        val legacyAcp = resolveLegacyAcpBatchEffects(acpCursor.current, effectiveCommits, askUsers())
+        val index = appendNotifying(legacyAcp.commits, timestamp, explicitSourceEventIds = sourceEventIds)
+        if (legacyAcp.clearCursor) acpCursor.clearAll()
+        index
     }
 
     public actual override suspend fun commitManualCompactionIfAt(
@@ -1064,6 +1369,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedLeaseId: String?,
         sourceEventIds: Map<Int, String>,
         pendingFence: ManualCompactionPendingFence?,
+        acp: AcpCursorChange?,
     ): ManualCompactionCommitResult {
         val owner = requireNotNull(agentId) {
             "Manual compaction receipt requires a non-null agentId."
@@ -1117,7 +1423,22 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 selectsRetention = commits.selectsRetention,
                 expectedPending = pendingFence?.expected,
             )
-            if (commits.isEmpty()) {
+            val effectiveCommits = if (acp != null && acp.questions != AcpNativeAskBatchEffect.None) {
+                applyAcpNativeAskBatchEffect(commits, acp.questions, askUsers())
+            } else {
+                commits
+            }
+            if (acp != null) {
+                acpCursor.requireMatches(acp.expected, currentBoundary(), frontier())
+            }
+            if (effectiveCommits.isEmpty()) {
+                if (acp != null) {
+                    val curHead = currentBoundary().head
+                    acp.replacement?.let {
+                        require(curHead != null && it.through <= curHead) { "ACP cursor replacement exceeds current head." }
+                    }
+                    acpCursor.applyChange(acp)
+                }
                 val unchanged = outcome as ManualCompactionWriteOutcome.Unchanged
                 val receipt = ManualCompactionReceipt(
                     agentId = owner,
@@ -1132,8 +1453,20 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 manualCompactionReceipts[owner to commandId] = receipt
                 return@access ManualCompactionCommitResult(receipt = receipt, commitIndex = null, replayed = false)
             }
-            val finalCommits = applyAcpAskEffects(commits)
-            val index = appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+            val index = if (acp != null) {
+                val idx = appendNotifying(effectiveCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+                val maxHead = HistoryPosition(idx, effectiveCommits.lastIndex)
+                acp.replacement?.let {
+                    require(it.through <= maxHead) { "ACP cursor replacement exceeds written head." }
+                }
+                acpCursor.applyChange(acp)
+                idx
+            } else {
+                val legacyAcp = resolveLegacyAcpBatchEffects(acpCursor.current, effectiveCommits, askUsers())
+                val idx = appendNotifying(legacyAcp.commits, timestamp, explicitSourceEventIds = sourceEventIds)
+                if (legacyAcp.clearCursor) acpCursor.clearAll()
+                idx
+            }
             val receiptOutcome = when (outcome) {
                 ManualCompactionWriteOutcome.Compacted -> ManualCompactionOutcome.Compacted(index)
                 is ManualCompactionWriteOutcome.Unchanged -> ManualCompactionOutcome.Unchanged(outcome.reason)
@@ -1160,8 +1493,12 @@ public actual class InMemoryKodexAgentStorage private constructor(
         batch: FailureBatchInput,
         timestamp: Instant,
         expectedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): FailureBatchReceipt = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
+        verifyLease?.invoke()
+        val matchesCanonicalReceipt = turnClock.value > 0L &&
+            batch.primarySourceEventId == turnFailureReceiptSourceEventId(revertClock, turnClock)
         val committed = committedSourceEventIds(batch.sourceEventIds.values.toSet())
         when (val plan = prepareFailureBatch(batch, committed)) {
             is FailureBatchPlan.AlreadyCommitted -> {
@@ -1172,27 +1509,82 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 if (existing == null || existing.commit !is Completed.Failure) {
                     throw DuplicateSourceEventException(plan.primarySourceEventId)
                 }
+                if (matchesCanonicalReceipt) {
+                    cancellingHandoffPending = false
+                }
                 FailureBatchReceipt.AlreadyCommitted(
                     commitIndex = existing.commitIndex,
                     ackableSourceEventIds = plan.ackableSourceEventIds,
+                    cancellingHandoffCleared = matchesCanonicalReceipt && !cancellingHandoffPending,
                 )
             }
             is FailureBatchPlan.Write -> {
                 if (mainTrackIndex != mainIndex) {
                     throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier())
                 }
-                val finalCommits = applyAcpAskEffects(plan.commits)
-                val group = appendGroupNotifying(
-                    commits = finalCommits,
+                val legacyAcp = resolveLegacyAcpBatchEffects(acpCursor.current, plan.commits, askUsers())
+                val group = append(
+                    commits = legacyAcp.commits,
                     timestamp = timestamp,
                     explicitSourceEventIds = plan.sourceEventIds,
                 )
+                if (legacyAcp.clearCursor) acpCursor.clearAll()
+                if (matchesCanonicalReceipt) {
+                    cancellingHandoffPending = false
+                }
+                group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.let(onUnstableChanged)
                 FailureBatchReceipt.Written(
                     commitIndex = group.index,
                     commits = group.records.map { it.commit },
                     ackableSourceEventIds = plan.ackableSourceEventIds,
+                    cancellingHandoffCleared = matchesCanonicalReceipt && !cancellingHandoffPending,
                 )
             }
+        }
+    }
+
+    public actual override suspend fun settleCancellingHandoffByEvidence(
+        turnClock: TurnClock,
+        verifyLease: () -> Unit,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): CancellingHandoffSettlementReceipt.NonWrite {
+        require(turnClock.value > 0L) {
+            "Cancelling handoff settlement requires a positive turnClock, got ${turnClock.value}."
+        }
+        return access {
+            val lockedRevertClock = RevertClock(revertClock.value)
+            val lockedTurnClock = turn
+            if (lockedTurnClock != turnClock) {
+                return@access CancellingHandoffSettlementReceipt.Unconfirmed(
+                    actualRevertClock = lockedRevertClock,
+                    actualTurnClock = lockedTurnClock,
+                    cancellingHandoffPending = cancellingHandoffPending,
+                )
+            }
+            verifyLease()
+            val failureReceiptRow = findMatchingFailureReceiptLocked(lockedRevertClock, turnClock)
+            if (failureReceiptRow != null) {
+                cancellingHandoffPending = false
+                return@access CancellingHandoffSettlementReceipt.AlreadySettled(
+                    revertClock = lockedRevertClock,
+                    turnClock = turnClock,
+                    commitIndex = failureReceiptRow.commitIndex,
+                )
+            }
+            val successCommitIndex = findProvenSuccessWonCommitIndexLocked(lockedRevertClock, successLowerBoundFor)
+            if (successCommitIndex != null) {
+                cancellingHandoffPending = false
+                return@access CancellingHandoffSettlementReceipt.SuccessWon(
+                    revertClock = lockedRevertClock,
+                    turnClock = turnClock,
+                    successCommitIndex = successCommitIndex,
+                )
+            }
+            CancellingHandoffSettlementReceipt.Unconfirmed(
+                actualRevertClock = lockedRevertClock,
+                actualTurnClock = lockedTurnClock,
+                cancellingHandoffPending = cancellingHandoffPending,
+            )
         }
     }
 
@@ -1236,7 +1628,10 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedLeaseId: String?,
     ): Long = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
-        val updated = editPending(oldPending) { set(it, newPending) }
+        val updated = editPending(oldPending) { position ->
+            validateTerminalPendingReplacement(this[position], newPending, timestamp)
+            set(position, newPending)
+        }
         appendNotifying(listOf(Snapshot.PendingTools(updated)), timestamp)
     }
 
@@ -1249,7 +1644,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): Long? {
         if (pendingSnapshotIndex <= 0L) return null
         return access {
-            if (turn.value > 0L && lastStopped != turn) return@access null
+            if (turnStatus != TurnStatus.Parked || cancellingHandoffPending) return@access null
             try {
                 requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
             } catch (_: RevertClockMismatchException) {
@@ -1364,12 +1759,12 @@ public actual class InMemoryKodexAgentStorage private constructor(
             mainTrackIndex = null,
             expectedLeaseId = null,
         )
-        if (turn.value <= 0L || lastStopped == turn) {
+        if (turnStatus != TurnStatus.Open) {
             throw MainTrackFrontierMismatchException(
                 fence.turnClock,
                 expectedMainTrackIndex = null,
                 actual = frontier(),
-                stopped = turn.value > 0L && lastStopped == turn,
+                stopped = turn.value > 0L && turnStatus != TurnStatus.Open,
             )
         }
     }
@@ -1419,54 +1814,36 @@ public actual class InMemoryKodexAgentStorage private constructor(
         require(source.externalSessionId == acpDispatchFence.externalSessionId) {
             "ACP native ask source externalSessionId '${source.externalSessionId}' does not match dispatch fence '${acpDispatchFence.externalSessionId}'."
         }
+        require(deliveryMode == AskUserDeliveryMode.SteerTurn) {
+            "ACP native ask requires SteerTurn delivery mode."
+        }
         return access {
             requireRevertClock(expectedRevertClock)
             requireOpenAcpDispatchFence(acpDispatchFence)
-            val active = latestActiveAcpContinuation()
-            val origin = active?.let(::resolveNonCompactionAcpOrigin)
-            if (active == null ||
-                origin == null ||
-                active.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
-                active.cursor.waitingForAskIds != emptySet<AskId>() ||
-                origin.commitIndex != acpDispatchFence.cursorCommitIndex ||
-                origin.partIndex != acpDispatchFence.cursorPartIndex ||
-                origin.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
-                origin.cursor.waitingForAskIds != emptySet<AskId>()
-            ) {
-                throw AcpNativeAskFenceMismatchException(
-                    "ACP dispatch cursor (${acpDispatchFence.cursorCommitIndex}, ${acpDispatchFence.cursorPartIndex}, '${acpDispatchFence.externalSessionId}') is no longer active.",
-                )
+            acpCursor.requireCanCreateNativeAsk(acpDispatchFence)
+            insertAskUserLocked(questions, timestamp, deliveryMode, source).also {
+                acpCursor.bindActiveAskFence(acpDispatchFence)
             }
-            insertAskUserLocked(questions, timestamp, deliveryMode, source)
         }
     }
 
-    public actual override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+    public actual override suspend fun withdrawPendingAcpNativeAsksIfOwned(
         fence: AcpNativeAskDispatchFence,
         timestamp: Instant,
-    ): AcpNativeAskCleanupOutcome = access {
+    ): Boolean = access {
         requireOpenAcpDispatchFence(fence)
-        val active = latestActiveAcpContinuation()
-        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
-            return@access AcpNativeAskCleanupOutcome.CursorInvalidated
+        if (!acpCursor.canWithdrawNativeAsks(fence)) {
+            return@access false
         }
-        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
-            return@access AcpNativeAskCleanupOutcome.HandoverRetained
-        }
-        val origin = resolveNonCompactionAcpOrigin(active)
-            ?: return@access AcpNativeAskCleanupOutcome.CursorInvalidated
-        if (origin.commitIndex != fence.cursorCommitIndex ||
-            origin.partIndex != fence.cursorPartIndex ||
-            origin.cursor.waitingForAskIds != emptySet<AskId>()
-        ) {
-            return@access AcpNativeAskCleanupOutcome.CursorInvalidated
-        }
-        val baselineIds = askUsersAt(fence.cursorCommitIndex).mapTo(HashSet()) { it.askId }
         val latestEntries = askUsers()
-        val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId, baselineIds)
-            ?: return@access AcpNativeAskCleanupOutcome.NoDiff
+        val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId)
+        if (filtered == null) {
+            acpCursor.clearActiveAskFenceIfMatches(fence)
+            return@access false
+        }
         append(listOf(AskUserSnapshot(filtered)), timestamp)
-        AcpNativeAskCleanupOutcome.Withdrawn
+        acpCursor.clearActiveAskFenceIfMatches(fence)
+        true
     }
 
     public actual override suspend fun answerAskUser(

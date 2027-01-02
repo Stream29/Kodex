@@ -96,9 +96,14 @@ val stableCleanEventProjectionTest by testSuite {
 
     test("context compaction is a provider-facing index event") {
         val compaction = ResponseItem.Compaction(encryptedContent = "compact")
-        val contextCompaction: IndexCommit = CompactionPoint.Native(
-            id = compaction.id,
-            encryptedContent = compaction.encryptedContent,
+        val contextCompaction: IndexCommit = CompactionPoint(
+            retainedItems = emptyList(),
+            artifact = CompactionPoint.Native(
+                id = compaction.id,
+                encryptedContent = compaction.encryptedContent,
+            ),
+            active = emptyList(),
+            windowState = CompactionWindowState(v = 1),
         )
 
         assertEquals(listOf(compaction), contextCompaction.toResponseHistoryItems())

@@ -42,9 +42,13 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readU
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameAgent as renameAgentInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
-import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.RootIndexFacts
+import io.github.stream29.kodex.app.sessioncatalog.contract.owner
+import io.github.stream29.kodex.app.sessioncatalog.contract.toIndexFacts
+import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.AgentScope
 import io.github.stream29.kodex.identity.currentUser
@@ -58,7 +62,7 @@ import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
-import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestamps
+import io.github.stream29.kodex.agentstorage.postgres.touchAgentTimestampsV34InTx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
@@ -71,6 +75,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresTransactionIsolation
+import io.github.stream29.kodex.agentstorage.postgres.qualifiedPhysicalAgentCommits
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.agentSnapshotStorage
@@ -90,6 +96,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
@@ -111,16 +118,19 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
+import java.time.ZoneOffset
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlin.time.toJavaInstant
 
 private val RepositoryLogger = KotlinLogging.logger {}
 
@@ -151,7 +161,8 @@ public class PostgresKodexSessionRepository internal constructor(
     private val publishCatalogOnDelete: Boolean,
 ) : KodexSessionRepository, CoroutineCloseable, CoroutineScope by scope {
     private val historyInvalidations = Channel<Unit>(Channel.CONFLATED)
-    private val enqueueHead = scope.postgresHeadPublisher(turnStore::publishHead)
+    private val pendingHeads = ConcurrentHashMap<AgentId, TimelineHead>()
+    private val activeHeadPublishers = ConcurrentHashMap.newKeySet<AgentId>()
     private val projections = PostgresSessionProjections(
         database = database,
         dispatcher = dispatcher,
@@ -168,6 +179,52 @@ public class PostgresKodexSessionRepository internal constructor(
     init {
         scope.launch {
             for (ignored in historyInvalidations) tryPublishCatalogChange()
+        }
+    }
+
+    private suspend fun publishCommittedHead(agentId: AgentId, head: TimelineHead) {
+        try {
+            turnStore.publishHead(agentId, head)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            RepositoryLogger.warn(failure) { "Could not publish committed head $head for Agent $agentId." }
+        }
+    }
+
+    /**
+     * On-demand coalescing post-commit head dispatch for non-suspend storage callbacks (no idle
+     * background worker or network I/O under `PostgresAgentStorage.publishMutex`).
+     */
+    private fun notifyCommittedHead(agentId: AgentId, head: TimelineHead) {
+        pendingHeads.compute(agentId) { _, old ->
+            if (old == null || head.revertClock.value > old.revertClock.value ||
+                (head.revertClock == old.revertClock && head.headIndex > old.headIndex)
+            ) head else old
+        }
+        if (!activeHeadPublishers.add(agentId)) return
+        val started = runCatching {
+            launch(Dispatchers.Default) {
+                try {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val next = pendingHeads[agentId] ?: break
+                        publishCommittedHead(agentId, next)
+                        if (pendingHeads.remove(agentId, next)) break
+                    }
+                } finally {
+                    activeHeadPublishers.remove(agentId)
+                    if (!isActive) {
+                        pendingHeads.remove(agentId)
+                    } else if (pendingHeads.containsKey(agentId)) {
+                        pendingHeads[agentId]?.let { remaining -> notifyCommittedHead(agentId, remaining) }
+                    }
+                }
+            }
+        }
+        if (started.isFailure) {
+            activeHeadPublishers.remove(agentId)
+            pendingHeads.remove(agentId)
         }
     }
 
@@ -191,7 +248,10 @@ public class PostgresKodexSessionRepository internal constructor(
             awaitCancellation()
         } finally {
             val result = runCatching {
-                withContext(NonCancellable) { projections.markClosedLocked() }
+                withContext(NonCancellable) {
+                    pendingHeads.clear()
+                    projections.markClosedLocked()
+                }
             }
             cleanupResult.complete(result)
             result.getOrThrow()
@@ -202,6 +262,17 @@ public class PostgresKodexSessionRepository internal constructor(
         database.suspendTransactionRetryingDrift(dispatcher) {
             requireOpen()
             block()
+        }
+
+    private suspend fun <T> dbProjectionWriteTransaction(block: JdbcTransaction.() -> T): T =
+        database.suspendTransactionRetryingDrift(
+            dispatcher = dispatcher,
+            isolationSql = PostgresTransactionIsolation.ReadCommitted.sqlClause,
+        ) {
+            requireOpen()
+            withProjectionChanges {
+                block()
+            }
         }
 
     private fun requireOpen() {
@@ -233,8 +304,10 @@ public class PostgresKodexSessionRepository internal constructor(
         val original = originalAgentCaller()
         val principal = userContextElement(currentUser()) + originalAgentCallerElement(original)
         val caller = currentCoroutineContext()[Job]
-        return database.suspendTransaction(dispatcher) {
-            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        return database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
             requireOpen()
             if (reviewAgentTarget(agentId, AgentAction.History) !is AgentAccessDecision.Allowed) {
                 return@suspendTransaction null
@@ -293,7 +366,7 @@ public class PostgresKodexSessionRepository internal constructor(
             dispatcher = dispatcher,
             requireAccess = requireAccess,
             onHistoryChanged = { head, _ ->
-                enqueueHead(record.agentId, head)
+                notifyCommittedHead(record.agentId, head)
                 if (record.parentAgentId != null) historyInvalidations.trySend(Unit)
             },
             onSessionGroupsChanged = { historyInvalidations.trySend(Unit) },
@@ -324,6 +397,11 @@ public class PostgresKodexSessionRepository internal constructor(
         val revertClock: Long,
         val initialPayload: String?,
         val notAfterMs: Long?,
+    )
+
+    private data class CommittedInteractiveAdmission(
+        val result: InteractiveControlAdmissionResult,
+        val projectionHints: ProjectionCommitHintTargets?,
     )
 
     private suspend fun readAdmissionTarget(
@@ -424,7 +502,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
         val rootRowLocked = target.isRoot && interactive
         currentCoroutineContext()[AgentCallerVerifier]?.verify?.invoke()
-        val result = withContext(dispatcher) {
+        val committed = withContext(dispatcher) {
             requireOpen()
             database.withCancelableConnection(
                 dispatcher = dispatcher,
@@ -459,14 +537,32 @@ public class PostgresKodexSessionRepository internal constructor(
                                 admit()
                             }
                         }
-                        val unarchived = interactive && target.isRoot && admission == ControlAdmission.Accepted && currentRevertClock &&
-                            jdbc.unarchiveAgentIfArchived(agentId)
+                        val unarchivedHints = if (
+                            interactive && target.isRoot && rootRowLocked &&
+                            admission == ControlAdmission.Accepted && currentRevertClock
+                        ) {
+                            jdbc.unarchiveLockedRootWithProjection(agentId, expectedRevertClock = revertClock)
+                        } else {
+                            null
+                        }
                         jdbc.commit()
-                        InteractiveControlAdmissionResult(admission = admission, unarchivedSession = unarchived)
+                        CommittedInteractiveAdmission(
+                            result = InteractiveControlAdmissionResult(
+                                admission = admission,
+                                unarchivedSession = unarchivedHints != null,
+                            ),
+                            projectionHints = unarchivedHints,
+                        )
                     }
                 },
-            )
+            )?.also { outcome ->
+                val hints = outcome.projectionHints
+                if (hints != null && !hints.isEmpty) {
+                    database.offerProjectionCommitHintsAfterCommit(hints)
+                }
+            }
         }
+        val result = committed?.result
         if (result?.unarchivedSession == true) {
             database.offerCatalogHintAfterCommit(CatalogHintKeys.rootLifecycle(agentId, 'r', 'a'))
             publishCatalogChange()
@@ -481,9 +577,9 @@ public class PostgresKodexSessionRepository internal constructor(
     ): StoredAgent? {
         currentCoroutineContext().ensureActive()
         val child = withContext(NonCancellable) {
-            val (agent, head) = dbTransaction { insertSubagent(parentAgentId, settings, initialMessage) }
+            val (agent, head) = dbProjectionWriteTransaction { insertSubagent(parentAgentId, settings, initialMessage) }
                 ?: return@withContext null
-            enqueueHead(parentAgentId, head)
+            publishCommittedHead(parentAgentId, head)
             agent
         } ?: return null
         publishCatalogChange()
@@ -499,9 +595,22 @@ public class PostgresKodexSessionRepository internal constructor(
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
     ): Pair<StoredAgent, TimelineHead>? {
-        exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        assertNoProjectionLaneLocked("insertSubagent")
         val owner = lockAgentAccess(parentAgentId, AgentAction.Derive) ?: return null
         val (parent, parentClock) = lockAgentForChildInsert(parentAgentId) ?: return null
+        val beforeParent = captureAgentDurableSnapshot(parentAgentId)
+        if (beforeParent.durableVersion == Long.MAX_VALUE) {
+            throw DynamicEventException(
+                DynamicEventErrorCode.GenerationExhausted,
+                "Agent $parentAgentId durable_version is exhausted.",
+            )
+        }
+        Math.incrementExact(beforeParent.childCount)
+        val maxIndex = AgentCommitsTable.commitIndex.max()
+        val parentHead = AgentCommitsTable.select(maxIndex)
+            .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
+        checkNotNull(parentHead) { "Parent Agent $parentAgentId is not initialized." }
+        val parentCommitIndex = Math.incrementExact(parentHead)
         val (agent, childRevertClock) = insertChildWithRevertClock(
             parent.agentId,
             parent.rootAgentId,
@@ -511,33 +620,57 @@ public class PostgresKodexSessionRepository internal constructor(
             owner = owner,
         )
         val timestamp = clock.now().normalizeToPostgresMicros()
-        val maxIndex = AgentCommitsTable.commitIndex.max()
-        val parentHead = AgentCommitsTable.select(maxIndex)
-            .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
-        checkNotNull(parentHead) { "Parent Agent $parentAgentId is not initialized." }
+        val jdbc = connection.connection as Connection
+        val physicalCommitsTable = qualifiedPhysicalAgentCommits(database.schema)
+        val pgTimestamp = timestamp.toJavaInstant().atOffset(ZoneOffset.UTC)
         fun append(id: AgentId, index: Long, commit: AgentCommit) {
-            AgentCommitsTable.batchInsert(listOf(commit), shouldReturnGeneratedValues = false) { item ->
-                this[AgentCommitsTable.agentId] = id.value
-                this[AgentCommitsTable.commitIndex] = index
-                this[AgentCommitsTable.partIndex] = 0
-                this[AgentCommitsTable.commitType] = item.commitType.wireName
-                this[AgentCommitsTable.payload] = item.encodePayloadJson()
-                this[AgentCommitsTable.createdAt] = timestamp
+            jdbc.prepareStatement(
+                """
+                INSERT INTO $physicalCommitsTable (
+                    agent_id, commit_index, part_index, commit_type, created_at, payload
+                ) VALUES (?, ?, 0, ?, ?, ?::jsonb)
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.setInt(1, id.value)
+                stmt.setLong(2, index)
+                stmt.setString(3, commit.commitType.wireName)
+                stmt.setObject(4, pgTimestamp)
+                stmt.setString(5, commit.encodePayloadJson())
+                check(stmt.executeUpdate() == 1) {
+                    "Physical INSERT INTO $physicalCommitsTable failed for agent=${id.value}, index=$index."
+                }
             }
-            touchAgentTimestamps(id, index, timestamp)
+            touchAgentTimestampsV34InTx(id, index, timestamp)
         }
         append(agent.agentId, 1L, settings)
-        val index = Math.incrementExact(parentHead)
-        append(parentAgentId, index,
+        append(parentAgentId, parentCommitIndex,
             IndexEvent.NoSteer.SubagentCreated(agent.agentId, settings.name.orEmpty(), initialMessage.content.filterIsInstance<io.github.stream29.kodex.openai.ContentItem.InputText>().joinToString("\n") { it.text }),
         )
+        incrementLockedParentChildCountInTx(parentAgentId, expectedChildCount = beforeParent.childCount)
+        val parentDelta = checkNotNull(
+            settleAgentDurableProjectionInTx(
+                agentId = parentAgentId,
+                before = beforeParent,
+                initialCreation = false,
+            ),
+        ) { "Expected durable projection delta for parent Agent $parentAgentId after spawning ${agent.agentId}." }
+        val childDelta = checkNotNull(
+            settleAgentDurableProjectionInTx(
+                agentId = agent.agentId,
+                before = null,
+                initialCreation = true,
+            ),
+        ) { "Expected initial durable projection delta for spawned child Agent ${agent.agentId}." }
         enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
             initialCommandId(agent.agentId),
             childRevertClock,
             listOf(initialMessage),
         ))
+        val changes = currentProjectionChanges()
+        changes.record(parentDelta.toProjectionChange())
+        changes.record(childDelta.toProjectionChange())
         hintCatalogAfterCommit(CatalogHintKeys.agentHistory(parentAgentId))
-        return agent to TimelineHead(parentClock, index)
+        return agent to TimelineHead(parentClock, parentCommitIndex)
     }
 
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
@@ -625,7 +758,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun renameAgent(agentId: AgentId, name: String) {
         val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Agent name must not be blank." }
         withContext(NonCancellable) {
-            dbTransaction { renameAgentInTx(agentId, trimmed) }
+            dbProjectionWriteTransaction { renameAgentInTx(agentId, trimmed) }
             publishCatalogChange()
         }
     }
@@ -633,7 +766,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun renameSession(rootAgentId: AgentId, name: String) {
         val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Session name must not be blank." }
         withContext(NonCancellable) {
-            dbTransaction { renameRoot(rootAgentId, trimmed) }
+            dbProjectionWriteTransaction { renameRoot(rootAgentId, trimmed) }
             publishCatalogChange()
         }
     }
@@ -645,7 +778,7 @@ public class PostgresKodexSessionRepository internal constructor(
     ): Boolean {
         val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Session name must not be blank." }
         return withContext(NonCancellable) {
-            dbTransaction { setDefaultRootName(rootAgentId, trimmed, expectedRevertClock) }
+            dbProjectionWriteTransaction { setDefaultRootName(rootAgentId, trimmed, expectedRevertClock) }
                 .also { if (it) publishCatalogChange() }
         }
     }
@@ -657,12 +790,13 @@ public class PostgresKodexSessionRepository internal constructor(
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
         val source = currentCoroutineContext()[AgentDerivationSource]
-        val id = database.transaction {
-            exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            val owner = originalAgentCaller()
-            if (source == null) lockActiveUser()
-            else lockAgentAccess(source.agentId, AgentAction.Derive) ?: throw AgentWriteDenied()
-            createRoot(cwd, Recorded.Current(providerConfig), name, owner)
+        val id = database.transaction(isolation = PostgresTransactionIsolation.ReadCommitted) {
+            withProjectionChanges {
+                val owner = originalAgentCaller()
+                if (source == null) lockActiveUser()
+                else lockAgentAccess(source.agentId, AgentAction.Derive) ?: throw AgentWriteDenied()
+                createRoot(cwd, Recorded.Current(providerConfig), name, owner)
+            }
         }
         publishCatalogChange()
         id
@@ -673,16 +807,24 @@ public class PostgresKodexSessionRepository internal constructor(
         untilExclusive: Long?,
         expectedRevertClock: RevertClock?,
     ): AgentForkCopy? {
-        val outcome = dbTransaction {
-            executeAgentForkInTransaction(
-                sourceAgentId = sourceAgentId,
-                readSourceTurnState = { turnStore.getTurnState(sourceAgentId) },
-                untilExclusive = untilExclusive,
-                expectedRevertClock = expectedRevertClock,
-                timestamp = clock.now(),
-            )
+        val outcome = database.suspendTransactionRetryingDrift(
+            dispatcher = dispatcher,
+            isolationSql = PostgresTransactionIsolation.ReadCommitted.sqlClause,
+        ) {
+            requireOpen()
+            withProjectionChanges {
+                executeAgentForkInTransaction(
+                    sourceAgentId = sourceAgentId,
+                    readSourceTurnState = { turnStore.getTurnState(sourceAgentId) },
+                    untilExclusive = untilExclusive,
+                    expectedRevertClock = expectedRevertClock,
+                    timestamp = clock.now(),
+                )
+            }
         } ?: return null
-        enqueueHead(outcome.targetAgent, outcome.finalHead)
+        withContext(NonCancellable) {
+            publishCommittedHead(outcome.targetAgent, outcome.finalHead)
+        }
         publishCatalogChange()
         return AgentForkCopy(outcome.targetAgent, outcome.boundarySettings)
     }
@@ -706,19 +848,25 @@ public class PostgresKodexSessionRepository internal constructor(
         // Once deletion commits, a concurrent lease holder cannot advance the deleted
         // durable frontier. Check running descendants under the same membership lock.
         return withContext(NonCancellable) {
-            val (agentIds, notify) = dbTransaction {
+            val (agentIds, notify) = dbProjectionWriteTransaction {
                 // Take a fresh statement snapshot after waiting for the tree lock.
-                exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                val owner = lockAgentAccess(rootAgentId, AgentAction.Control) ?: return@dbTransaction null
+                assertNoProjectionLaneLocked("delete")
+                val owner = lockAgentAccess(rootAgentId, AgentAction.Control) ?: return@dbProjectionWriteTransaction null
                 acquireSessionTreeExclusiveLock(rootAgentId)
                 val agentIds = collectTreeAgentIds(rootAgentId)
-                if (agentIds.isEmpty()) return@dbTransaction null
+                if (agentIds.isEmpty()) return@dbProjectionWriteTransaction null
                 lockTreeDeletionMembers(agentIds)
-                val oldLifecycleCode = AgentsTable.select(AgentsTable.sessionType)
-                    .where { tenantAgent(rootAgentId) }
-                    .singleOrNull()
-                    ?.let { CatalogHintKeys.lifecycleCode(PostgresSessionType.fromWireName(it[AgentsTable.sessionType])) }
-                    ?: 'a'
+                val lockedRoot = captureAgentDurableSnapshot(rootAgentId).toDurableAgentState()
+                check(lockedRoot.identity.isRoot) {
+                    "Expected locked root Agent $rootAgentId during deletion, found ${lockedRoot.identity}."
+                }
+                check(lockedRoot.identity.tenantId == owner.tenantId && lockedRoot.identity.ownerUserId == owner.userId) {
+                    "Root Agent $rootAgentId owner mismatch during deletion."
+                }
+                val previousRootIndexFacts = checkNotNull(lockedRoot.toIndexFacts() as? RootIndexFacts) {
+                    "Expected RootIndexFacts for root Agent $rootAgentId during deletion."
+                }
+                val oldLifecycleCode = CatalogHintKeys.lifecycleCode(previousRootIndexFacts.lifecycleKind)
                 val children = agentIds - rootAgentId
                 if (children.isNotEmpty()) {
                     val running = runBlocking {
@@ -742,6 +890,11 @@ public class PostgresKodexSessionRepository internal constructor(
                     hintCatalogAfterCommit(CatalogHintKeys.deletedAgent(owner.tenantId, owner.userId, descendant))
                 }
                 check(AgentsTable.deleteWhere { tenantAgent(rootAgentId) } == 1)
+                currentProjectionChanges().recordTreeRemoved(
+                    owner = lockedRoot.identity.owner,
+                    rootAgentId = rootAgentId,
+                    previousRootIndexFacts = previousRootIndexFacts,
+                )
                 agentIds to notify
             } ?: return@withContext false
             if (publishCatalogOnDelete) publishCatalogChange()
@@ -772,6 +925,79 @@ public class PostgresKodexSessionRepository internal constructor(
 }
 
 private val admitDeleteCheckTimeout = 2.seconds
+
+private fun Connection.unarchiveLockedRootWithProjection(
+    agentId: AgentId,
+    expectedRevertClock: Long,
+): ProjectionCommitHintTargets? {
+    assertNoProjectionLaneLocked("admitInteractiveControl.unarchive")
+    val beforeSnapshot = captureAgentDurableSnapshot(agentId)
+    val before = beforeSnapshot.toDurableAgentState()
+    if (!before.identity.isRoot || before.head.revertClock.value != expectedRevertClock) return null
+    if (before.lifecycle !is SessionLifecycle.Archived) return null
+    val expected = checkNotNull(
+        advanceDurableStateOrThrow(
+            previous = before,
+            candidate = before.copy(lifecycle = SessionLifecycle.Active),
+        ),
+    )
+    val updated = prepareStatement(
+        """
+        UPDATE agents
+        SET session_type = 'Root.Active',
+            archived_at = NULL,
+            durable_version = ?
+        WHERE agent_id = ?
+          AND parent_agent_id IS NULL
+          AND session_type = 'Root.Archived'
+          AND revert_clock = ?
+          AND durable_version = ?
+          AND current_setting('transaction_isolation') = 'read committed'
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setLong(1, expected.durableVersion)
+        stmt.setInt(2, agentId.value)
+        stmt.setLong(3, expectedRevertClock)
+        stmt.setLong(4, before.durableVersion)
+        stmt.executeUpdate()
+    }
+    check(updated == 1) {
+        "Failed to auto-unarchive locked root Agent $agentId at durable_version=${before.durableVersion} (updated=$updated)."
+    }
+    return withProjectionChanges { changes ->
+        changes.recordAgentUpsert(
+            identity = expected.identity,
+            previousIndexFacts = before.toIndexFacts(),
+            durable = expected,
+            committedTurnClock = beforeSnapshot.committedTurnClock,
+        )
+        changes.flush()
+        changes.flushedHintTargets
+    }
+}
+
+private fun JdbcTransaction.incrementLockedParentChildCountInTx(
+    parentAgentId: AgentId,
+    expectedChildCount: Long,
+) {
+    val jdbc = connection.connection as Connection
+    val updated = jdbc.prepareStatement(
+        """
+        UPDATE agents
+        SET child_count = child_count + 1
+        WHERE agent_id = ?
+          AND child_count = ?
+          AND current_setting('transaction_isolation') = 'read committed'
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, parentAgentId.value)
+        stmt.setLong(2, expectedChildCount)
+        stmt.executeUpdate()
+    }
+    check(updated == 1) {
+        "Failed to increment child_count for locked parent Agent $parentAgentId from $expectedChildCount (updated=$updated)."
+    }
+}
 
 private fun JdbcTransaction.lockTreeDeletionMembers(agentIds: Set<AgentId>) {
     val jdbc = connection.connection as Connection

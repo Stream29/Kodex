@@ -1,59 +1,51 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.DurablePosition
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstate.contract.readDurablePosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ArchivedLog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionWindowState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Recorded
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.ExecutionWrite
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStatus
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
-import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
-import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -63,19 +55,22 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.provider.llm.CheckpointCommit
-import io.github.stream29.kodex.provider.llm.LlmProvider
 import io.github.stream29.kodex.provider.llm.LlmTurn
-import io.github.stream29.kodex.provider.llm.ModelResponse
-import io.github.stream29.kodex.provider.llm.ProviderTurn
-import io.github.stream29.kodex.provider.llm.RemoteToolWrites
-import io.github.stream29.kodex.provider.llm.RequestControl
-import io.github.stream29.kodex.provider.llm.RequestWrites
-import io.github.stream29.kodex.provider.llm.SteerPreflightResult
+import io.github.stream29.kodex.provider.llm.LocalCompactionPlan
+import io.github.stream29.kodex.provider.llm.ModelInput
+import io.github.stream29.kodex.provider.llm.ProviderStreamSink
+import io.github.stream29.kodex.provider.llm.SampleGroup
+import io.github.stream29.kodex.provider.llm.WindowPrice
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -83,141 +78,277 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
 
-private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
+private fun pendingReadMediaForTest(id: String) = PendingReadMedia(
+    callId = id,
+    arguments = ReadMediaToolArguments(path = "step-$id.png"),
+)
+
+private fun reconfigureModelControl(id: String, model: String, resume: Boolean? = false): TurnControl.ReconfigureExecution =
+    TurnControl.ReconfigureExecution(
+        commandId = id,
+        targetRevertClock = null,
+        intent = Target(config = LlmConfig.Codex("test-provider", OpenAiModelId(model), ReasoningEffort.Medium)),
+        resume = resume,
+    )
+
+private suspend fun MutableKodexAgentStorage.seedTurnAndSeal(
+    targetStatus: TurnStatus,
+    vararg commits: AgentCommit,
+) {
+    val (_, frontier) = beginTurn()
+    commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+    assertTrue(sealTurnIfAt(executionBoundary(), targetStatus))
+}
+
+private suspend fun MutableKodexAgentStorage.currentCodexModel(): String {
+    val settings = getSettingsAt(currentHead().headIndex)
+    return ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value.model.value
+}
 
 val turnRunnerSafepointStateMachineTest by testSuite {
-    test("model commit rejects Cancelling before entry and finishes a write already in progress") {
-        coroutineScope {
-            val memory = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val frontier = memory.beginTurn().second
-            val lease = TurnLeaseId("commit")
-            var phase: TurnPhase = TurnPhase.Cancelling()
-            val store = object : TurnStore by InMemoryTurnStore(nowMs = { 0L }) {
-                override suspend fun getTurnState(agentId: AgentId) = TurnState.Active(lease, frontier.turnClock, phase)
+    test("cancellationSuccessLowerBound uses I in E, J only in E+1, and avoids Long.MAX_VALUE overflow") {
+        val bigRevertClock = RevertClock(9_007_199_254_740_993L)
+        val withTail = TurnWorkBoundary(bigRevertClock, mainTrackIndex = 10L, revertedHeadIndex = 7L)
+        assertEquals(10L, withTail.cancellationSuccessLowerBound(bigRevertClock))
+        assertEquals(7L, withTail.cancellationSuccessLowerBound(RevertClock(bigRevertClock.value + 1L)))
+        assertNull(withTail.cancellationSuccessLowerBound(RevertClock(bigRevertClock.value + 2L)))
+        assertNull(withTail.cancellationSuccessLowerBound(RevertClock(bigRevertClock.value - 1L)))
+
+        val maxEdge = TurnWorkBoundary(RevertClock(Long.MAX_VALUE), mainTrackIndex = 10L, revertedHeadIndex = 7L)
+        assertEquals(10L, maxEdge.cancellationSuccessLowerBound(RevertClock(Long.MAX_VALUE)))
+        assertNull(maxEdge.cancellationSuccessLowerBound(RevertClock(0L)))
+        assertNull(maxEdge.cancellationSuccessLowerBound(RevertClock(Long.MAX_VALUE - 1L)))
+
+        val withoutTail = TurnWorkBoundary(RevertClock(5L), mainTrackIndex = 10L, revertedHeadIndex = null)
+        assertEquals(10L, withoutTail.cancellationSuccessLowerBound(RevertClock(5L)))
+        assertNull(withoutTail.cancellationSuccessLowerBound(RevertClock(6L)))
+    }
+
+    test("RL33 six-layer runtime drains Steer, commits AssistantMessage.Final, notifies completion, and releases lease") {
+        val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+        var completedCalls = 0
+        var failedCalls = 0
+        val callbacks = object : TurnNotificationCallbacks {
+            override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) {
+                completedCalls++
             }
-            val entered = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            val storage = object : MutableKodexAgentStorage by memory {
-                override suspend fun commitIfAt(
-                    revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Long?, expectedLeaseId: String?,
-                    pendingDrafts: List<PendingToolDraft>?, sourceEventIds: Map<Int, String>,
-                    expectedPending: List<PendingRecord>?,
-                ): Long {
-                    entered.complete(Unit)
-                    release.await()
-                    return memory.commitIfAt(
-                        revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
-                        expectedLeaseId, pendingDrafts, sourceEventIds, expectedPending,
-                    )
-                }
+
+            override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
+                failedCalls++
             }
-            val batch = listOf(LlmRequestMeta.Response(1, 1, 1))
-            val worker = launch {
-                val owner = TurnOwner(
-                    storage, store, testAgent, lease, frontier, currentCoroutineContext().job,
-                    ControlsMirror(store, testAgent, lease), Clock.System, turnStreamSink = null,
-                    admission = scriptedAdmission,
-                )
-                assertFailsWith<TurnStopRequested> { owner.commitModelResponse(frontier, batch) }
-                assertFalse(entered.isCompleted)
-                phase = TurnPhase.Running
-                owner.commitModelResponse(frontier, batch)
-            }
-            entered.await()
-            worker.cancel()
-            release.complete(Unit)
-            worker.join()
-            assertEquals(batch.single(), memory.getCommitsIn(
-                1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest),
-            ).single().commit)
+        }
+        store.enqueueControl(testAgent, steer("hello-rl33"))
+        val provider = ScriptedProvider { _, _ -> finalReplyGroup("hello-back") }
+        val runtime = runtimeForTest(storage, store, provider, callbacks)
+        try {
+            runtime.drainControls()
+            val commits = storage.getCommitsIn(1L..Long.MAX_VALUE).map { it.commit }
+            val finals = commits.filterIsInstance<AssistantMessage.Final>()
+            assertEquals(1, finals.size)
+            assertEquals("hello-back", finals.single().text)
+            assertTrue(commits.none { it is Completed.Failure })
+            assertEquals(1, completedCalls)
+            assertEquals(0, failedCalls)
+            assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+        } finally {
+            store.close()
         }
     }
 
-    test("successLowerBoundFor uses I in E, J only in E+1, and avoids overflow") {
-        val bigRevertClock = RevertClock(9_007_199_254_740_993L)
-        val withTail = TurnWorkBoundary(bigRevertClock, mainTrackIndex = 10L, revertedHeadIndex = 7L)
-        assertEquals(10L, withTail.successLowerBoundFor(bigRevertClock))
-        assertEquals(7L, withTail.successLowerBoundFor(RevertClock(bigRevertClock.value + 1L)))
-        assertNull(withTail.successLowerBoundFor(RevertClock(bigRevertClock.value + 2L)))
-        assertNull(withTail.successLowerBoundFor(RevertClock(bigRevertClock.value - 1L)))
+    test("LlmSamplingLayer rejects Cancelling before commit entry and ControlLayer protects an in-progress commit from preemption") {
+        // Part A: LlmSamplingLayer rejects TurnPhase.Cancelling before sampling and before commitExecutionIfAt entry.
+        run {
+            val memory = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val (_, frontier) = memory.beginTurn()
+            memory.commitIfAt(
+                frontier.revertClock,
+                frontier.turnClock,
+                frontier.mainTrackIndex,
+                listOf(StableUserMessage(listOf(ContentItem.InputText("u")))),
+            )
+            val lease = TurnLeaseId("commit")
+            var phase: TurnPhase = TurnPhase.Cancelling()
+            val rawStore = InMemoryTurnStore(nowMs = { 0L })
+            val store = object : TurnStore by rawStore {
+                override suspend fun getTurnState(agentId: AgentId): TurnState =
+                    TurnState.Active(lease, frontier.turnClock, phase)
+            }
+            val leaseContext = TurnLeaseContext(testAgent, store).apply {
+                attach(lease)
+                bindTurn(frontier, testSettings.cwd, testSettings.runner)
+            }
+            var commitEntered = false
+            val storage = object : MutableKodexAgentStorage by memory {
+                override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+                    commitEntered = true
+                    return memory.commitExecutionIfAt(write)
+                }
+            }
+            val samplingState = object : SamplingStateAccess {
+                override val storage: MutableKodexAgentStorage get() = storage
+                override val prefix: AgentContextPrefixSource = AgentContextPrefixSource { _, _ ->
+                    error("Unexpected prefix resolve.")
+                }
+                override suspend fun verifyOwnership(): TurnLeaseId = leaseContext.verifyOwnership()
+                override suspend fun verifyBinding(position: DurablePosition, settings: KodexAgentSettings): Boolean =
+                    leaseContext.matchesOpeningBinding(position, settings)
+                override suspend fun isPreempted(): Boolean = false
+            }
+            val turn = object : LlmTurn {
+                override suspend fun price(input: ModelInput): WindowPrice = error("Unexpected price.")
+                override suspend fun sampleOnce(input: ModelInput, preview: ProviderStreamSink): SampleGroup {
+                    phase = TurnPhase.Cancelling()
+                    return finalReplyGroup("blocked-before-commit")
+                }
+                override suspend fun compactOnce(input: ModelInput, commandId: String?): CompactionPoint.Artifact? = null
+                override fun close() = Unit
+            }
+            val layer = LlmSamplingLayer(state = samplingState, turn = turn, advertisedToolNames = emptySet())
+            try {
+                assertFailsWith<TurnStopRequested> { layer.resume() }
+                assertFalse(commitEntered)
+                phase = TurnPhase.Running
+                assertFailsWith<TurnStopRequested> { layer.resume() }
+                assertFalse(commitEntered)
+            } finally {
+                rawStore.close()
+            }
+        }
 
-        val withoutTail = TurnWorkBoundary(RevertClock(5L), mainTrackIndex = 10L, revertedHeadIndex = null)
-        assertEquals(10L, withoutTail.successLowerBoundFor(RevertClock(5L)))
-        assertNull(withoutTail.successLowerBoundFor(RevertClock(6L)))
+        // Part B: An in-progress sampling commit guarded by ControlLayer.withProtectedWrite completes despite concurrent Steer preemption.
+        coroutineScope {
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val rawStorage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var firstBlocked = false
+            val storage = object : MutableKodexAgentStorage by rawStorage {
+                override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+                    if (!firstBlocked && write.commits.any { it is AssistantMessage.Final }) {
+                        firstBlocked = true
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                    return rawStorage.commitExecutionIfAt(write)
+                }
+            }
+            rawStore.enqueueControl(testAgent, steer("first"))
+            var replyCount = 0
+            val provider = ScriptedProvider { _, _ -> finalReplyGroup("reply-${++replyCount}") }
+            val runtime = runtimeForTest(storage, rawStore, provider, object : TurnNotificationCallbacks {})
+            try {
+                val worker = launch { runtime.drainControls() }
+                entered.await()
+                rawStore.enqueueControl(testAgent, steer("second"))
+                repeat(5) { yield() }
+                assertTrue(worker.isActive, "Protected sampling commit must not be cancelled mid-write by preempting Steer.")
+                release.complete(Unit)
+                worker.join()
+                val finals = rawStorage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? AssistantMessage.Final }
+                assertEquals(listOf("reply-1", "reply-2"), finals.map { it.text })
+                assertTrue(rawStorage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+            } finally {
+                rawStore.close()
+            }
+        }
+    }
 
-        val maxRevertClock = TurnWorkBoundary(RevertClock(Long.MAX_VALUE), mainTrackIndex = 10L, revertedHeadIndex = 7L)
-        assertEquals(10L, maxRevertClock.successLowerBoundFor(RevertClock(Long.MAX_VALUE)))
-        assertNull(maxRevertClock.successLowerBoundFor(RevertClock(0L)))
+    test("pre-commit cancellation settles Completed.Failure with Cancelled once and releases lease") {
+        val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+        val failedErrors = mutableListOf<TurnError>()
+        val callbacks = object : TurnNotificationCallbacks {
+            override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
+                failedErrors += error
+            }
+        }
+        store.enqueueControl(testAgent, steer("cancel-before-commit"))
+        val provider = ScriptedProvider { _, _ ->
+            val active = store.getTurnState(testAgent) as TurnState.Active
+            store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+            throw CancellationException("stopped during sample")
+        }
+        val runtime = runtimeForTest(storage, store, provider, callbacks)
+        try {
+            runCatching { runtime.drainControls() }
+            val failures = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? Completed.Failure }
+            assertEquals(1, failures.size)
+            assertEquals(TurnAbortReason.Cancelled, failures.single().abortReason)
+            assertEquals(listOf("CANCELLED"), failedErrors.map(TurnError::code))
+            assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+        } finally {
+            store.close()
+        }
+    }
+
+    test("late cancellation after same-turn Final commit preserves success without writing Completed.Failure") {
+        val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+        val rawStorage = InMemoryKodexAgentStorage(testSettings, testAgent)
+        var failedCalls = 0
+        var cancelSignalled = false
+        val storage = object : MutableKodexAgentStorage by rawStorage {
+            override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+                val committedIndex = rawStorage.commitExecutionIfAt(write)
+                if (!cancelSignalled && write.commits.any { it is AssistantMessage.Final }) {
+                    cancelSignalled = true
+                    val active = store.getTurnState(testAgent) as TurnState.Active
+                    store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                }
+                return committedIndex
+            }
+        }
+        val callbacks = object : TurnNotificationCallbacks {
+            override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
+                failedCalls++
+            }
+        }
+        store.enqueueControl(testAgent, steer("late-cancel"))
+        val provider = ScriptedProvider { _, _ -> finalReplyGroup("already-done") }
+        val runtime = runtimeForTest(storage, store, provider, callbacks)
+        try {
+            runCatching { runtime.drainControls() }
+            assertTrue(cancelSignalled, "Late cancellation should trigger right after Final commit.")
+            val commits = rawStorage.getCommitsIn(1L..Long.MAX_VALUE).map { it.commit }
+            assertEquals(1, commits.filterIsInstance<AssistantMessage.Final>().size)
+            assertTrue(commits.none { it is Completed.Failure }, "Same-turn committed success must not be overwritten by Completed.Failure.")
+            assertEquals(0, failedCalls)
+            assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+        } finally {
+            store.close()
+        }
     }
 
     test("late cancellation preserves same-turn committed success across final, explicit, compacted, release collision, takeover and repeated success") {
         val user = StableUserMessage(listOf(ContentItem.InputText("u")))
         val final = AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)
-        val cases = listOf<Triple<String, suspend RequestWrites.(InMemoryTurnStore) -> RequestFinish, String>>(
-            Triple("final", { store ->
-                commitModelResponse(currentFrontier(), listOf(final))
-                val active = store.getTurnState(testAgent) as TurnState.Active
-                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
-                RequestFinish.Finish
-            }, "direct"),
-            Triple("explicit-plus-transparent", { store ->
-                commitModelResponse(currentFrontier(), listOf(Completed.Success))
-                commit(currentFrontier(), listOf(CompactionPoint.Pruned(emptyList())))
-                val active = store.getTurnState(testAgent) as TurnState.Active
-                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("stop-reason"))
-                RequestFinish.Finish
-            }, "direct"),
-            Triple("compacted-plus-transparent", { store ->
-                commitModelResponse(currentFrontier(), listOf(CompactionPoint.Summary("sum", commandId = "c1"), Completed.Success))
-                commit(currentFrontier(), listOf(CompactionPoint.Repaired(emptyList())))
-                val active = store.getTurnState(testAgent) as TurnState.Active
-                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
-                RequestFinish.Finish
-            }, "direct"),
-            Triple("repeated-success", { store ->
-                commitModelResponse(currentFrontier(), listOf(final))
-                commit(currentFrontier(), listOf(user))
-                commitModelResponse(currentFrontier(), listOf(final))
-                val active = store.getTurnState(testAgent) as TurnState.Active
-                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
-                RequestFinish.Finish
-            }, "direct"),
-            Triple("release-collision", { _ ->
-                commitModelResponse(currentFrontier(), listOf(final))
-                RequestFinish.Finish
-            }, "release"),
-            Triple("watchdog-takeover", { store ->
-                commitModelResponse(currentFrontier(), listOf(final))
-                val active = store.getTurnState(testAgent) as TurnState.Active
-                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("boom"))
-                RequestFinish.Finish
-            }, "takeover"),
+        val transparentCp = CompactionPoint(emptyList(), artifact = null, active = emptyList(), windowState = CompactionWindowState(v = 1))
+        val cases = listOf(
+            "final",
+            "explicit-plus-transparent",
+            "compacted-plus-transparent",
+            "repeated-success",
+            "release-collision",
+            "watchdog-takeover",
         )
-        for ((name, script, mode) in cases) {
+        for (name in cases) {
             val now = AtomicLong(1_000L)
-            val rawStore = InMemoryTurnStore(nowMs = now::get)
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
             val errors = mutableListOf<TurnError>()
             var completedCalls = 0
             var failedCalls = 0
             var terminatedCalls = 0
-            var collide = mode == "release"
+            var collide = name == "release-collision"
             val trailing = TurnControl.Resume("keep-queued")
             val store = object : TurnStore by rawStore {
                 override suspend fun finishTurnIfIdle(
-                    agentId: AgentId, leaseId: TurnLeaseId, expectedControlsVersion: Long, preserveSealedStream: Boolean,
+                    agentId: AgentId,
+                    leaseId: TurnLeaseId,
+                    expectedControlsVersion: Long,
+                    preserveSealedStream: Boolean,
                 ): Boolean {
                     if (collide) {
                         collide = false
@@ -233,47 +364,137 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     rawStore.publishTurnError(agentId, error)
                 }
             }
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seedFrontier = storage.beginTurn().second
-            storage.commitIfAt(seedFrontier.revertClock, seedFrontier.turnClock, seedFrontier.mainTrackIndex, listOf(user))
-            storage.stopTurn(seedFrontier.turnClock)
+            val rawStorage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            rawStorage.seedTurnAndSeal(TurnStatus.Interrupted, user)
+            var hooked = false
+            var finalCount = 0
+            val storage = object : MutableKodexAgentStorage by rawStorage {
+                override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+                    val index = rawStorage.commitExecutionIfAt(write)
+                    when (name) {
+                        "final" -> if (!hooked && write.commits.any { it is AssistantMessage.Final }) {
+                            hooked = true
+                            val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                            rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                            rawStore.enqueueControl(testAgent, trailing)
+                        }
+                        "explicit-plus-transparent" -> if (!hooked && write.commits.any { it is Completed.Success }) {
+                            hooked = true
+                            rawStorage.commitExecutionIfAt(
+                                ExecutionWrite(rawStorage.executionBoundary(), write.leaseId, listOf(transparentCp), emptyMap()),
+                            )
+                            val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                            rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("stop-reason"))
+                            rawStore.enqueueControl(testAgent, trailing)
+                        }
+                        "compacted-plus-transparent" -> if (!hooked && write.commits.any { it is CompactionPoint }) {
+                            hooked = true
+                            rawStorage.commitExecutionIfAt(
+                                ExecutionWrite(rawStorage.executionBoundary(), write.leaseId, listOf(transparentCp), emptyMap()),
+                            )
+                            val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                            rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                            rawStore.enqueueControl(testAgent, trailing)
+                        }
+                        "repeated-success" -> if (write.commits.any { it is AssistantMessage.Final }) {
+                            finalCount++
+                            if (finalCount == 1) {
+                                rawStore.enqueueControl(testAgent, steer("second-input"))
+                            } else if (!hooked) {
+                                hooked = true
+                                val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                                rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                                rawStore.enqueueControl(testAgent, trailing)
+                            }
+                        }
+                        "watchdog-takeover" -> if (!hooked && write.commits.any { it is AssistantMessage.Final }) {
+                            hooked = true
+                            val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                            rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("boom"))
+                            rawStore.enqueueControl(testAgent, trailing)
+                            now.addAndGet(30_000L)
+                            val claim = rawStore.claimExpiredWatchdog().single()
+                            assertTrue(rawStore.wakeWatchdogWorkIfClaimed(claim))
+                        }
+                    }
+                    return index
+                }
+            }
             val callbacks = object : TurnNotificationCallbacks {
                 override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) { completedCalls++ }
                 override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) { failedCalls++ }
                 override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) { terminatedCalls++ }
             }
-            val provider = ScriptedProvider {
-                val finish = script(rawStore)
-                if (mode != "release") rawStore.enqueueControl(testAgent, trailing)
-                if (mode == "takeover") {
-                    now.addAndGet(30_000L)
-                    val claim = rawStore.claimExpiredWatchdog().single()
-                    assertTrue(rawStore.wakeWatchdogWorkIfClaimed(claim))
-                    throw CancellationException("worker lost lease")
-                }
-                finish
-            }
+            val provider = scriptedProvider(
+                priceInput = { input ->
+                    if (name == "compacted-plus-transparent" && input.window.suffix.any { it.commit is AssistantMessage.Final }) {
+                        WindowPrice(inputTokens = 100L, reservedOutputTokens = 100L, capacity = 10_000L, autoCompactThreshold = 50L)
+                    } else {
+                        WindowPrice(inputTokens = 100L, reservedOutputTokens = 100L, capacity = 10_000L)
+                    }
+                },
+                planLocal = { _, _ ->
+                    if (name == "compacted-plus-transparent") {
+                        LocalCompactionPlan.Selected(
+                            checkpoint = CompactionPoint(
+                                retainedItems = emptyList(),
+                                artifact = CompactionPoint.Summary("sum"),
+                                active = emptyList(),
+                                windowState = CompactionWindowState(v = 1),
+                            ),
+                            projectedCost = 50L,
+                        )
+                    } else {
+                        LocalCompactionPlan.Unchanged
+                    }
+                },
+                sampleGroup = { _, _ ->
+                    if (name == "explicit-plus-transparent") {
+                        SampleGroup(
+                            parts = listOf(
+                                AssistantMessage.Commentary(listOf(ContentItem.OutputText("ok"))),
+                                Completed.Success,
+                            ),
+                            tools = emptyList(),
+                        )
+                    } else {
+                        SampleGroup(parts = listOf(final), tools = emptyList())
+                    }
+                },
+            )
             val runtime = runtimeForTest(storage, store, provider, callbacks)
-            runCatching { runtime.drainControls() }
-            if (mode == "takeover") runtime.drainControls()
+            try {
+                runCatching { runtime.drainControls() }
+                if (name == "watchdog-takeover") runtime.drainControls()
 
-            val commits = storage.getCommitsIn(1L..Long.MAX_VALUE)
-            assertTrue(commits.none { it.commit is Completed.Failure }, "$name must not emit Completed.Failure")
-            assertTrue(commits.none { it.commit is IndexEvent.Steer.TurnAborted }, "$name must not emit TurnAborted")
-            assertTrue(errors.isEmpty(), "$name must not publish TurnError")
-            assertEquals(0, failedCalls, "$name must not invoke onTurnFailed")
-            assertEquals(0, completedCalls, "$name must not invoke onTurnCompleted")
-            if (mode != "takeover") assertEquals(1, terminatedCalls, "$name must invoke onTurnTerminated")
-            assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent), name)
-            val stop = storage.currentTurnStop()
-            assertEquals(stop.turnClock, stop.lastStopped, name)
-            assertEquals(listOf(trailing), rawStore.listControlsWithVersion(testAgent).commands, name)
-            rawStore.close()
+                if (name == "release-collision") {
+                    assertFalse(collide, "$name must trigger release collision.")
+                } else {
+                    assertTrue(hooked, "$name must trigger cancellation hook.")
+                }
+                if (name == "repeated-success") assertEquals(2, finalCount, name)
+                val commits = rawStorage.getCommitsIn(1L..Long.MAX_VALUE)
+                if (name == "compacted-plus-transparent") {
+                    assertEquals(2, commits.count { it.commit is CompactionPoint }, name)
+                }
+                assertTrue(commits.none { it.commit is Completed.Failure }, "$name must not emit Completed.Failure")
+                assertTrue(commits.none { it.commit is IndexEvent.Steer.TurnAborted }, "$name must not emit TurnAborted")
+                assertTrue(errors.isEmpty(), "$name must not publish TurnError")
+                assertEquals(0, failedCalls, "$name must not invoke onTurnFailed")
+                assertEquals(0, completedCalls, "$name must not invoke onTurnCompleted")
+                if (name != "watchdog-takeover") assertEquals(1, terminatedCalls, "$name must invoke onTurnTerminated")
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent), name)
+                val stop = rawStorage.currentTurnStop()
+                assertEquals(stop.turnClock, stop.lastStopped, name)
+                assertEquals(listOf(trailing), rawStore.listControlsWithVersion(testAgent).commands, name)
+            } finally {
+                rawStore.close()
+            }
         }
     }
 
     test("protected commit landing before cancellation failure write skips opposite failure") {
-        val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+        val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = { 1_000L })
         val errors = mutableListOf<TurnError>()
         var failedCalls = 0
         val store = object : TurnStore by rawStore {
@@ -283,58 +504,70 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             }
         }
         val memory = InMemoryKodexAgentStorage(testSettings, testAgent)
-        val seed = memory.beginTurn().second
-        memory.commitIfAt(
-            seed.revertClock, seed.turnClock, seed.mainTrackIndex,
-            listOf(StableUserMessage(listOf(ContentItem.InputText("u")))),
-        )
-        memory.stopTurn(seed.turnClock)
+        memory.seedTurnAndSeal(TurnStatus.Interrupted, StableUserMessage(listOf(ContentItem.InputText("u"))))
         var injected = false
         val storage = object : MutableKodexAgentStorage by memory {
             override suspend fun commitFailureBatchIfAt(
-                revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex,
-                batch: FailureBatchInput, timestamp: Instant, expectedLeaseId: String?,
+                revertClock: RevertClock,
+                turnClock: TurnClock,
+                mainTrackIndex: MainTrackCommitIndex,
+                batch: FailureBatchInput,
+                timestamp: Instant,
+                expectedLeaseId: String?,
+                verifyLease: (() -> Unit)?,
             ): FailureBatchReceipt {
                 if (!injected && batch.commits.any { it is Completed.Failure }) {
                     injected = true
                     val at = memory.currentMainTrackFrontier()
                     memory.commitIfAt(
-                        at.revertClock, at.turnClock, at.mainTrackIndex,
+                        at.revertClock,
+                        at.turnClock,
+                        at.mainTrackIndex,
                         listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("won")), phase = MessagePhase.FinalAnswer)),
                     )
                 }
                 return memory.commitFailureBatchIfAt(
-                    revertClock, turnClock, mainTrackIndex, batch, timestamp, expectedLeaseId,
+                    revertClock,
+                    turnClock,
+                    mainTrackIndex,
+                    batch,
+                    timestamp,
+                    expectedLeaseId,
+                    verifyLease,
                 )
             }
         }
         val callbacks = object : TurnNotificationCallbacks {
-            override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) { failedCalls++ }
+            override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
+                failedCalls++
+            }
         }
-        val provider = ScriptedProvider {
+        val provider = ScriptedProvider { _, _ ->
             val active = rawStore.getTurnState(testAgent) as TurnState.Active
             rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
             throw CancellationException("stopped")
         }
-        runCatching { runtimeForTest(storage, store, provider, callbacks).drainControls() }
-        assertTrue(injected)
-        val commits = memory.getCommitsIn(1L..Long.MAX_VALUE)
-        assertTrue(commits.none { it.commit is Completed.Failure })
-        assertTrue(commits.none { it.commit is IndexEvent.Steer.TurnAborted })
-        assertTrue(errors.isEmpty())
-        assertEquals(0, failedCalls)
-        assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
-        val stop = memory.currentTurnStop()
-        assertEquals(stop.turnClock, stop.lastStopped)
-        rawStore.close()
+        try {
+            runCatching { runtimeForTest(storage, store, provider, callbacks).drainControls() }
+            assertTrue(injected)
+            val commits = memory.getCommitsIn(1L..Long.MAX_VALUE)
+            assertTrue(commits.none { it.commit is Completed.Failure })
+            assertTrue(commits.none { it.commit is IndexEvent.Steer.TurnAborted })
+            assertTrue(errors.isEmpty())
+            assertEquals(0, failedCalls)
+            assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+            val stop = memory.currentTurnStop()
+            assertEquals(stop.turnClock, stop.lastStopped)
+        } finally {
+            rawStore.close()
+        }
     }
 
     test("cancellation still fails once for old success, subsequent input or resume, real pending, or pre-commit stop") {
         val user = StableUserMessage(listOf(ContentItem.InputText("u")))
         val final = AssistantMessage.Final(listOf(ContentItem.OutputText("old")), phase = MessagePhase.FinalAnswer)
-        val cases = listOf("old-success", "new-input", "new-resume", "pending-await", "pre-commit")
-        for (caseName in cases) {
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+        for (caseName in listOf("old-success", "new-input", "new-resume", "pending-await", "pre-commit")) {
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = { 1_000L })
             val errors = mutableListOf<TurnError>()
             var failedCalls = 0
             var cancelOnList = caseName == "old-success"
@@ -354,290 +587,79 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     rawStore.publishTurnError(agentId, error)
                 }
             }
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seed = storage.beginTurn().second
-            val seedCommits = when (caseName) {
-                "old-success" -> listOf(user, final)
-                else -> listOf(user)
-            }
-            storage.commitIfAt(seed.revertClock, seed.turnClock, seed.mainTrackIndex, seedCommits)
-            storage.stopTurn(seed.turnClock)
+            val rawStorage = InMemoryKodexAgentStorage(testSettings, testAgent)
             if (caseName == "old-success") {
+                rawStorage.seedTurnAndSeal(TurnStatus.Parked, user, final)
                 rawStore.enqueueControl(testAgent, TurnControl.Resume("next-turn"))
+            } else {
+                rawStorage.seedTurnAndSeal(TurnStatus.Interrupted, user)
+            }
+            var hooked = false
+            val storage = object : MutableKodexAgentStorage by rawStorage {
+                override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+                    val index = rawStorage.commitExecutionIfAt(write)
+                    if (!hooked && write.commits.any { it is AssistantMessage.Final }) {
+                        val followup: AgentCommit? = when (caseName) {
+                            "new-input" -> user
+                            "new-resume" -> Resume()
+                            "pending-await" -> Snapshot.PendingTools(listOf(pendingAwait("aw-real")))
+                            else -> null
+                        }
+                        if (followup != null) {
+                            hooked = true
+                            rawStorage.commitExecutionIfAt(
+                                ExecutionWrite(rawStorage.executionBoundary(), write.leaseId, listOf(followup), emptyMap()),
+                            )
+                            val active = rawStore.getTurnState(testAgent) as TurnState.Active
+                            rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("reason-1"))
+                        }
+                    }
+                    return index
+                }
             }
             val callbacks = object : TurnNotificationCallbacks {
-                override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) { failedCalls++ }
+                override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
+                    failedCalls++
+                }
             }
-            val provider = ScriptedProvider {
+            val provider = ScriptedProvider { _, _ ->
                 when (caseName) {
-                    "new-input" -> {
-                        commitModelResponse(currentFrontier(), listOf(final))
-                        commit(currentFrontier(), listOf(user))
-                    }
-                    "new-resume" -> {
-                        commitModelResponse(currentFrontier(), listOf(final))
-                        commit(currentFrontier(), listOf(Resume()))
-                    }
-                    "pending-await" -> {
-                        commitModelResponse(currentFrontier(), listOf(final))
-                        commit(currentFrontier(), listOf(Snapshot.PendingTools(listOf(pendingAwait("aw-real")))))
-                    }
-                    "pre-commit" -> Unit
                     "old-success" -> error("Should cancel before sampling")
-                }
-                val active = rawStore.getTurnState(testAgent) as TurnState.Active
-                rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("reason-1"))
-                RequestFinish.Finish
-            }
-            runCatching { runtimeForTest(storage, store, provider, callbacks).drainControls() }
-            val failures = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? Completed.Failure }
-            assertEquals(1, failures.size, "$caseName must emit exactly one Completed.Failure")
-            assertEquals(TurnAbortReason.Failed, failures.single().abortReason, caseName)
-            assertEquals(listOf("EXECUTION_FAILED"), errors.map { it.code }, caseName)
-            assertEquals(1, failedCalls, caseName)
-            assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent), caseName)
-            val stop = storage.currentTurnStop()
-            assertEquals(stop.turnClock, stop.lastStopped, caseName)
-            rawStore.close()
-        }
-    }
-
-    test("steer preflight rejection flipping to cancellation keeps the steer queued without replacing rejection with failure") {
-        val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-        val errors = mutableListOf<TurnError>()
-        val store = object : TurnStore by rawStore {
-            override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-                errors += error
-                rawStore.publishTurnError(agentId, error)
-            }
-        }
-        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-        val first = steer("s1")
-        val second = steer("s2")
-        rawStore.enqueueControl(testAgent, first)
-        var sampled = false
-        val provider = object : LlmProvider {
-            override val admission = scriptedAdmission
-            override suspend fun retire(agentId: AgentId) = Unit
-            override fun openTurn(
-                agentId: AgentId,
-                specs: List<ToolSpec>,
-                writes: RequestWrites,
-                control: RequestControl,
-                remote: RemoteToolWrites,
-            ): LlmTurn = object : LlmTurn {
-                override suspend fun beforeConsumeSteer(settings: KodexAgentSettings, controlsVersion: Long): SteerPreflightResult {
-                    if (sampled) {
+                    "pre-commit" -> {
                         val active = rawStore.getTurnState(testAgent) as TurnState.Active
-                        rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
-                        throw ProviderUnavailableException("test-provider", "media offline")
+                        rawStore.signalCancel(testAgent, active.leaseId, TurnStopReason.Failed("reason-1"))
+                        throw CancellationException("stopped")
                     }
-                    return SteerPreflightResult.Ready
-                }
-
-                override suspend fun requestLlm(
-                    settings: KodexAgentSettings,
-                    turn: ProviderTurn,
-                    prefix: AgentContextPrefixSource,
-                    workspacePrefix: AgentContextPrefixSource,
-                ): ModelResponse {
-                    sampled = true
-                    writes.commitModelResponse(
-                        writes.currentFrontier(),
-                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)),
-                    )
-                    rawStore.enqueueControl(testAgent, second)
-                    return ModelResponse(RequestFinish.Finish, batch = null)
-                }
-
-                override suspend fun compact(
-                    settings: KodexAgentSettings,
-                    prefix: AgentContextPrefixSource,
-                    commandId: String,
-                    checkpoint: CheckpointCommit,
-                ): Long = error("Unexpected compaction.")
-
-                override suspend fun reconfigure(
-                    frontier: MainTrackFrontier,
-                    source: KodexAgentSettings,
-                    target: KodexAgentSettings,
-                    prefixSource: AgentContextPrefixSource,
-                    frozenPending: List<PendingRecord>,
-                    settled: List<AgentCommit.CompletedTool>,
-                    resume: Boolean,
-                    commandId: String,
-                    revalidateTarget: (suspend () -> Unit)?,
-                    resolvedPrevious: LlmConfig.Responses?,
-                    replayThrough: Long?,
-                ): SwitchLlmResult = error("Unexpected reconfigure.")
-
-                override fun reset() = Unit
-                override fun close() = Unit
-            }
-        }
-        runCatching { runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {}).drainControls() }
-        assertTrue(sampled)
-        assertEquals(listOf(second), rawStore.listControlsWithVersion(testAgent).commands)
-        val commits = storage.getCommitsIn(1L..Long.MAX_VALUE)
-        assertTrue(commits.none { it.commit is Completed.Failure })
-        assertTrue(commits.none { it.commit is IndexEvent.Steer.TurnAborted })
-        assertTrue(errors.isEmpty())
-        assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
-        val stop = storage.currentTurnStop()
-        assertEquals(stop.turnClock, stop.lastStopped)
-        rawStore.close()
-    }
-
-    test("revert rejection stays on I in E, second revert overwrites J, and E+1 distinguishes preserved from newly written success") {
-        val user = StableUserMessage(listOf(ContentItem.InputText("u")))
-        val final = AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)
-
-        // Subcase 1: rejected revert writes J=1, cancellation in E still uses I=3 and emits failure.
-        run {
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val observedBoundaries = mutableListOf<TurnWorkBoundary>()
-            var cancelOnFinish = true
-            val store = object : TurnStore by rawStore {
-                override suspend fun transitionTurnState(
-                    agentId: AgentId, expected: TurnState.Active, next: TurnState.Active,
-                ): Boolean {
-                    next.workBoundary?.let(observedBoundaries::add)
-                    return rawStore.transitionTurnState(agentId, expected, next)
-                }
-
-                override suspend fun finishTurnIfIdle(
-                    agentId: AgentId, leaseId: TurnLeaseId, expectedControlsVersion: Long, preserveSealedStream: Boolean,
-                ): Boolean {
-                    if (cancelOnFinish) {
-                        cancelOnFinish = false
-                        rawStore.signalCancel(agentId, leaseId, TurnStopReason.Cancelled)
-                        throw TurnCancellingException()
-                    }
-                    return rawStore.finishTurnIfIdle(agentId, leaseId, expectedControlsVersion, preserveSealedStream)
+                    else -> SampleGroup(parts = listOf(final), tools = emptyList())
                 }
             }
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seed = storage.beginTurn().second
-            storage.commitIfAt(seed.revertClock, seed.turnClock, seed.mainTrackIndex, listOf(user))
-            val atFinal = storage.currentMainTrackFrontier()
-            storage.commitIfAt(atFinal.revertClock, atFinal.turnClock, atFinal.mainTrackIndex, listOf(final))
-            storage.stopTurn(seed.turnClock)
-            rawStore.enqueueControl(testAgent, TurnControl.Revert("r-bad", RevertClock(0), untilExclusive = 2L, resume = true))
-            val provider = ScriptedProvider { error("Should stay at Completed.Success after rejected revert") }
-            runCatching { runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {}).drainControls() }
-            assertEquals(
-                listOf(TurnWorkBoundary(RevertClock(0), 3L, null), TurnWorkBoundary(RevertClock(0), 3L, 1L)),
-                observedBoundaries.distinct(),
-            )
-            val failures = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? Completed.Failure }
-            assertEquals(1, failures.size)
-            assertEquals(TurnAbortReason.Cancelled, failures.single().abortReason)
-            rawStore.close()
-        }
-
-        // Subcase 2: rejected revert writes J=1, second revert overwrites J=2 and writes new Completed.Success at 3 > 2.
-        run {
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val observedBoundaries = mutableListOf<TurnWorkBoundary>()
-            var collide = true
-            val store = object : TurnStore by rawStore {
-                override suspend fun transitionTurnState(
-                    agentId: AgentId, expected: TurnState.Active, next: TurnState.Active,
-                ): Boolean {
-                    next.workBoundary?.let(observedBoundaries::add)
-                    return rawStore.transitionTurnState(agentId, expected, next)
-                }
-
-                override suspend fun releaseAndWake(
-                    agentId: AgentId, leaseId: TurnLeaseId, stopSettled: Boolean, wakeEvenIfIdle: Boolean,
-                    preserveSealedStream: Boolean,
-                ): TurnReleasePhase {
-                    if (collide && !stopSettled) {
-                        collide = false
-                        rawStore.signalCancel(agentId, leaseId, TurnStopReason.Cancelled)
-                    }
-                    return rawStore.releaseAndWake(agentId, leaseId, stopSettled, wakeEvenIfIdle, preserveSealedStream)
-                }
+            try {
+                runCatching { runtimeForTest(storage, store, provider, callbacks).drainControls() }
+                val failures = rawStorage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? Completed.Failure }
+                assertEquals(1, failures.size, "$caseName must emit exactly one Completed.Failure")
+                assertEquals(TurnAbortReason.Failed, failures.single().abortReason, caseName)
+                assertEquals(listOf("EXECUTION_FAILED"), errors.map { it.code }, caseName)
+                assertEquals(1, failedCalls, caseName)
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent), caseName)
+                val stop = rawStorage.currentTurnStop()
+                assertEquals(stop.turnClock, stop.lastStopped, caseName)
+            } finally {
+                rawStore.close()
             }
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seed = storage.beginTurn().second
-            storage.commitIfAt(seed.revertClock, seed.turnClock, seed.mainTrackIndex, listOf(user))
-            val atFinal = storage.currentMainTrackFrontier()
-            storage.commitIfAt(atFinal.revertClock, atFinal.turnClock, atFinal.mainTrackIndex, listOf(final))
-            storage.stopTurn(seed.turnClock)
-            rawStore.enqueueControl(testAgent, TurnControl.Revert("r-bad", RevertClock(0), untilExclusive = 2L, resume = true))
-            rawStore.enqueueControl(testAgent, TurnControl.Revert("r-good", RevertClock(0), untilExclusive = 3L, resume = false))
-            val provider = ScriptedProvider { error("Should not sample during revert") }
-            runCatching { runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {}).drainControls() }
-            assertEquals(
-                listOf(
-                    TurnWorkBoundary(RevertClock(0), 3L, null),
-                    TurnWorkBoundary(RevertClock(0), 3L, 1L),
-                    TurnWorkBoundary(RevertClock(0), 3L, 2L),
-                ),
-                observedBoundaries.distinct(),
-            )
-            assertEquals(RevertClock(1), storage.currentHead().revertClock)
-            assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
-            rawStore.close()
-        }
-
-        // Subcase 3: revert preserving only old Final at 3 <= J=3 emits failure when cancelled in E+1.
-        run {
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
-            val observedBoundaries = mutableListOf<TurnWorkBoundary>()
-            var collide = true
-            val store = object : TurnStore by rawStore {
-                override suspend fun transitionTurnState(
-                    agentId: AgentId, expected: TurnState.Active, next: TurnState.Active,
-                ): Boolean {
-                    next.workBoundary?.let(observedBoundaries::add)
-                    return rawStore.transitionTurnState(agentId, expected, next)
-                }
-
-                override suspend fun releaseAndWake(
-                    agentId: AgentId, leaseId: TurnLeaseId, stopSettled: Boolean, wakeEvenIfIdle: Boolean,
-                    preserveSealedStream: Boolean,
-                ): TurnReleasePhase {
-                    if (collide && !stopSettled) {
-                        collide = false
-                        rawStore.signalCancel(agentId, leaseId, TurnStopReason.Cancelled)
-                    }
-                    return rawStore.releaseAndWake(agentId, leaseId, stopSettled, wakeEvenIfIdle, preserveSealedStream)
-                }
-            }
-            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seed = storage.beginTurn().second
-            storage.commitIfAt(seed.revertClock, seed.turnClock, seed.mainTrackIndex, listOf(user))
-            val at2 = storage.currentMainTrackFrontier()
-            storage.commitIfAt(at2.revertClock, at2.turnClock, at2.mainTrackIndex, listOf(final))
-            val at3 = storage.currentMainTrackFrontier()
-            storage.commitIfAt(at3.revertClock, at3.turnClock, at3.mainTrackIndex, listOf(user))
-            storage.stopTurn(seed.turnClock)
-            rawStore.enqueueControl(testAgent, TurnControl.Revert("r-keep", RevertClock(0), untilExclusive = 4L, resume = false))
-            val provider = ScriptedProvider { error("Should not sample during revert") }
-            runCatching { runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {}).drainControls() }
-            assertEquals(
-                listOf(TurnWorkBoundary(RevertClock(0), 4L, null), TurnWorkBoundary(RevertClock(0), 4L, 3L)),
-                observedBoundaries.distinct(),
-            )
-            assertEquals(RevertClock(1), storage.currentHead().revertClock)
-            val failures = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? Completed.Failure }
-            assertEquals(1, failures.size)
-            assertEquals(TurnAbortReason.Cancelled, failures.single().abortReason)
-            rawStore.close()
         }
     }
 
     test("workBoundary binding CAS failure aborts before onLeaseAcquired without business failure") {
         val user = StableUserMessage(listOf(ContentItem.InputText("u")))
         val final = AssistantMessage.Final(listOf(ContentItem.OutputText("old")), phase = MessagePhase.FinalAnswer)
-        for (mode in listOf("cancel-on-boundary", "lost-on-boundary", "unknown-on-boundary", "cancel-on-clock")) {
-            val rawStore = InMemoryTurnStore(nowMs = { 1_000L })
+        for (mode in listOf("cancel-on-clock", "cancel-on-boundary", "lost-on-boundary", "unknown-on-boundary")) {
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = { 1_000L })
             var acquired = 0
             val store = object : TurnStore by rawStore {
                 override suspend fun transitionTurnState(
-                    agentId: AgentId, expected: TurnState.Active, next: TurnState.Active,
+                    agentId: AgentId,
+                    expected: TurnState.Active,
+                    next: TurnState.Active,
                 ): Boolean {
                     if (mode == "cancel-on-clock" && expected.turnClock == null && next.turnClock != null) {
                         rawStore.signalCancel(agentId, expected.leaseId, TurnStopReason.Cancelled)
@@ -661,984 +683,445 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                 }
             }
             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val seed = storage.beginTurn().second
-            storage.commitIfAt(seed.revertClock, seed.turnClock, seed.mainTrackIndex, listOf(user, final))
-            storage.stopTurn(seed.turnClock)
+            storage.seedTurnAndSeal(TurnStatus.Parked, user, final)
             rawStore.enqueueControl(testAgent, TurnControl.Resume("next"))
-            val provider = ScriptedProvider { error("Must not sample before boundary binds") }
+            val provider = ScriptedProvider { _, _ -> error("Must not sample before boundary binds") }
             val runtime = runtimeForTest(
-                storage,
-                store,
-                provider,
-                object : TurnNotificationCallbacks {},
+                storage = storage,
+                store = store,
+                provider = provider,
+                turnNotificationCallbacks = object : TurnNotificationCallbacks {},
                 recoverInterruptedTurns = mode == "unknown-on-boundary",
             )
-            when (mode) {
-                "cancel-on-clock" -> {
-                    assertFailsWith<TurnStopRequested> { runtime.drainControls { acquired++ } }
-                    val retained = rawStore.getTurnState(testAgent) as TurnState.Active
-                    assertNull(retained.turnClock)
-                    assertNull(retained.workBoundary)
-                    assertTrue(retained.phase is TurnPhase.Cancelling)
-                    assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
-                }
-                "cancel-on-boundary" -> {
-                    assertFailsWith<TurnStopRequested> { runtime.drainControls { acquired++ } }
-                    assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
-                    // Without a bound workBoundary, cancellation follows original settlement rather than treating old success as new.
-                    assertEquals(1, storage.getCommitsIn(1L..Long.MAX_VALUE).count { it.commit is Completed.Failure })
-                }
-                "lost-on-boundary" -> {
-                    assertFailsWith<TurnOwnershipLost> { runtime.drainControls { acquired++ } }
-                    assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
-                    assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
-                }
-                "unknown-on-boundary" -> {
-                    assertFailsWith<RecoverableTurnInterruptionException> { runtime.drainControls { acquired++ } }
-                    val retained = rawStore.getTurnState(testAgent) as TurnState.Active
-                    assertNotNull(retained.turnClock)
-                    assertNull(retained.workBoundary)
-                    assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
-                }
-            }
-            assertEquals(0, acquired, mode)
-            rawStore.close()
-        }
-    }
-
-    stateMachineSuite(
-        name = "TurnRunner safepoint priority and AwaitPending lease release",
-        modelFactory = { SafepointOracleModel() },
-        sutFactory = { createTurnRunnerSut() },
-        actions = ::generateSafepointTrace,
-        applyModel = { model, action -> model.apply(action) },
-        applySut = { sut, action -> sut.apply(action) },
-        observeModel = { model -> model.observe() },
-        observeSut = { sut -> sut.observe() },
-        invariants = listOf(
-            // Invariant 1: Lease ownership parity with TurnStore state.
-            { model, sut ->
-                assertEquals(TurnState.NotActive, sut.rawStore.getTurnState(testAgent))
-            },
-            // Durable state and turn_clock agree with the reference model.
-            { model, sut ->
-                val frontier = sut.storage.currentMainTrackFrontier()
-                assertEquals(model.turnClock, frontier.turnClock.value, "Durable turnClock mismatch")
-                assertEquals(model.effectivePhase(), projectPhase(sut.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)))
-            },
-            // No leaked child coroutines after Drain, including AwaitPending lease release.
-            { _, sut ->
-                assertEquals(0, sut.leakedChildrenCount, "TurnRunner must not leave resident child coroutines after drainControls")
-            },
-        ),
-        edgeCases = safepointEdgeCases(),
-        seeds = defaultTurnRunnerSeeds,
-        seedOverride = System.getenv("KODEX_TEST_SEED")?.toLong(),
-        closeSut = { sut -> sut.close() },
-    )
-
-}
-
-private enum class ObservedPhase {
-    Empty,
-    Resuming,
-    UserMessage,
-    ToolPending,
-    AwaitPending,
-    ToolCompleted,
-    AssistantFinal,
-    Error,
-}
-
-private enum class CancelPoint {
-    None,
-    BeforeDequeue,
-    DuringSample,
-}
-
-private sealed interface SampleOutcome {
-    data object Finish : SampleOutcome
-    data class ParkAwait(val callId: String) : SampleOutcome
-}
-
-private enum class StepOutcome {
-    Ok,
-    Finished,
-    ParkedAwait,
-    Cancelled,
-    AlreadyActive,
-    WatchdogEvictedLease,
-    WatchdogClaimedQueued,
-    WatchdogNoEntry,
-}
-
-private sealed interface TurnRunnerAction {
-    data class EnqueueNote(val id: String, val committedBeforeAck: Boolean = false) : TurnRunnerAction
-    data class InjectTerminalAwait(val callId: String) : TurnRunnerAction
-    data class EnqueueSteer(val id: String) : TurnRunnerAction
-    data class EnqueueResume(val id: String) : TurnRunnerAction
-    data class EnqueueReconfigure(val id: String, val model: String) : TurnRunnerAction
-    data class InjectPendingTool(val callId: String) : TurnRunnerAction
-    data class InjectPendingAwait(val callId: String) : TurnRunnerAction
-    data class EnqueueAwaitTimeout(val id: String, val callId: String) : TurnRunnerAction
-    data class Drain(
-        val cancelPoint: CancelPoint = CancelPoint.None,
-        val sampleOutcome: SampleOutcome = SampleOutcome.Finish,
-        val noteBeforeStop: String? = null,
-    ) : TurnRunnerAction
-    data object WatchdogEvict : TurnRunnerAction
-}
-
-private data class TurnRunnerObservation(
-    val commits: List<String>,
-    val phase: ObservedPhase,
-    val queue: List<String>,
-    val consumed: List<String>,
-    val leaseHeld: Boolean,
-    val turnClock: Long,
-    val activeModel: String,
-    val sampleInputs: List<List<String>>,
-    val errorCodes: List<Pair<String, String>>,
-    val lastOutcome: StepOutcome,
-)
-
-private sealed interface QueuedCmd {
-    val id: String
-    data class Note(override val id: String) : QueuedCmd
-    data class Steer(override val id: String) : QueuedCmd
-    data class AwaitTimeout(override val id: String, val callId: String) : QueuedCmd
-    data class Resume(override val id: String) : QueuedCmd
-    data class Reconfigure(override val id: String, val model: String) : QueuedCmd
-}
-
-/**
- * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
- *   1. Before binding a turn, parked states discard the stale timeout prefix; cancellation preempts the remaining FIFO
- *   2. ToolPending defers non-Revert controls until ordinary tools are settled
- *   3. Notes precede ordinary inputs but follow terminal settlement. Stop flushes notes before abort.
- *   4. ReconfigureExecution(resume=false) settles AwaitPending atomically, persists pausedThrough for runnable/settled states, and parks
- * AwaitPending parks without a lease or watchdog entry and wakes via an event.
- */
-private class SafepointOracleModel {
-    private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
-
-    private var basePhase: ObservedPhase = ObservedPhase.Empty
-    private var paused: Boolean = false
-    private val pendingTools = mutableSetOf<String>()
-    private var pendingAwait: String? = null
-    private var terminalAwait: String? = null
-    private val commits = mutableListOf<String>()
-    private val queue = mutableListOf<QueuedCmd>()
-    private val consumed = mutableListOf<String>()
-    private val admittedIds = mutableSetOf<String>()
-    var leaseHeld: Boolean = false
-        private set
-    private var watchdogState: WatchdogState = WatchdogState.None
-    var turnClock: Long = 0L
-        private set
-    private var activeModel: String = "test-model"
-    private val sampleInputs = mutableListOf<List<String>>()
-    private val errorCodes = mutableListOf<Pair<String, String>>()
-    private var lastOutcome: StepOutcome = StepOutcome.Ok
-
-    fun effectivePhase(): ObservedPhase = when {
-        pendingTools.isNotEmpty() -> ObservedPhase.ToolPending
-        pendingAwait != null || terminalAwait != null -> ObservedPhase.AwaitPending
-        else -> basePhase
-    }
-
-    private fun canRequestLlm(phase: ObservedPhase): Boolean =
-        phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted || phase == ObservedPhase.Resuming
-
-    private fun settleOrdinaryTools() {
-        if (pendingTools.isNotEmpty()) {
-            pendingTools.clear()
-            paused = false
-            basePhase = ObservedPhase.ToolCompleted
-        }
-    }
-
-    private fun flushNotes() {
-        for (note in queue.filterIsInstance<QueuedCmd.Note>()) {
-            consumed += note.id
-            if ("note:${note.id}" !in commits) commits += "note:${note.id}"
-        }
-        queue.removeAll { it is QueuedCmd.Note }
-    }
-
-    private fun settleTerminal() {
-        terminalAwait?.let { commits += "terminal:$it" }
-        terminalAwait = null
-    }
-
-    private fun cancelActiveTurn() {
-        settleTerminal()
-        flushNotes()
-        commits += "abort"
-        commits += "failure"
-        if (pendingTools.isNotEmpty() || pendingAwait != null) {
-            pendingTools.clear()
-            pendingAwait = null
-        }
-        paused = false
-        basePhase = ObservedPhase.Error
-        errorCodes += "stop" to "CANCELLED"
-        leaseHeld = false
-        watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
-        lastOutcome = StepOutcome.Cancelled
-    }
-
-    fun apply(action: TurnRunnerAction) {
-        when (action) {
-            is TurnRunnerAction.EnqueueNote -> {
-                enqueue(QueuedCmd.Note(action.id))
-                if (action.committedBeforeAck) commits += "note:${action.id}"
-            }
-            is TurnRunnerAction.InjectTerminalAwait -> {
-                terminalAwait = action.callId
-                turnClock++
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueSteer -> enqueue(QueuedCmd.Steer(action.id))
-            is TurnRunnerAction.EnqueueResume -> enqueue(QueuedCmd.Resume(action.id))
-            is TurnRunnerAction.EnqueueReconfigure -> enqueue(QueuedCmd.Reconfigure(action.id, action.model))
-            is TurnRunnerAction.InjectPendingTool -> {
-                if (!leaseHeld && action.callId !in pendingTools) {
-                    pendingTools += action.callId
-                    if (turnClock > 0L) turnClock++
-                }
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.InjectPendingAwait -> {
-                if (!leaseHeld && pendingAwait == null) {
-                    pendingAwait = action.callId
-                    if (turnClock > 0L) turnClock++
-                }
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueAwaitTimeout -> enqueue(QueuedCmd.AwaitTimeout(action.id, action.callId))
-            is TurnRunnerAction.Drain -> applyDrain(action.cancelPoint, action.sampleOutcome, action.noteBeforeStop)
-            TurnRunnerAction.WatchdogEvict -> {
-                lastOutcome = when {
-                    leaseHeld -> {
-                        leaseHeld = false
-                        watchdogState = WatchdogState.ExpiredTurnClaim
-                        StepOutcome.WatchdogEvictedLease
+            try {
+                when (mode) {
+                    "cancel-on-clock" -> {
+                        assertFailsWith<TurnStopRequested> { runtime.drainControls { acquired++ } }
+                        val retained = rawStore.getTurnState(testAgent) as TurnState.Active
+                        assertNull(retained.turnClock)
+                        assertNull(retained.workBoundary)
+                        assertTrue(retained.phase is TurnPhase.Cancelling)
+                        assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
                     }
-                    watchdogState == WatchdogState.ExpiredTurnClaim -> StepOutcome.WatchdogEvictedLease
-                    watchdogState == WatchdogState.QueuedWork -> StepOutcome.WatchdogClaimedQueued
-                    else -> StepOutcome.WatchdogNoEntry
-                }
-            }
-        }
-    }
-
-    private fun enqueue(cmd: QueuedCmd) {
-        if (admittedIds.add(cmd.id)) {
-            queue += cmd
-        }
-        if (!leaseHeld && queue.isNotEmpty()) {
-            watchdogState = WatchdogState.QueuedWork
-        }
-        lastOutcome = StepOutcome.Ok
-    }
-
-    private fun applyDrain(cancelPoint: CancelPoint, initialSampleOutcome: SampleOutcome, noteBeforeStop: String?) {
-        if (leaseHeld) {
-            lastOutcome = StepOutcome.AlreadyActive
-            return
-        }
-        val initialPhase = effectivePhase()
-        if (initialPhase == ObservedPhase.Error && queue.isEmpty()) return park(initialPhase)
-        var fastPathHandled = false
-        var draining = false
-        while (true) {
-            val prePhase = effectivePhase()
-            val canSilentPark = prePhase == ObservedPhase.Empty ||
-                prePhase == ObservedPhase.AssistantFinal ||
-                prePhase == ObservedPhase.Error ||
-                prePhase == ObservedPhase.AwaitPending ||
-                (canRequestLlm(prePhase) && paused)
-            val selectedIndex = when {
-                prePhase == ObservedPhase.ToolPending -> -1
-                terminalAwait != null -> queue.indexOfFirst { it !is QueuedCmd.Note }
-                else -> queue.indexOfFirst { it is QueuedCmd.Note }.takeIf { it >= 0 }
-                    ?: queue.indexOfFirst { it !is QueuedCmd.Note }
-            }
-            val candidate = queue.getOrNull(selectedIndex)
-            val checkingIsolation = candidate is QueuedCmd.Reconfigure ||
-                (candidate is QueuedCmd.Note && queue.any { it is QueuedCmd.Reconfigure })
-            val parked = (checkingIsolation || draining) &&
-                prePhase != ObservedPhase.ToolPending && (prePhase != ObservedPhase.Resuming || paused)
-            if (!canSilentPark && !parked) break
-            if (selectedIndex < 0) {
-                if (!fastPathHandled && queue.isEmpty()) break
-                return park(prePhase)
-            }
-            when (val cmd = queue[selectedIndex]) {
-                is QueuedCmd.Note -> {
-                    consumed += queue.removeAt(selectedIndex).id
-                    if ("note:${cmd.id}" !in commits) commits += "note:${cmd.id}"
-                    fastPathHandled = true
-                }
-                is QueuedCmd.Reconfigure -> {
-                    if (!parked || cmd.model != activeModel || (canRequestLlm(prePhase) && !paused)) break
-                    draining = true
-                    consumed += queue.removeAt(selectedIndex).id
-                    fastPathHandled = true
-                }
-                is QueuedCmd.AwaitTimeout -> {
-                    if (prePhase == ObservedPhase.AwaitPending && cmd.callId == pendingAwait) break
-                    consumed += queue.removeAt(selectedIndex).id
-                    fastPathHandled = true
-                }
-                is QueuedCmd.Steer, is QueuedCmd.Resume -> break
-            }
-        }
-        turnClock++
-        leaseHeld = true
-        watchdogState = WatchdogState.QueuedWork
-
-        val pendingSampleInputs = mutableListOf<String>()
-        var cancelBeforeDequeueArmed = cancelPoint == CancelPoint.BeforeDequeue
-        var cancelDuringSampleArmed = cancelPoint == CancelPoint.DuringSample
-        var nextSampleOutcome = initialSampleOutcome
-
-        while (true) {
-            val phase = effectivePhase()
-            if (cancelBeforeDequeueArmed && queue.isNotEmpty()) {
-                // Top of drain loop checks active turn and reads controls before selectRunnable; Cancelling preempts here.
-                cancelActiveTurn()
-                return
-            }
-            if (phase != ObservedPhase.ToolPending && terminalAwait == null) flushNotes()
-            if (terminalAwait != null && queue.firstOrNull { it !is QueuedCmd.Note } is QueuedCmd.Steer) {
-                settleTerminal()
-                pendingAwait = null
-                basePhase = ObservedPhase.ToolCompleted
-                continue
-            }
-            val candidateIndex: Int = when {
-                phase == ObservedPhase.ToolPending -> -1
-                else -> queue.indexOfFirst { it !is QueuedCmd.Note }
-            }
-
-            if (candidateIndex >= 0) {
-                val cmd = queue.removeAt(candidateIndex)
-                consumed += cmd.id
-                when (cmd) {
-                    is QueuedCmd.Note -> error("Notes drain separately")
-                    is QueuedCmd.Steer -> {
-                        commits += "user:${cmd.id}"
-                        if (phase == ObservedPhase.AwaitPending) {
-                            pendingAwait = null
-                        }
-                        paused = false
-                        basePhase = ObservedPhase.UserMessage
-                        pendingSampleInputs += cmd.id
-                        continue
+                    "cancel-on-boundary" -> {
+                        assertFailsWith<TurnStopRequested> { runtime.drainControls { acquired++ } }
+                        assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+                        assertEquals(1, storage.getCommitsIn(1L..Long.MAX_VALUE).count { it.commit is Completed.Failure })
                     }
-                    is QueuedCmd.AwaitTimeout -> {
-                        if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
-                            pendingAwait = null
-                            paused = false
-                            basePhase = ObservedPhase.ToolCompleted
-                        }
-                        continue
+                    "lost-on-boundary" -> {
+                        assertFailsWith<TurnOwnershipLost> { runtime.drainControls { acquired++ } }
+                        assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+                        assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
                     }
-                    is QueuedCmd.Resume -> {
-                        val postPhase = effectivePhase()
-                        if (canRequestLlm(postPhase) || postPhase == ObservedPhase.AssistantFinal || postPhase == ObservedPhase.Error) {
-                            paused = false
-                            basePhase = ObservedPhase.Resuming
-                        }
-                        continue
-                    }
-                    is QueuedCmd.Reconfigure -> {
-                        val currentPhase = effectivePhase()
-                        val hadPending = pendingAwait != null || terminalAwait != null
-                        if (cmd.model == activeModel) {
-                            if (canRequestLlm(currentPhase) && !paused) {
-                                paused = true
-                                leaseHeld = false
-                                watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
-                                lastOutcome = StepOutcome.Finished
-                                return
-                            }
-                            continue
-                        }
-                        settleTerminal()
-                        if (pendingAwait != null) {
-                            pendingAwait = null
-                            basePhase = ObservedPhase.ToolCompleted
-                        }
-                        activeModel = cmd.model
-                        // ReconfigureExecution(resume=false) persists pausedThrough for runnable/settled states and parks.
-                        paused = canRequestLlm(currentPhase) || hadPending
-                        leaseHeld = false
-                        watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
-                        lastOutcome = StepOutcome.Finished
-                        return
+                    "unknown-on-boundary" -> {
+                        assertFailsWith<RecoverableTurnInterruptionException> { runtime.drainControls { acquired++ } }
+                        val retained = rawStore.getTurnState(testAgent) as TurnState.Active
+                        assertNotNull(retained.turnClock)
+                        assertNull(retained.workBoundary)
+                        assertTrue(storage.getCommitsIn(1L..Long.MAX_VALUE).none { it.commit is Completed.Failure })
                     }
                 }
+                assertEquals(0, acquired, mode)
+            } finally {
+                rawStore.close()
             }
+        }
+    }
 
-            val phaseAfterCmd = effectivePhase()
-            if (phaseAfterCmd == ObservedPhase.ToolPending) {
-                settleOrdinaryTools()
-                pendingSampleInputs.clear()
-                continue
+    test("safepoint priority drains notes without binding, defers notes behind terminal await, and flushes notes on stop") {
+        // 1. Committed note replayed before ACK keeps one source without opening a turn clock.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            var notifications = 0
+            val callbacks = object : TurnNotificationCallbacks {
+                override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
+                override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
             }
+            val frontier = storage.currentMainTrackFrontier()
+            store.enqueueControl(testAgent, TurnControl.ProgressNote("written", frontier.revertClock, "written"))
+            storage.appendProgressNoteIfAt(frontier.revertClock, frontier.turnClock, "written", "control:written")
+            try {
+                runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("No sample expected") }, callbacks).drainControls()
+                assertEquals(0L, storage.currentMainTrackFrontier().turnClock.value)
+                assertEquals(0, notifications)
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals(
+                    listOf("written"),
+                    storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { (it.commit as? IndexEvent.NoSteer.ProgressNote)?.message },
+                )
+            } finally {
+                store.close()
+            }
+        }
 
-            if (canRequestLlm(phaseAfterCmd)) {
-                if (paused) {
-                    return park(phaseAfterCmd)
-                }
-                if (cancelDuringSampleArmed) {
-                    noteBeforeStop?.let { enqueue(QueuedCmd.Note(it)) }
-                    // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
-                    cancelActiveTurn()
-                    return
-                }
-                sampleInputs += pendingSampleInputs.toList()
-                pendingSampleInputs.clear()
-                when (val outcome = nextSampleOutcome) {
-                    SampleOutcome.Finish -> {
-                        basePhase = ObservedPhase.AssistantFinal
+        // 2. Idle notes drain FIFO without opening a turn clock or leaving a Watchdog entry.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            var notifications = 0
+            val callbacks = object : TurnNotificationCallbacks {
+                override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
+                override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
+            }
+            store.enqueueControl(testAgent, TurnControl.ProgressNote("n1", RevertClock(0), "n1"))
+            store.enqueueControl(testAgent, TurnControl.ProgressNote("n2", RevertClock(0), "n2"))
+            try {
+                runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("No sample expected") }, callbacks).drainControls()
+                assertEquals(0L, storage.currentMainTrackFrontier().turnClock.value)
+                assertEquals(0, notifications)
+                assertEquals(
+                    listOf("n1", "n2"),
+                    storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { (it.commit as? IndexEvent.NoSteer.ProgressNote)?.message },
+                )
+                now.addAndGet(30_000L)
+                assertTrue(store.claimExpiredWatchdog().isEmpty())
+            } finally {
+                store.close()
+            }
+        }
+
+        // 3. PendingSpawnTerminalAwait defers notes until terminal settlement, then flushes notes before Steer.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(TurnStatus.Parked, Snapshot.PendingTools(listOf(pendingSpawnTerminalAwait("term"))))
+            store.enqueueControl(testAgent, TurnControl.ProgressNote("n1", RevertClock(0), "n1"))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> finalReplyGroup("after-term") }, object : TurnNotificationCallbacks {})
+            try {
+                runtime.drainControls()
+                assertEquals(1L, storage.currentMainTrackFrontier().turnClock.value)
+                assertEquals(listOf("n1"), store.listControlsWithVersion(testAgent).commands.map { it.commandId })
+                now.addAndGet(30_000L)
+                assertTrue(store.claimExpiredWatchdog().isEmpty())
+
+                store.enqueueControl(testAgent, steer("input"))
+                store.enqueueControl(testAgent, TurnControl.ProgressNote("n2", RevertClock(0), "n2"))
+                runtime.drainControls()
+
+                assertEquals(2L, storage.currentMainTrackFrontier().turnClock.value)
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                val order = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull {
+                    when (val commit = it.commit) {
+                        is StableSpawnTerminal -> "terminal:${commit.callId}"
+                        is IndexEvent.NoSteer.ProgressNote -> "note:${commit.message}"
+                        is StableUserMessage -> "user:${commit.content.filterIsInstance<ContentItem.InputText>().single().text}"
+                        is AssistantMessage.Final -> "final:${commit.text}"
+                        else -> null
                     }
-                    is SampleOutcome.ParkAwait -> {
-                        nextSampleOutcome = SampleOutcome.Finish
-                        pendingAwait = outcome.callId
+                }
+                assertEquals(listOf("terminal:term", "note:n1", "note:n2", "user:input", "final:after-term"), order)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
+            }
+        }
+
+        // 4. Stop during sampling flushes queued ProgressNote before TurnAborted and Completed.Failure.
+        run {
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val errors = mutableListOf<TurnError>()
+            val wrappedStore = object : TurnStore by store {
+                override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
+                    errors += error
+                    store.publishTurnError(agentId, error)
+                }
+            }
+            store.enqueueControl(testAgent, steer("input"))
+            val provider = ScriptedProvider { _, _ ->
+                store.enqueueControl(testAgent, TurnControl.ProgressNote("last", RevertClock(0), "last"))
+                val active = store.getTurnState(testAgent) as TurnState.Active
+                store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                throw CancellationException("stopped during sample")
+            }
+            try {
+                runCatching { runtimeForTest(storage, wrappedStore, provider, object : TurnNotificationCallbacks {}).drainControls() }
+                val order = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull {
+                    when (val commit = it.commit) {
+                        is StableUserMessage -> "user:${commit.content.filterIsInstance<ContentItem.InputText>().single().text}"
+                        is IndexEvent.NoSteer.ProgressNote -> "note:${commit.message}"
+                        is IndexEvent.Steer.TurnAborted -> "abort"
+                        is Completed.Failure -> "failure"
+                        else -> null
                     }
                 }
-                continue
+                assertEquals(listOf("user:input", "note:last", "abort", "failure"), order)
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals(listOf("stop" to "CANCELLED"), errors.map { it.kind to it.code })
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
             }
-
-            return park(phaseAfterCmd)
         }
     }
 
-    private fun park(phase: ObservedPhase) {
-        leaseHeld = false
-        watchdogState = WatchdogState.None
-        lastOutcome = if (phase == ObservedPhase.AwaitPending) StepOutcome.ParkedAwait else StepOutcome.Finished
-    }
+    test("safepoint cancellation keeps remaining FIFO controls intact before dequeue and during sample") {
+        // 1. Cancellation before dequeue preserves full [Steer, Resume, Reconfigure] FIFO for the next drain.
+        run {
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            var cancelBeforeDequeue = true
+            val store = object : TurnStore by rawStore {
+                override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot {
+                    val snapshot = rawStore.listRawControlsWithVersion(agentId)
+                    val active = rawStore.getTurnState(agentId) as? TurnState.Active
+                    if (cancelBeforeDequeue && active?.workBoundary != null && snapshot.entries.isNotEmpty()) {
+                        cancelBeforeDequeue = false
+                        rawStore.signalCancel(agentId, active.leaseId, TurnStopReason.Cancelled)
+                        throw TurnCancellingException()
+                    }
+                    return snapshot
+                }
+            }
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            rawStore.enqueueControl(testAgent, steer("s1"))
+            rawStore.enqueueControl(testAgent, TurnControl.Resume("r1"))
+            rawStore.enqueueControl(testAgent, reconfigureModelControl("cfg1", "m-after-cancel", resume = false))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("Reconfigure pauses before sample") }, object : TurnNotificationCallbacks {})
+            try {
+                runCatching { runtime.drainControls() }
+                assertEquals(listOf("s1", "r1", "cfg1"), rawStore.listControlsWithVersion(testAgent).commands.map { it.commandId })
+                assertEquals(1, storage.getCommitsIn(1L..Long.MAX_VALUE).count { it.commit is Completed.Failure })
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
 
-    fun observe(): TurnRunnerObservation = TurnRunnerObservation(
-        commits = commits.toList(),
-        phase = effectivePhase(),
-        queue = queue.map { it.id },
-        consumed = consumed.toList(),
-        leaseHeld = leaseHeld,
-        turnClock = turnClock,
-        activeModel = activeModel,
-        sampleInputs = sampleInputs.toList(),
-        errorCodes = errorCodes.toList(),
-        lastOutcome = lastOutcome,
-    )
-}
-
-private class DrainSignals : TurnNotificationCallbacks {
-    var wakes = 0
-    var notifications = 0
-    override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
-    override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
-}
-
-private class HookedTurnStore(
-    val delegate: InMemoryTurnStore,
-) : TurnStore by delegate {
-    var cancelBeforeNextDequeue: Boolean = false
-    val consumed = mutableListOf<String>()
-    val recordedErrors = mutableListOf<Pair<String, String>>()
-
-    override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot {
-        val snapshot = delegate.listRawControlsWithVersion(agentId)
-        val state = delegate.getTurnState(agentId) as? TurnState.Active
-        if (cancelBeforeNextDequeue && state?.turnClock != null && snapshot.entries.isNotEmpty()) {
-            cancelBeforeNextDequeue = false
-            delegate.signalCancel(agentId, state.leaseId)
-            throw TurnCancellingException()
+                runtime.drainControls()
+                assertTrue(rawStore.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals("m-after-cancel", storage.currentCodexModel())
+                assertTrue(storage.readDurablePosition().paused)
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+            } finally {
+                rawStore.close()
+            }
         }
-        return snapshot
-    }
 
-    override suspend fun ackControl(
-        agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?, expectedIndex: Int?,
-    ): Boolean {
-        val snapshot = delegate.listRawControlsWithVersion(agentId)
-        val acknowledged = delegate.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
-        if (acknowledged) {
-            val entry = snapshot.entries.firstOrNull { it.rawToken == rawToken }
-            if (entry is QueuedControlEntry.Valid) consumed += entry.control.commandId
+        // 2. Cancellation during sample preserves remaining [Steer, Reconfigure] FIFO for the next drain.
+        run {
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            store.enqueueControl(testAgent, steer("s1"))
+            var cancelled = false
+            val provider = ScriptedProvider { _, _ ->
+                if (!cancelled) {
+                    cancelled = true
+                    store.enqueueControl(testAgent, steer("s2"))
+                    store.enqueueControl(testAgent, reconfigureModelControl("cfg1", "m-after-s2", resume = false))
+                    val active = store.getTurnState(testAgent) as TurnState.Active
+                    store.signalCancel(testAgent, active.leaseId, TurnStopReason.Cancelled)
+                    throw CancellationException("stopped during sample")
+                }
+                error("Reconfigure pauses before second sample")
+            }
+            val runtime = runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {})
+            try {
+                runCatching { runtime.drainControls() }
+                assertEquals(listOf("s2", "cfg1"), store.listControlsWithVersion(testAgent).commands.map { it.commandId })
+                assertEquals(1, storage.getCommitsIn(1L..Long.MAX_VALUE).count { it.commit is Completed.Failure })
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+
+                runtime.drainControls()
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals("m-after-s2", storage.currentCodexModel())
+                assertTrue(storage.readDurablePosition().paused)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
+            }
         }
-        return acknowledged
     }
 
-    override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        val id = if (error.kind == "stop") "stop" else error.commandId
-        recordedErrors += id to error.code
-        delegate.publishTurnError(agentId, error)
+    test("safepoint ToolPending settles interrupted ordinary tools before FIFO controls and parks remaining AwaitPending") {
+        // 1. Interrupted ToolPending settles ordinary tool before draining queued Steer and Reconfigure in strict FIFO.
+        run {
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(TurnStatus.Interrupted, Snapshot.PendingTools(listOf(pendingReadMediaForTest("t1"))))
+            store.enqueueControl(testAgent, steer("s1"))
+            store.enqueueControl(testAgent, reconfigureModelControl("cfg1", "m-after-tool", resume = false))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("Paused by cfg1") }, object : TurnNotificationCallbacks {})
+            try {
+                runtime.drainControls()
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                val commits = storage.getCommitsIn(1L..Long.MAX_VALUE).map { it.commit }
+                val toolIdx = commits.indexOfFirst { it is AgentCommit.CompletedTool }
+                val userIdx = commits.indexOfFirst { it is StableUserMessage }
+                assertTrue(toolIdx in 0 until userIdx, "Interrupted ordinary tool must settle before Steer.")
+                assertEquals("m-after-tool", storage.currentCodexModel())
+                assertTrue(storage.readDurablePosition().paused)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
+            }
+        }
+
+        // 2. Mixed ToolPending (Await + ordinary tool) settles only the ordinary tool, parks AwaitPending without Watchdog, then wakes on AwaitTimeout.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(
+                TurnStatus.Interrupted,
+                Snapshot.PendingTools(listOf(pendingAwait("aw1"), pendingReadMediaForTest("t1"))),
+            )
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> finalReplyGroup("after-timeout") }, object : TurnNotificationCallbacks {})
+            try {
+                runtime.drainControls()
+                val midHead = storage.currentHead()
+                assertTrue(storage.getStateAt(midHead.revertClock, midHead.headIndex) is AgentState.AwaitPending)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+                now.addAndGet(30_000L)
+                assertTrue(store.claimExpiredWatchdog().isEmpty())
+
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.AwaitTimeout("aw1-timeout", midHead.revertClock, AwaitTimeoutAnchor.Builtin(midHead.revertClock.value, "aw1")),
+                )
+                runtime.drainControls()
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                val finals = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? AssistantMessage.Final }
+                assertEquals(listOf("after-timeout"), finals.map { it.text })
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
+            }
+        }
     }
-}
 
-private class TurnRunnerSut(
-    val runtime: AgentRuntime,
-    val rawStore: InMemoryTurnStore,
-    val store: HookedTurnStore,
-    val storage: MutableKodexAgentStorage,
-    val nowMs: AtomicLong,
-    private val sampleInputs: MutableList<List<String>>,
-    private val nextSampleState: SampleController,
-    private val signals: DrainSignals,
-) {
-    var lastOutcome: StepOutcome = StepOutcome.Ok
-        private set
-    var leakedChildrenCount: Int = 0
-        private set
-
-    suspend fun apply(action: TurnRunnerAction) {
-        when (action) {
-            is TurnRunnerAction.EnqueueNote -> {
-                val frontier = storage.currentMainTrackFrontier()
-                rawStore.enqueueControl(testAgent, TurnControl.ProgressNote(action.id, frontier.revertClock, action.id))
-                if (action.committedBeforeAck) {
-                    storage.appendProgressNoteIfAt(
-                        frontier.revertClock, frontier.turnClock, action.id, "control:${action.id}",
+    test("safepoint AwaitPending parks cleanly without watchdog or leaked children, wakes on Steer or Reconfigure, drains stale controls silently, and rejects Resume") {
+        // 1. Model emits await_event draft -> parks AwaitPending with no lease/Watchdog/leaked children -> wakes on Steer.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            store.enqueueControl(testAgent, steer("s1"))
+            var sampleCalls = 0
+            val provider = ScriptedProvider { _, _ ->
+                if (++sampleCalls == 1) {
+                    SampleGroup(
+                        parts = listOf(AssistantMessage.Commentary(listOf(ContentItem.OutputText("waiting")))),
+                        tools = listOf(
+                            PendingToolDraft.Await(
+                                PendingAwaitIntent("aw-park", arguments = AwaitEventArguments("Wait for wake", 10)),
+                            ),
+                        ),
                     )
+                } else {
+                    finalReplyGroup("resumed-after-await")
                 }
-                lastOutcome = StepOutcome.Ok
             }
-            is TurnRunnerAction.InjectTerminalAwait -> {
-                val frontier = storage.beginTurn().second
-                try {
-                    storage.append(Snapshot.PendingTools(listOf(pendingSpawnTerminalAwait(action.callId))))
-                } finally {
-                    storage.stopTurn(frontier.turnClock)
-                }
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueSteer -> {
-                rawStore.enqueueControl(testAgent, steer(action.id))
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueResume -> {
-                rawStore.enqueueControl(testAgent, TurnControl.Resume(action.id))
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueReconfigure -> {
-                rawStore.enqueueControl(
-                    testAgent,
-                    TurnControl.ReconfigureExecution(
-                        action.id,
-                        null,
-                        Target(config = LlmConfig.Codex("test-provider", OpenAiModelId(action.model), ReasoningEffort.Medium)),
-                        resume = false,
-                    ),
-                )
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.InjectPendingTool -> {
-                if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
-                    val current = storage.getPendingToolsAtOrNull(storage.latestIndex()).orEmpty()
-                    if (current.none { it is PendingReadMedia && it.callId == action.callId }) {
-                        val snapshot = Snapshot.PendingTools(current + pendingReadMediaForTest(action.callId))
-                        val frontier = storage.currentMainTrackFrontier()
-                        if (frontier.turnClock.value == 0L) {
-                            storage.append(snapshot)
-                        } else {
-                            val (_, nextFrontier) = storage.beginTurn(frontier.turnClock)
-                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot))
-                            storage.stopTurn(nextFrontier.turnClock)
-                        }
-                    }
-                }
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.InjectPendingAwait -> {
-                if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
-                    val current = storage.getPendingToolsAtOrNull(storage.latestIndex()).orEmpty()
-                    if (current.none { it is PendingAwait }) {
-                        val snapshot = Snapshot.PendingTools(current + pendingAwait(action.callId))
-                        val frontier = storage.currentMainTrackFrontier()
-                        if (frontier.turnClock.value == 0L) {
-                            storage.append(snapshot)
-                        } else {
-                            val (_, nextFrontier) = storage.beginTurn(frontier.turnClock)
-                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot))
-                            storage.stopTurn(nextFrontier.turnClock)
-                        }
-                    }
-                }
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.EnqueueAwaitTimeout -> {
-                rawStore.enqueueControl(
-                    testAgent,
-                    TurnControl.AwaitTimeout(action.id, storage.currentHead().revertClock, AwaitTimeoutAnchor.Builtin(storage.currentHead().revertClock.value, action.callId)),
-                )
-                lastOutcome = StepOutcome.Ok
-            }
-            is TurnRunnerAction.Drain -> {
-                val queue = rawStore.listControlsWithVersion(testAgent).commands
-                val before = storage.currentMainTrackFrontier()
-                val silent = queue.isNotEmpty() && queue.all { it is TurnControl.ProgressNote } &&
-                    when (storage.getStateAt(before.revertClock, before.mainTrackIndex)) {
-                        AgentState.Empty, is AgentState.AwaitPending, is AgentState.Completed -> true
-                        else -> false
-                    }
-                val wakes = signals.wakes
-                val notifications = signals.notifications
-                nextSampleState.noteBeforeStop = action.noteBeforeStop
-                store.cancelBeforeNextDequeue = action.cancelPoint == CancelPoint.BeforeDequeue
-                nextSampleState.cancelDuringSample = action.cancelPoint == CancelPoint.DuringSample
-                nextSampleState.nextOutcome = action.sampleOutcome
+            val runtime = runtimeForTest(storage, store, provider, object : TurnNotificationCallbacks {})
+            try {
                 val parentJob = currentCoroutineContext()[Job]
                 val childrenBefore = parentJob?.children?.toSet().orEmpty()
-                lastOutcome = try {
-                    runtime.drainControls()
-                    val head = storage.currentHead()
-                    val phase = storage.getStateAt(head.revertClock, head.headIndex)
-                    if (phase is AgentState.AwaitPending) StepOutcome.ParkedAwait else StepOutcome.Finished
-                } catch (_: TurnAlreadyActiveException) {
-                    StepOutcome.AlreadyActive
-                } catch (_: TurnCancellingException) {
-                    StepOutcome.Cancelled
-                } catch (_: CancellationException) {
-                    StepOutcome.Cancelled
-                } finally {
-                    store.cancelBeforeNextDequeue = false
-                    nextSampleState.cancelDuringSample = false
-                    nextSampleState.nextOutcome = SampleOutcome.Finish
-                    val childrenAfter = parentJob?.children?.toSet().orEmpty()
-                    leakedChildrenCount = (childrenAfter - childrenBefore).count { it.isActive }
-                }
-                if (silent) {
-                    assertEquals(before, storage.currentMainTrackFrontier())
-                    assertEquals(wakes, signals.wakes)
-                    assertEquals(notifications, signals.notifications)
-                }
-            }
-            TurnRunnerAction.WatchdogEvict -> {
-                nowMs.addAndGet(30_000L)
-                val claims = rawStore.claimExpiredWatchdog()
-                lastOutcome = when {
-                    claims.isEmpty() -> StepOutcome.WatchdogNoEntry
-                    claims.single().expiredTurn != null -> StepOutcome.WatchdogEvictedLease
-                    else -> {
-                        // Complete queued-only Watchdog handoff so subsequent Drain can acquire a turn lease.
-                        rawStore.wakeWatchdogWorkIfClaimed(claims.single())
-                        StepOutcome.WatchdogClaimedQueued
-                    }
-                }
+                runtime.drainControls()
+                val leaked = (parentJob?.children?.toSet().orEmpty() - childrenBefore).count { it.isActive }
+                assertEquals(0, leaked, "Parking on AwaitPending must not leak active child coroutines.")
+                val parkedHead = storage.currentHead()
+                assertTrue(storage.getStateAt(parkedHead.revertClock, parkedHead.headIndex) is AgentState.AwaitPending)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+                now.addAndGet(30_000L)
+                assertTrue(store.claimExpiredWatchdog().isEmpty())
+
+                store.enqueueControl(testAgent, steer("aw-park-wake"))
+                runtime.drainControls()
+                assertEquals(2, sampleCalls)
+                val finals = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull { it.commit as? AssistantMessage.Final }
+                assertEquals(listOf("resumed-after-await"), finals.map { it.text })
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
             }
         }
-    }
 
-    suspend fun observe(): TurnRunnerObservation {
-        val frontier = storage.currentMainTrackFrontier()
-        val state = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-        val settings = storage.getSettingsAt(frontier.mainTrackIndex)
-        val model = ((settings.runner as AgentRunnerSettings.Responses).providerConfig as Recorded.Current).value.model.value
-        val commands = rawStore.listControlsWithVersion(testAgent).commands.map { it.commandId }
-        val leaseHeld = rawStore.getTurnState(testAgent) is TurnState.Active
-        val sources = mutableSetOf<String>()
-        val commits = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull {
-            when (val commit = it.commit) {
-                is ArchivedLog.SwitchEvidence -> error("A control appended an archive-only log.")
-                is StableSpawnTerminal -> "terminal:${commit.callId}"
-                is IndexEvent.NoSteer.ProgressNote -> {
-                    sources += "control:${commit.message}"
-                    "note:${commit.message}"
-                }
-                is StableUserMessage -> "user:${commit.content.filterIsInstance<ContentItem.InputText>().single().text}"
-                is IndexEvent.Steer.TurnAborted -> "abort"
-                is Completed.Failure -> "failure"
-                else -> null
-            }
-        }
-        if (sources.isNotEmpty()) assertEquals(sources.toSet(), storage.findCommittedSourceEventIds(sources, frontier.revertClock))
-        return TurnRunnerObservation(
-            commits = commits,
-            phase = projectPhase(state),
-            queue = commands,
-            consumed = store.consumed.toList(),
-            leaseHeld = leaseHeld,
-            turnClock = frontier.turnClock.value,
-            activeModel = model,
-            sampleInputs = sampleInputs.toList(),
-            errorCodes = store.recordedErrors.toList(),
-            lastOutcome = lastOutcome,
-        )
-    }
-
-    fun close() {
-        rawStore.close()
-    }
-}
-
-private class SampleController {
-    var noteBeforeStop: String? = null
-    var cancelDuringSample: Boolean = false
-    var nextOutcome: SampleOutcome = SampleOutcome.Finish
-}
-
-private fun createTurnRunnerSut(
-    sampleStopReason: TurnStopReason = TurnStopReason.Cancelled,
-): TurnRunnerSut {
-    val now = AtomicLong(1_000L)
-    val signals = DrainSignals()
-    val rawStore = InMemoryTurnStore(nowMs = now::get, onWakeup = { signals.wakes++ })
-    val hookedStore = HookedTurnStore(rawStore)
-    val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-    val sampleInputs = mutableListOf<List<String>>()
-    val controller = SampleController()
-    val provider = ScriptedProvider { turn ->
-        if (controller.cancelDuringSample) {
-            controller.cancelDuringSample = false
-            controller.noteBeforeStop?.let {
-                rawStore.enqueueControl(testAgent, TurnControl.ProgressNote(it, currentFrontier().revertClock, it))
-            }
-            val active = rawStore.getTurnState(testAgent) as? TurnState.Active
-            if (active != null) {
-                rawStore.signalCancel(testAgent, active.leaseId, sampleStopReason)
-            }
-            awaitCancellation()
-        }
-        val frontier = currentFrontier()
-        val b = turn.beforeInputsIndex
-        val texts = if (b != null && b < frontier.mainTrackIndex) {
-            storage.getCommitsIn(
-                (b + 1)..frontier.mainTrackIndex,
-                setOf(CommitType.IndexEventSteer),
-                frontier.revertClock,
-            ).mapNotNull { it.commit as? StableUserMessage }.map { msg ->
-                msg.content.filterIsInstance<ContentItem.InputText>().single().text
-            }
-        } else {
-            emptyList()
-        }
-        sampleInputs += texts
-        when (val outcome = controller.nextOutcome) {
-            SampleOutcome.Finish -> {
-                commitModelResponse(
-                    frontier,
-                    listOf(
-                        AssistantMessage.Final(
-                            listOf(ContentItem.OutputText("ok-${sampleInputs.size}")),
-                            phase = MessagePhase.FinalAnswer,
-                        ),
-                    ),
+        // 2. Stale AwaitTimeout and no-op Reconfigure drain silently without advancing turnClock; model-changing Reconfigure settles AwaitPending and parks.
+        run {
+            val now = AtomicLong(1_000L)
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L, nowMs = now::get)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(TurnStatus.Parked, Snapshot.PendingTools(listOf(pendingAwait("aw-reconf"))))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("No sample expected") }, object : TurnNotificationCallbacks {})
+            try {
+                store.enqueueControl(
+                    testAgent,
+                    TurnControl.AwaitTimeout("stale-to", RevertClock(0), AwaitTimeoutAnchor.Builtin(0L, "other-await")),
                 )
-                RequestFinish.Finish
+                runtime.drainControls()
+                assertEquals(1L, storage.currentMainTrackFrontier().turnClock.value)
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+
+                store.enqueueControl(testAgent, reconfigureModelControl("cfg-aw", "m-after-aw", resume = false))
+                runtime.drainControls()
+                assertEquals(2L, storage.currentMainTrackFrontier().turnClock.value)
+                assertEquals("m-after-aw", storage.currentCodexModel())
+                assertTrue(storage.readDurablePosition().paused)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+                now.addAndGet(30_000L)
+                assertTrue(store.claimExpiredWatchdog().isEmpty())
+
+                store.enqueueControl(testAgent, reconfigureModelControl("cfg-noop", "m-after-aw", resume = false))
+                runtime.drainControls()
+                assertEquals(2L, storage.currentMainTrackFrontier().turnClock.value)
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+            } finally {
+                store.close()
             }
-            is SampleOutcome.ParkAwait -> {
-                controller.nextOutcome = SampleOutcome.Finish
-                commitModelResponse(frontier, listOf(Snapshot.PendingTools(listOf(pendingAwait(outcome.callId)))))
-                RequestFinish.Continue
+        }
+
+        // 3. Steer followed by Reconfigure(resume=false) on AwaitPending follows strict FIFO without sampling.
+        run {
+            val store = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(TurnStatus.Parked, Snapshot.PendingTools(listOf(pendingAwait("aw2"))))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("Reconfigure pauses before sample") }, object : TurnNotificationCallbacks {})
+            try {
+                store.enqueueControl(testAgent, steer("s1"))
+                store.enqueueControl(testAgent, reconfigureModelControl("cfg1", "m-after-await", resume = false))
+                runtime.drainControls()
+                assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals("m-after-await", storage.currentCodexModel())
+                assertTrue(storage.readDurablePosition().paused)
+                assertEquals(TurnState.NotActive, store.getTurnState(testAgent))
+            } finally {
+                store.close()
+            }
+        }
+
+        // 4. RL33 ControlLayer rejects Resume on AwaitPending with PRECONDITION_FAILED without clearing the pending wait.
+        run {
+            val rawStore = InMemoryTurnStore(leaseTtlMs = 30_000L)
+            val errors = mutableListOf<TurnError>()
+            val store = object : TurnStore by rawStore {
+                override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
+                    errors += error
+                    rawStore.publishTurnError(agentId, error)
+                }
+            }
+            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+            storage.seedTurnAndSeal(TurnStatus.Parked, Snapshot.PendingTools(listOf(pendingAwait("aw-block"))))
+            rawStore.enqueueControl(testAgent, TurnControl.Resume("res-blocked"))
+            val runtime = runtimeForTest(storage, store, ScriptedProvider { _, _ -> error("No sample expected") }, object : TurnNotificationCallbacks {})
+            try {
+                runtime.drainControls()
+                assertTrue(rawStore.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals(listOf("res-blocked" to "PRECONDITION_FAILED"), errors.map { it.commandId to it.code })
+                val head = storage.currentHead()
+                assertTrue(storage.getStateAt(head.revertClock, head.headIndex) is AgentState.AwaitPending)
+                assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+            } finally {
+                rawStore.close()
             }
         }
     }
 
-    val runtime = runtimeForTest(
-        storage = storage,
-        store = hookedStore,
-        provider = provider,
-        turnNotificationCallbacks = signals,
-    )
-    return TurnRunnerSut(runtime, rawStore, hookedStore, storage, now, sampleInputs, controller, signals)
-}
-
-private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
-    AgentState.Empty -> ObservedPhase.Empty
-    AgentState.UserMessage -> ObservedPhase.UserMessage
-    is AgentState.ToolPending -> ObservedPhase.ToolPending
-    is AgentState.AwaitPending -> ObservedPhase.AwaitPending
-    AgentState.ToolCompleted -> ObservedPhase.ToolCompleted
-    AgentState.Completed.Success -> ObservedPhase.AssistantFinal
-    AgentState.AssistantCommentary -> error("Unexpected AssistantCommentary in safepoint suite")
-    AgentState.Resuming -> ObservedPhase.Resuming
-    is AgentState.Completed.Failure -> ObservedPhase.Error
-}
-
-private fun pendingReadMediaForTest(id: String) = PendingReadMedia(
-    callId = id,
-    arguments = ReadMediaToolArguments(path = "step-$id.png"),
-)
-
-private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMapOf(
-    "committed-note-replayed-before-ack-keeps-one-source" to listOf(
-        TurnRunnerAction.EnqueueNote("written", committedBeforeAck = true),
-        TurnRunnerAction.Drain(),
-    ),
-    "idle-notes-drain-fifo-without-binding" to listOf(
-        TurnRunnerAction.EnqueueNote("n1"),
-        TurnRunnerAction.EnqueueNote("n2"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "terminal-parks-notes-until-settlement-before-steer" to listOf(
-        TurnRunnerAction.InjectTerminalAwait("term"),
-        TurnRunnerAction.EnqueueNote("n1"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EnqueueSteer("input"),
-        TurnRunnerAction.EnqueueNote("n2"),
-        TurnRunnerAction.Drain(),
-    ),
-    "stop-during-sample-flushes-note-before-abort-and-failure" to listOf(
-        TurnRunnerAction.EnqueueSteer("input"),
-        TurnRunnerAction.Drain(cancelPoint = CancelPoint.DuringSample, noteBeforeStop = "last"),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "cancelling-preempts-before-dequeue-keeps-fifo-queue" to listOf(
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-after-cancel"),
-        TurnRunnerAction.Drain(cancelPoint = CancelPoint.BeforeDequeue),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.Drain(),
-    ),
-    "cancelling-preempts-during-sample-keeps-remaining-fifo" to listOf(
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueSteer("s2"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-after-s2"),
-        TurnRunnerAction.Drain(cancelPoint = CancelPoint.DuringSample),
-        TurnRunnerAction.Drain(),
-    ),
-    "cancelling-preempts-toolpending-resume-bypass" to listOf(
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.EnqueueSteer("s2"),
-        TurnRunnerAction.Drain(cancelPoint = CancelPoint.BeforeDequeue),
-        TurnRunnerAction.Drain(),
-    ),
-    "toolpending-only-first-resume-bypasses-leading-steers" to listOf(
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueSteer("s2"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.EnqueueResume("r2"),
-        TurnRunnerAction.EnqueueSteer("s3"),
-        TurnRunnerAction.Drain(),
-    ),
-    "toolpending-resume-bypasses-mixed-prefix-before-timeout-settlement" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw"),
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueAwaitTimeout("timeout", "aw"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.Drain(),
-    ),
-    "toolpending-non-steer-before-resume-blocks-bypass" to listOf(
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-blocked"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "toolpending-head-reconfigure-settles-legacy-pending-and-runs-strict-fifo" to listOf(
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-settled-legacy"),
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg2", "m-applied"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.Drain(),
-    ),
-    "awaitpending-reconfigure-settles-and-parks-strict-fifo" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw-reconf"),
-        TurnRunnerAction.EnqueueReconfigure("cfg-aw", "m-after-aw"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "mixed-legacy-tool-and-await-reconfigure-settles-both-and-parks" to listOf(
-        TurnRunnerAction.InjectPendingTool("legacy-t"),
-        TurnRunnerAction.InjectPendingAwait("legacy-aw"),
-        TurnRunnerAction.EnqueueReconfigure("cfg-mixed", "m-mixed"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "reconfigure-steer-and-steer-reconfigure-and-consecutive-reconfigure" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw-seq"),
-        TurnRunnerAction.EnqueueReconfigure("cfg-a", "m-a"),
-        TurnRunnerAction.EnqueueSteer("s-mid"),
-        TurnRunnerAction.EnqueueReconfigure("cfg-b", "m-b"),
-        TurnRunnerAction.EnqueueReconfigure("cfg-b-noop", "m-b"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-    ),
-    "toolpending-mixed-await-resume-transitions-to-awaitpending-and-releases-lease" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw1"),
-        TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EnqueueAwaitTimeout("aw1-timeout", "aw1"),
-        TurnRunnerAction.Drain(),
-    ),
-    "awaitpending-parks-releases-lease-no-watchdog-and-wakes-on-event" to listOf(
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.Drain(sampleOutcome = SampleOutcome.ParkAwait("aw-park")),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EnqueueSteer("aw-park-wake"),
-        TurnRunnerAction.Drain(),
-    ),
-    "awaitpending-steer-preempts-parked-await-strict-fifo" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw2"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-after-await"),
-        TurnRunnerAction.Drain(),
-    ),
-    "strict-fifo-when-idle-no-resume-bypass" to listOf(
-        TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.Drain(),
-        TurnRunnerAction.EnqueueSteer("s2"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-mid"),
-        TurnRunnerAction.EnqueueResume("r1"),
-        TurnRunnerAction.EnqueueSteer("s3"),
-        TurnRunnerAction.Drain(),
-    ),
-)
-
-private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
-    val length = random.nextInt(12, 25)
-    var seq = 0
-    val models = listOf("model-a", "model-b", "model-c")
-    val waitCalls = mutableListOf("unmatched")
-    return List(length) {
-        val id = "cmd-${++seq}"
-        when (random.nextInt(100)) {
-            in 0..21 -> TurnRunnerAction.EnqueueSteer("s-$id")
-            in 22..35 -> TurnRunnerAction.EnqueueResume("r-$id")
-            in 36..44 -> TurnRunnerAction.EnqueueResume("retry-$id")
-            in 45..54 -> TurnRunnerAction.EnqueueReconfigure("cfg-$id", models[random.nextInt(models.size)])
-            in 55..63 -> TurnRunnerAction.InjectPendingTool("tool-$id")
-            in 64..70 -> TurnRunnerAction.InjectPendingAwait("await-$id".also(waitCalls::add))
-            in 71..77 -> TurnRunnerAction.EnqueueAwaitTimeout("timeout-$id", waitCalls.random(random))
-            in 78..91 -> {
-                val cancel = when (random.nextInt(10)) {
-                    0 -> CancelPoint.BeforeDequeue
-                    1 -> CancelPoint.DuringSample
-                    else -> CancelPoint.None
-                }
-                val sample = if (cancel == CancelPoint.None && random.nextInt(4) == 0) {
-                    SampleOutcome.ParkAwait("park-$id".also(waitCalls::add))
-                } else {
-                    SampleOutcome.Finish
-                }
-                TurnRunnerAction.Drain(cancelPoint = cancel, sampleOutcome = sample)
-            }
-            else -> TurnRunnerAction.WatchdogEvict
-        }
+    test("computeRetryDelayMs honors exponential jitter bounds, Retry-After floor, and maxDelayMs cap") {
+        val rng = Random(42)
+        val first = computeRetryDelayMs(retryNumber = 1, retryAfterMs = null, baseDelayMs = 1_000L, maxDelayMs = 30_000L, random = rng)
+        assertTrue(first in 900L..1_100L)
+        val withRetryAfter = computeRetryDelayMs(retryNumber = 1, retryAfterMs = 5_000L, baseDelayMs = 1_000L, maxDelayMs = 30_000L, random = rng)
+        assertEquals(5_000L, withRetryAfter)
+        val capped = computeRetryDelayMs(retryNumber = 20, retryAfterMs = 99_000L, baseDelayMs = 1_000L, maxDelayMs = 30_000L, random = rng)
+        assertEquals(30_000L, capped)
     }
 }

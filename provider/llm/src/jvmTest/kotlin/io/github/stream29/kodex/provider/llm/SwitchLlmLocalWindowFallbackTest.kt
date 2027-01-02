@@ -5,12 +5,11 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionCursor
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -21,13 +20,9 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.provider.llm.deepseek.DeepSeekResponses
 import io.github.stream29.kodex.provider.llm.responses.*
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
-import java.lang.reflect.Proxy
 import kotlin.test.*
 
 private fun codexSettings(
@@ -65,12 +60,16 @@ private fun executionTarget(
     catalogIdentity = Any(),
 )
 
-private fun localProvider(target: ProviderExecutionTarget): ResponsesLlmProvider {
-    val type = OpenAiClient::class.java
-    val noWire = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, _ ->
-        fail("Unexpected upstream operation: ${method.name}")
-    } as OpenAiClient
-    return ResponsesLlmProvider(noWire, providerResolver = { id -> target.takeIf { it.providerId == id } })
+private fun localPlanner(target: ProviderExecutionTarget): LlmWindowPlanner = createWindowPlanner(
+    toolSpecs = emptyList(),
+    providerResolver = { id -> target.takeIf { it.providerId == id } },
+    geminiProviderResolver = { null },
+)
+
+private fun AgentCommit.receiptDiagnosticsOrNull(): TokenCountDiagnostics? = when (this) {
+    is LlmRequestMeta.Response -> diagnostics
+    is StableResponsesObservation -> diagnostics
+    else -> null
 }
 
 val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartment.Concurrent }) {
@@ -91,46 +90,34 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             storage.appendAcp2878History()
             val owner = TestTurnOwner(storage)
             val frontier = owner.acquire()
-            // Keep the same turn and write fences. The storage-only fixture normally
-            // closes the control stream immediately and rejects streaming output.
-            val control = object : RequestControl by owner {
-                override fun observePreemptingControl() = MutableSharedFlow<Unit>()
-                override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T =
-                    block(ProviderStreamSink { })
-            }
-            val host = ModelRequest(owner, control, owner)
             val head = storage.currentHead()
-            val history = storage.modelWindowAt(TimelineHead(head.revertClock, head.headIndex), ResponsesWindowTypes + samplingEvidenceTypes)
+            val history = storage.modelWindowAt(TimelineHead(head.revertClock, head.headIndex), ResponsesWindowTypes)
             assertTrue(history.suffix.none { it.commit is StableResponsesObservation })
             assertEquals(1, history.suffix.count { it.commit is ArchivedLog })
             val evidence = history.responsesSlots()
             assertEquals(listOf<AgentCommit>(testUserMessage("continue")), evidence.split().active)
             assertTrue(evidence.split().closed.size > 2000)
-            assertFalse(history.samplingEvidence().blocksCompaction)
             val output = ResponseItem.Message(
                 role = MessageRole.Assistant,
                 content = listOf(ContentItem.OutputText("resumed-${config.model.value}")),
             )
-            val type = OpenAiClient::class.java
-            val upstream = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
-                // The JVM mangles the inline model ID and appends a continuation after beforeSend.
-                if (method.name.substringBefore('-') != "createResponse") fail("Unexpected upstream operation: ${method.name}")
-                val parameters = requireNotNull(args)
-                @Suppress("UNCHECKED_CAST")
-                val beforeSend = parameters[parameters.lastIndex - 1] as suspend () -> Unit
-                flow<ResponsesStreamEvent> {
-                    beforeSend()
-                    emit(ResponsesStreamEvent.Completed(Response("r-2878", output = listOf(output), endTurn = true)))
-                }
-            } as OpenAiClient
-            val provider = ResponsesLlmProvider(upstream, providerResolver = { id -> target.takeIf { it.providerId == id } })
-            val result = provider.reconfigure(
-                host, frontier, source, settings, testPrefix(), emptyList(), emptyList(), true, "switch-2878",
+            val upstream = testOpenAiClient(
+                onCreateResponse = { _, beforeSend ->
+                    flow {
+                        beforeSend?.invoke()
+                        emit(ResponsesStreamEvent.Completed(Response("r-2878", output = listOf(output), endTurn = true)))
+                    }
+                },
             )
-            assertIs<SwitchLlmResult.Applied>(result)
-            val group = storage.groupAt(storage.currentMainTrackFrontier().mainTrackIndex)
+            val planner = localPlanner(target)
+            val switchPlan = assertIs<SwitchWindowPlan.Apply>(
+                planner.planSwitch(AgentId(2878), source, settings, owner.modelInput(source)),
+            )
+            val switchPoint = assertNotNull(switchPlan.checkpoint)
+            val switchIdx = owner.commit(frontier, listOf(switchPlan.nextSettings, switchPoint, Resume()))
+            val group = storage.groupAt(switchIdx)
             assertTrue(group.none { it is ArchivedLog })
-            val point = group.filterIsInstance<CompactionPoint>().single().expandWindow()
+            val point = group.filterIsInstance<CompactionPoint>().single()
             val handoff = assertIs<CompactionPoint.Handoff>(point.artifact)
             assertEquals(head.headIndex, handoff.throughCommitIndex)
             assertEquals(history.suffix.last().partIndex, handoff.throughPartIndex)
@@ -143,23 +130,31 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             }
             assertSendable()
             storage.appendTestCommits(testUserMessage("x".repeat(100_000)))
-            val budget = AutoMaintenanceBudget()
-            assertEquals(AutoMaintenanceOutcome.Compacted, provider.maintainContext(
-                host, testPrefix(), AutoMaintenancePoint.AfterWorkSettled, budget, emptyList(),
-            ))
-            assertEquals(1, budget.handoffWrites)
+            val softPlan = assertIs<LocalCompactionPlan.Selected>(
+                planner.planLocalCompaction(AgentId(2878), owner.modelInput(), LocalCompactionCause.SoftAuto),
+            )
+            owner.commit(owner.currentFrontier(), listOf(softPlan.checkpoint))
             assertSendable()
-            assertIs<ManualCompactionStepResult.Unchanged>(provider.compactManual(host, testPrefix()))
+            assertEquals(
+                LocalCompactionPlan.Unchanged,
+                planner.planLocalCompaction(AgentId(2878), owner.modelInput(), LocalCompactionCause.Manual),
+            )
             storage.appendTestCommits(testUserMessage("y".repeat(100_000)))
-            assertIs<ManualCompactionStepResult.Compacted>(provider.compactManual(host, testPrefix()))
+            val manualPlan = assertIs<LocalCompactionPlan.Selected>(
+                planner.planLocalCompaction(AgentId(2878), owner.modelInput(), LocalCompactionCause.Manual),
+            )
+            owner.commit(owner.currentFrontier(), listOf(manualPlan.checkpoint))
             assertSendable()
             val before = storage.currentHead()
-            val outcome = provider.requestLlmStep(
-                host, ProviderTurn(resumeRequested = true), testPrefix(), continuation = null, budget = budget,
+            val provider = ResponsesLlmProvider(
+                client = upstream,
+                providerResolver = { id -> target.takeIf { it.providerId == id } },
+                agentId = AgentId(2878),
+                authority = testProviderAuthority(),
             )
-            val sampled = assertIs<SamplingOutcome.Finished>(outcome).response
-            assertEquals(RequestFinish.Finish, sampled.finish)
-            assertNull(sampled.batch)
+            val sampled = provider.sampleOnce(owner.modelInput(), ProviderStreamSink {})
+            assertTrue(sampled.tools.isEmpty())
+            owner.commit(owner.currentFrontier(), sampled.parts)
             val after = owner.currentFrontier()
             assertTrue(after.mainTrackIndex > before.headIndex)
             val written = storage.getCommitsIn(
@@ -168,42 +163,35 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             assertTrue(written.none { it.commit is ArchivedLog })
             val finalGroup = written.filter { it.commitIndex == after.mainTrackIndex }.map { it.commit }
             assertEquals(output.content, finalGroup.filterIsInstance<AssistantMessage.Final>().single().content)
-            val receipt = finalGroup.mapNotNull { it.responsesReceipt() }.single()
+            val receipt = finalGroup.mapNotNull { it.receiptDiagnosticsOrNull() }.single()
             assertEquals(config.model.value, receipt.requestedModel)
             val success = assertNotNull(receipt.responses)
             assertEquals("Success", success.outcome)
-            assertTrue(written.any { row ->
-                val dispatch = row.commit.responsesReceipt()?.responses
-                row.commitIndex > before.headIndex && row.commitIndex < after.mainTrackIndex &&
-                    dispatch?.outcome == "DispatchPending" && dispatch.logicalRequestId == success.logicalRequestId
-            })
             provider.close()
         }
     }
 
-    test("manual compaction keeps an empty, minimal or unresolved window without dispatch") {
+    test("manual compaction keeps an empty or minimal window without dispatch") {
         val settings = codexSettings()
         val target = executionTarget("codex", OpenAiResponsesProtocol.CodexApi, listOf(ModelInfo(
             slug = OpenAiModelId("gpt-5"), displayName = "gpt-5", contextWindow = 4096L,
             supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "medium")),
         ))).copy(compactionMode = ResponsesCompactionMode.LocalSummary())
-        val provider = localProvider(target)
+        val planner = localPlanner(target)
         val storage = InMemoryKodexAgentStorage(settings, AgentId(501))
         val owner = TestTurnOwner(storage)
         owner.acquire()
-        suspend fun unchanged(host: ModelRequest) {
+        suspend fun unchanged(interruptedPending: Boolean = false) {
             val head = storage.currentHead()
-            assertIs<ManualCompactionStepResult.Unchanged>(provider.compactManual(host, testPrefix()))
+            assertEquals(
+                LocalCompactionPlan.Unchanged,
+                planner.planLocalCompaction(AgentId(501), owner.modelInput(), LocalCompactionCause.Manual, interruptedPending = interruptedPending),
+            )
             assertEquals(head.headIndex, storage.currentHead().headIndex)
         }
-        unchanged(owner.modelRequest())
+        unchanged()
         storage.appendTestCommits(testUserMessage("short"))
-        unchanged(ModelRequest(owner, owner, owner, interruptedPending = true))
-        storage.appendTestCommits(testUserMessage("x".repeat(100_000)))
-        storage.appendTestCommits(StableResponsesObservation(TokenCountDiagnostics(
-            responses = ResponsesRequestDiagnostics("r", "codex", "2026-12-27T00:00:00Z", 1L, "OutcomeUnconfirmed", emptyList()),
-        )))
-        unchanged(owner.modelRequest())
+        unchanged(interruptedPending = true)
     }
 
     test("A to B to A retains the invalidation frontier and separates rejection costs without reopening the budget") {
@@ -230,22 +218,25 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         ))
         val owner = TestTurnOwner(storage)
         owner.acquire()
-        val budget = AutoMaintenanceBudget()
-        budget.rejectedCosts[binding.costDomain] = 600L
         val changed = resolveResponsesBinding(initial, a.copy(privateBindingGeneration = "other"))
         assertFailsWith<ProviderUnavailableException> { binding.requireSame(changed) }
-        assertEquals(changed.effectiveWindow, changed.ceiling(budget))
+        assertNotEquals(binding.costDomain, changed.costDomain)
+        assertEquals(600L, binding.handoffCapacity(rejectedCost = 600L))
+        assertEquals(changed.effectiveWindow, changed.handoffCapacity(rejectedCost = null))
         var current = initial
         for (target in listOf(b, a)) {
             val next = current.copy(runner = codexSettings(target.providerId).runner)
-            val result = assertIs<SwitchLlmResult.Applied>(localProvider(target).reconfigure(
-                owner.modelRequest(), owner.currentFrontier(), current, next, testPrefix(),
-                emptyList(), emptyList(), true, "switch-${target.providerId}",
-            ))
-            current = storage.groupAt(result.commitIndex).filterIsInstance<KodexAgentSettings>().single()
+            val plan = assertIs<SwitchWindowPlan.Apply>(
+                localPlanner(target).planSwitch(id, current, next, owner.modelInput(current)),
+            )
+            val commitIndex = owner.commit(
+                owner.currentFrontier(),
+                listOfNotNull<AgentCommit>(plan.nextSettings, plan.checkpoint, Resume()),
+            )
+            current = storage.groupAt(commitIndex).filterIsInstance<KodexAgentSettings>().single()
             assertTrue(assertNotNull(current.privateInvalidThrough) >= HistoryPosition(old, 1))
             val actual = resolveResponsesBinding(current, target)
-            assertEquals(if (target == a) 599L else actual.effectiveWindow, actual.ceiling(budget))
+            assertEquals(if (target == a) 600L else actual.effectiveWindow, actual.handoffCapacity(if (target == a) 600L else null))
             val head = storage.currentHead()
             val slots = storage.responsesSlots(TimelineHead(head.revertClock, head.headIndex))
             assertEquals(source, slots.work.single().privateBinding)
@@ -254,7 +245,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         }
     }
 
-    test("active overflow fits a bare boundary in all recovery modes; fixed cost and real uncertainty preserve the old window") {
+    test("active overflow fits a bare boundary in all recovery modes; fixed cost and disabled bare handoff preserve the old window") {
         val settings = codexSettings()
         val config = (settings.responsesRunner.providerConfig as Recorded.Current).value
         val protocol = OpenAiResponsesProtocol.CodexApi
@@ -262,38 +253,40 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val huge = testUserMessage("z".repeat(100_000))
         val evidence = ModelWindow(null, listOf(IndexedAgentCommit(1L, huge))).responsesSlots()
         val pointer = CompactionPoint.Handoff(1L, 0)
+        val bare = testCompactionPoint(pointer)
         for (cause in listOf(HandoffCause.Soft, HandoffCause.Manual, HandoffCause.Rejected, HandoffCause.Unreadable)) {
             val selected = window.select(evidence, pointer, null, cause, 4096L)
-            assertEquals(pointer, selected)
+            assertEquals(bare, selected)
             val after = ModelWindow(IndexedAgentCommit(2L, assertNotNull(selected)), emptyList()).responsesSlots()
             assertTrue(window.project(after).cost(protocol) < 4096L)
             assertNull(window.select(evidence, pointer, null, cause, 1L))
-            assertNull(window.select(evidence, pointer, null, cause, 4096L, blocksCompaction = true))
+            assertNull(window.select(evidence, pointer, null, cause, 4096L, allowBareHandoff = false))
         }
     }
 
-    test("fixed request overflow and unresolved dispatch both reject before invalidating the source cursor") {
+    test("fixed request overflow and unavailable target both reject before invalidating the source cursor") {
         val source = testResponsesSettings().copy(runner = AgentRunnerSettings.fresh(LlmConfig.Acp("client", emptyMap())))
         val target = codexSettings()
         val model = ModelInfo(
             slug = OpenAiModelId("gpt-5"), displayName = "gpt-5", contextWindow = 4096L,
             supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "medium")),
         )
-        val provider = localProvider(executionTarget("codex", OpenAiResponsesProtocol.CodexApi, listOf(model)))
-        for (pending in listOf(false, true)) {
+        val planner = localPlanner(executionTarget("codex", OpenAiResponsesProtocol.CodexApi, listOf(model)))
+        for (unavailable in listOf(false, true)) {
             val storage = InMemoryKodexAgentStorage(source, AgentId(507))
             val input = storage.appendTestCommits(testUserMessage("u".repeat(100_000)))
-            storage.appendTestCommits(Continuation.Acp("client", source.cwd, "session", input, emptySet()))
-            if (pending) storage.appendTestCommits(StableResponsesObservation(TokenCountDiagnostics(
-                responses = ResponsesRequestDiagnostics("r", "p", "2026-12-27T00:00:00Z", 1L, "DispatchPending", emptyList()),
-            )))
             val owner = TestTurnOwner(storage)
             val frontier = owner.acquire()
             val head = storage.currentHead()
-            val next = if (pending) target else target.copy(instructions = "x".repeat(100_000))
-            assertIs<SwitchLlmResult.Rejected>(provider.reconfigure(
-                owner.modelRequest(), frontier, source, next, testPrefix(), emptyList(), emptyList(), true, "switch",
-            ))
+            val cursor = AcpSessionCursor("client", source.cwd, "session", HistoryPosition(input, 0))
+            val next = if (unavailable) codexSettings(providerId = "missing") else target.copy(instructions = "x".repeat(100_000))
+            val rejected = assertIs<SwitchWindowPlan.Rejected>(
+                planner.planSwitch(AgentId(507), source, next, owner.modelInput(source, acpCursor = cursor)),
+            )
+            assertEquals(
+                if (unavailable) SwitchLlmRejection.TargetUnavailable.name else SwitchLlmRejection.MinimumCapacityExceeded.name,
+                rejected.code,
+            )
             assertEquals(frontier, owner.currentFrontier())
             assertEquals(head.headIndex, storage.currentHead().headIndex)
         }
@@ -304,7 +297,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val config = LlmConfig.Codex("provider", OpenAiModelId("model"), ReasoningEffort.Medium)
         val source = testResponsesSettings(cwd = cwd, runner = AgentRunnerSettings.Responses(
             Recorded.Legacy(FixedLegacyResponses(config.providerId, config.model)),
-            parallelToolCalls = true, installationId = "installation", sessionId = "session",
+            parallelToolCalls = false, installationId = "installation", sessionId = "session",
         ))
         var paired: LlmConfig.Responses? = config
         val admission = ExecutionAdmission(
@@ -314,7 +307,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             captureCatalogPair = { _, _ -> CatalogPairBasis(paired) {} },
         )
         val target = ExecutionConfigurationIntent.Target(config = config)
-        val prefs = ExecutionConfigurationIntent.ResponsesPreferences(parallelToolCalls = true)
+        val prefs = ExecutionConfigurationIntent.ResponsesPreferences(parallelToolCalls = false)
         for (intent in listOf(target, prefs, ExecutionConfigurationIntent.Workspace(cwd))) {
             assertTrue(admission.isUnchangedForSampling(source, intent))
             val admitted = admission.resolve(source, intent)
@@ -328,35 +321,33 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val independent = admission.resolve(source, target)
         assertFalse(independent.unchanged)
         assertNull(independent.settings.responsesRunner.sessionId)
+        assertTrue(independent.settings.responsesRunner.parallelToolCalls)
     }
 
-    test("expandWindow and retained projection strip SubagentCreated prompts without mutating containers") {
+    test("retained projection strips SubagentCreated prompts without mutating originals and rejects nested checkpoints") {
         val original = IndexEvent.NoSteer.SubagentCreated(AgentId(81), "worker", "private task")
         val projected = IndexEvent.NoSteer.SubagentCreated(AgentId(81), "worker")
         val legacy = IndexEvent.NoSteer.SubagentCreated(AgentId(82))
         val user = testUserMessage("keep")
         assertEquals(projected, original.toCompactionRetainedItemOrNull())
         assertEquals(legacy, legacy.toCompactionRetainedItemOrNull())
-        val summary = CompactionPoint.Summary("prior", listOf(user, original), "summary-id")
-        val singleBoundary = CompactionPoint.Repaired(listOf(CompactionPoint.Pruned(listOf(original, summary, legacy))))
-        val expanded = singleBoundary.expandWindow()
-        assertFalse(expanded.ambiguous)
-        assertEquals(listOf<CompactionRetainedItem>(projected, user, projected), expanded.history)
-        assertEquals(CompactionPoint.Summary("prior", emptyList(), "summary-id"), expanded.artifact)
-        assertEquals(listOf<AgentCommit>(legacy), expanded.active)
-        assertEquals(
-            expanded.history,
-            CompactionPoint.Pruned(listOf(CompactionPoint.Handoff(1L, 0, expanded.history))).expandWindow().history,
+        assertEquals(projected, original.checkpointItem())
+        val point = CompactionPoint(
+            retainedItems = listOf(user, original),
+            artifact = CompactionPoint.Summary("prior"),
+            active = listOf(legacy),
+            windowState = CompactionWindowState(v = 1),
         )
-        val multiBoundary = CompactionPoint.Repaired(
-            listOf(CompactionPoint.Pruned(listOf(original, summary, CompactionPoint.Handoff(12L, 4, listOf(original, legacy))))),
-        )
-        val ambiguous = multiBoundary.expandWindow()
-        assertTrue(ambiguous.ambiguous)
-        assertTrue(ambiguous.history.isEmpty())
-        assertNull(ambiguous.artifact)
+        val items = point.toResponseHistoryItems()
+        val text = items.filterIsInstance<ResponseItem.Message>().joinToString("\n") { msg ->
+            msg.content.filterIsInstance<ContentItem.InputText>().joinToString("\n") { it.text }
+        }
+        assertTrue("keep" in text)
+        assertFalse("private task" in text)
+        assertFailsWith<IllegalArgumentException> {
+            CompactionPoint(emptyList(), CompactionPoint.Handoff(12L, 4), listOf(point), CompactionWindowState(v = 1))
+        }
         assertEquals("private task", original.prompt)
-        assertEquals(listOf<AgentCommit>(original, summary, legacy), (singleBoundary.items.single() as CompactionPoint.Pruned).items)
     }
 
     test("ResponsesWindow strips untrusted private payloads, keeps readable history and work, and replaces closed work with one fresh Handoff") {
@@ -394,7 +385,6 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             ),
             groups = emptyList(),
             windowState = null,
-            ambiguous = false,
         )
         val projected = window.project(evidence)
         assertTrue(projected.input.none { it is ResponseItem.Compaction })
@@ -416,14 +406,12 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val assistantMessage = assertIs<ResponseItem.Message>(afterHandoff[2])
         assertEquals(MessageRole.Assistant, assistantMessage.role)
         assertEquals(assistant.content, assistantMessage.content)
-        val handoff = assertIs<CompactionPoint.Handoff>(
-            assertNotNull(window.select(evidence, CompactionPoint.Handoff(through.commitIndex, through.partIndex), null, HandoffCause.Manual, null)),
-        )
+        val handoff = assertNotNull(window.select(evidence, CompactionPoint.Handoff(through.commitIndex, through.partIndex), null, HandoffCause.Manual, null))
         assertEquals(
-            CompactionPoint.Handoff(
-                through.commitIndex,
-                through.partIndex,
-                listOf(user1, nativeRetained, ToolIntentTitle("read_media"), assistant),
+            CompactionPoint(
+                retainedItems = listOf(user1, nativeRetained, ToolIntentTitle("read_media"), assistant),
+                artifact = CompactionPoint.Handoff(through.commitIndex, through.partIndex),
+                active = emptyList(),
                 windowState = CompactionWindowState(v = 1, anchor = null, groups = emptyList()),
             ),
             handoff,
@@ -451,7 +439,6 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             work = listOf(ReplaySlot(user, delivered = true)),
             groups = emptyList(),
             windowState = null,
-            ambiguous = false,
         )
         val pureHandoff = ResponsesEvidence(
             history = emptyList(),
@@ -459,7 +446,6 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             work = emptyList(),
             groups = emptyList(),
             windowState = null,
-            ambiguous = false,
         )
         val withUnknown = ResponsesEvidence(
             history = emptyList(),
@@ -467,77 +453,25 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             work = listOf(ReplaySlot(unknown)),
             groups = emptyList(),
             windowState = null,
-            ambiguous = false,
         )
 
         assertNull(window.select(userOnly, pointer, null, HandoffCause.Manual, null))
         assertNull(window.select(userOnly, pointer, null, HandoffCause.Soft, null))
         assertNull(window.select(pureHandoff, pointer, null, HandoffCause.Manual, null))
-        assertEquals(pointer, window.select(withUnknown, pointer, null, HandoffCause.Manual, null))
+        assertEquals(testCompactionPoint(pointer), window.select(withUnknown, pointer, null, HandoffCause.Manual, null))
     }
 
     test("switches replace unreplayable windows and drop protected work only on hard overflow") {
         val settings = codexSettings()
-        val through = HistoryPosition(99L, 2)
         val user = testUserMessage("keep me")
         val oldHandoff = CompactionPoint.Handoff(12L, 0)
-        val tool = testCompletedTool(testFunctionCall("lookup", "c1"), "huge")
         val progress = IndexEvent.NoSteer.ProgressNote("step 2")
         val systemNote = IndexEvent.NoSteer.ProgressNote("system", systemNotice = true)
 
         val essential = listOf<CompactionRetainedItem>(user, progress, systemNote).essentialHandoffRetainedItems()
         assertEquals(listOf<CompactionRetainedItem>(progress), essential)
 
-        val baseCodec = ResponsesSwitchCodec({ 512L }, emptyList(), OpenAiResponsesProtocol.CodexApi, agentId = AgentId(1))
-        val rejectToolCodec = object : SwitchCodec by baseCodec {
-            override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean =
-                tool !in window && baseCodec.canReplay(window, target)
-        }
-
-        val unpreparedNoResumePlan = rejectToolCodec.switchPlan(
-            source = settings,
-            target = settings,
-            window = listOf(CompactionPoint.Pruned(listOf(user, oldHandoff)), tool),
-            through = through,
-            continuation = null,
-            retainedItems = essential,
-        )
-        val pointer = CompactionPoint.Handoff(99L, 2)
-        assertEquals(pointer, unpreparedNoResumePlan.checkpoint)
-        val unpreparedNoResume = rejectToolCodec.switchCommits(
-            source = settings,
-            target = settings,
-            window = listOf(CompactionPoint.Pruned(listOf(user, oldHandoff)), tool),
-            through = through,
-            continuation = null,
-            resume = false,
-            retainedItems = essential,
-        )
-        assertFalse(unpreparedNoResume.continuationReused)
-        assertEquals(listOf(settings, pointer), unpreparedNoResume.commits)
-
         val oversizedUser = testUserMessage("z".repeat(8096))
-        val unpreparedResumePlan = baseCodec.switchPlan(
-            source = settings,
-            target = settings,
-            window = listOf(oversizedUser),
-            through = through,
-            continuation = null,
-            retainedItems = essential,
-        )
-        assertEquals(pointer, unpreparedResumePlan.checkpoint)
-        val unpreparedResume = baseCodec.switchCommits(
-            source = settings,
-            target = settings,
-            window = listOf(oversizedUser),
-            through = through,
-            continuation = null,
-            resume = true,
-            retainedItems = essential,
-        )
-        assertFalse(unpreparedResume.continuationReused)
-        assertEquals(listOf(settings, pointer, Resume()), unpreparedResume.commits)
-
         val codexModel = ModelInfo(
             slug = OpenAiModelId("gpt-5"),
             displayName = "GPT-5",
@@ -545,8 +479,10 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             contextWindow = 1_000L,
         )
         val target = executionTarget("codex", OpenAiResponsesProtocol.CodexApi, listOf(codexModel))
+        val codec = ResponsesSwitchCodec(emptyList()) { id -> target.takeIf { it.providerId == id } }
+
         val deliveredStorage = InMemoryKodexAgentStorage(settings, agentId = AgentId(1))
-        deliveredStorage.appendTestCommits(CompactionPoint.Pruned(listOf(user, oldHandoff)))
+        deliveredStorage.appendTestCommits(testCompactionPoint(oldHandoff, retainedItems = listOf(user)))
         deliveredStorage.appendTestCommits(testAssistantMessage("a".repeat(4000)))
         val deliveredHead = deliveredStorage.appendTestCommits(
             StableResponsesObservation(
@@ -556,116 +492,106 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             ),
         )
         val deliveredFrontier = deliveredStorage.currentMainTrackFrontier()
-        val deliveredRows = deliveredStorage.modelWindowAt(deliveredHead, deliveredFrontier.revertClock)
         val deliveredWindow = deliveredStorage.modelWindowAt(
             TimelineHead(deliveredFrontier.revertClock, deliveredHead),
-            ResponsesWindowTypes + samplingEvidenceTypes,
+            ResponsesWindowTypes,
         )
         val deliveredThrough = deliveredWindow.suffix.last().position
-        val deliveredPrepared = ResponsesSwitchCodec(
-            tools = emptyList(),
-            protocol = OpenAiResponsesProtocol.CodexApi,
-            providerResolver = { id -> target.takeIf { it.providerId == id } },
-            agentId = AgentId(1),
-        ).prepare(
+        val deliveredPlan = codec.prepare(
             settings,
             settings,
-            FrozenSwitchWindow(
-                deliveredStorage, deliveredFrontier, deliveredHead, deliveredThrough, deliveredRows,
-                continuation = null, settled = emptyList(), prefixSource = null, resume = false,
+            ResponsesSwitchInput(
+                agentId = AgentId(1),
+                revertClock = deliveredFrontier.revertClock,
+                handoffThrough = deliveredThrough,
                 window = deliveredWindow,
+                storage = deliveredStorage,
             ),
         )
-        val deliveredPlan = assertNotNull(deliveredPrepared.preparedPlanOrNull())
-        val deliveredKind = assertIs<SwitchWindowKind.FreshWindow>(deliveredPlan.kind)
-        val freshHandoff = assertIs<CompactionPoint.Handoff>(deliveredPlan.checkpoint)
-        assertEquals(freshHandoff, deliveredKind.checkpoint)
+        val deliveredFresh = assertIs<ResponsesSwitchDecision.FreshWindow>(deliveredPlan.decision)
         // Oversized fresh assistant forces two-generation eviction of older user before itself, leaving a fitting Handoff.
         assertEquals(
-            CompactionPoint.Handoff(
-                deliveredThrough.commitIndex,
-                deliveredThrough.partIndex,
-                emptyList(),
+            CompactionPoint(
+                retainedItems = emptyList(),
+                artifact = CompactionPoint.Handoff(deliveredThrough.commitIndex, deliveredThrough.partIndex),
+                active = emptyList(),
                 windowState = CompactionWindowState(v = 1, anchor = null, groups = emptyList()),
             ),
-            freshHandoff,
+            deliveredFresh.checkpoint,
         )
-        val deliveredCommits = deliveredPrepared.switchCommits(
-            source = settings,
-            target = settings,
-            window = deliveredRows.map { it.commit },
-            through = deliveredThrough,
-            continuation = null,
-            resume = false,
-        )
-        assertFalse(deliveredCommits.continuationReused)
-        assertEquals(listOf(settings, freshHandoff), deliveredCommits.commits)
 
         val undeliveredStorage = InMemoryKodexAgentStorage(settings, agentId = AgentId(1))
         val undeliveredHead = undeliveredStorage.appendTestCommits(oversizedUser)
         val undeliveredFrontier = undeliveredStorage.currentMainTrackFrontier()
-        val undeliveredRows = undeliveredStorage.modelWindowAt(undeliveredHead, undeliveredFrontier.revertClock)
         val undeliveredWindow = undeliveredStorage.modelWindowAt(
             TimelineHead(undeliveredFrontier.revertClock, undeliveredHead),
-            ResponsesWindowTypes + samplingEvidenceTypes,
+            ResponsesWindowTypes,
         )
         val undeliveredThrough = undeliveredWindow.suffix.last().position
-        val undeliveredPrepared = ResponsesSwitchCodec(
-            tools = emptyList(),
-            protocol = OpenAiResponsesProtocol.CodexApi,
-            providerResolver = { id -> target.takeIf { it.providerId == id } },
-            agentId = AgentId(1),
-        ).prepare(
+        val undeliveredPlan = codec.prepare(
             settings,
             settings,
-            FrozenSwitchWindow(
-                undeliveredStorage, undeliveredFrontier, undeliveredHead, undeliveredThrough, undeliveredRows,
-                continuation = null, settled = emptyList(), prefixSource = null, resume = true,
+            ResponsesSwitchInput(
+                agentId = AgentId(1),
+                revertClock = undeliveredFrontier.revertClock,
+                handoffThrough = undeliveredThrough,
                 window = undeliveredWindow,
+                storage = undeliveredStorage,
             ),
         )
-        val undeliveredPlan = assertNotNull(undeliveredPrepared.preparedPlanOrNull())
-        val activePointer = CompactionPoint.Handoff(undeliveredThrough.commitIndex, undeliveredThrough.partIndex)
-        assertEquals(activePointer, undeliveredPlan.checkpoint)
-        val undeliveredCommits = undeliveredPrepared.switchCommits(
-            source = settings,
-            target = settings,
-            window = undeliveredRows.map { it.commit },
-            through = undeliveredThrough,
-            continuation = null,
-            resume = true,
+        val undeliveredFresh = assertIs<ResponsesSwitchDecision.FreshWindow>(undeliveredPlan.decision)
+        assertEquals(ResponsesProjectionTier.BareHandoff, undeliveredFresh.tier)
+        assertEquals(
+            testCompactionPoint(CompactionPoint.Handoff(undeliveredThrough.commitIndex, undeliveredThrough.partIndex)),
+            undeliveredFresh.checkpoint,
         )
-        assertFalse(undeliveredCommits.continuationReused)
-        assertEquals(listOf(settings, activePointer, Resume()), undeliveredCommits.commits)
     }
 
-    test("ResponsesSwitchCodec canReplay uses LlmConfig and never enables opaque private replay by default") {
+    test("ResponsesSwitchCodec validates target LlmConfig, strips foreign private content, and rejects legacy targets") {
         val user = testUserMessage("short message")
         val progress = IndexEvent.NoSteer.ProgressNote("progress")
-        val nestedPruned = CompactionPoint.Pruned(listOf(user, progress, CompactionPoint.Handoff(50L, 1)))
-        val nestedRepaired = CompactionPoint.Repaired(listOf(user, CompactionPoint.Handoff(50L, 1)))
-        val nestedNative = CompactionPoint.Pruned(listOf(CompactionPoint.Native(encryptedContent = "opaque"), user))
-        val nestedEncrypted = CompactionPoint.Repaired(listOf(StableReasoning(ResponseItem.Reasoning(encryptedContent = "secret")), user))
+        val handoffCp = testCompactionPoint(CompactionPoint.Handoff(50L, 1), retainedItems = listOf(user, progress))
+        val nativeCp = testCompactionPoint(CompactionPoint.Native(encryptedContent = "opaque"), active = listOf(user))
+        val encryptedCp = testCompactionPoint(active = listOf(StableReasoning(ResponseItem.Reasoning(encryptedContent = "secret")), user))
 
         val openAiSettings = codexSettings()
-        val openAiCodec = ResponsesSwitchCodec({ 1024L }, emptyList(), OpenAiResponsesProtocol.CodexApi, agentId = AgentId(1))
-        assertTrue(openAiCodec.canReplay(listOf(nestedPruned), openAiSettings))
-        assertTrue(openAiCodec.canReplay(listOf(nestedRepaired), openAiSettings))
-        assertFalse(openAiCodec.canReplay(listOf(nestedNative), openAiSettings))
-        assertFalse(openAiCodec.canReplay(listOf(nestedEncrypted), openAiSettings))
+        val codexModel = ModelInfo(
+            slug = OpenAiModelId("gpt-5"), displayName = "gpt-5", contextWindow = 4096L,
+            supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "m")),
+        )
+        val openAiTarget = executionTarget("codex", OpenAiResponsesProtocol.CodexApi, listOf(codexModel))
+        val openAiCodec = ResponsesSwitchCodec(emptyList()) { id -> openAiTarget.takeIf { it.providerId == id } }
 
         val deepSeekSettings = deepSeekSettings()
-        val deepSeekCodec = ResponsesSwitchCodec({ 1024L }, emptyList(), OpenAiResponsesProtocol.DeepSeekResponses, agentId = AgentId(1))
-        assertTrue(deepSeekCodec.canReplay(listOf(nestedPruned), deepSeekSettings))
-        assertTrue(deepSeekCodec.canReplay(listOf(nestedRepaired), deepSeekSettings))
-        assertFalse(deepSeekCodec.canReplay(listOf(nestedNative), deepSeekSettings))
-        assertFalse(deepSeekCodec.canReplay(listOf(nestedEncrypted), deepSeekSettings))
+        val dsModel = ModelInfo(
+            slug = OpenAiModelId("deepseek-v4-pro"), displayName = "ds", contextWindow = 4096L,
+            supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.High, "h")),
+        )
+        val deepSeekTarget = executionTarget("ds", OpenAiResponsesProtocol.DeepSeekResponses, listOf(dsModel))
+        val deepSeekCodec = ResponsesSwitchCodec(emptyList()) { id -> deepSeekTarget.takeIf { it.providerId == id } }
+
+        val through = HistoryPosition(2L, 0)
+        for (cp in listOf(handoffCp, nativeCp, encryptedCp)) {
+            val input = ResponsesSwitchInput(AgentId(1), RevertClock(0L), through, ModelWindow(IndexedAgentCommit(2L, cp), emptyList()))
+            val codexPlan = openAiCodec.prepare(deepSeekSettings, openAiSettings, input)
+            assertEquals(ResponsesSwitchDecision.ReplayWindow, codexPlan.decision)
+            if (cp.containsPrivateContent()) assertEquals(through, codexPlan.effectivePrivateInvalidThrough)
+            val dsPlan = deepSeekCodec.prepare(openAiSettings, deepSeekSettings, input)
+            assertEquals(ResponsesSwitchDecision.ReplayWindow, dsPlan.decision)
+            if (cp.containsPrivateContent()) assertEquals(through, dsPlan.effectivePrivateInvalidThrough)
+        }
 
         val legacySettings = KodexAgentSettings(
             cwd = AgentCwd("test-env", "."),
             runner = AgentRunnerSettings.Responses(Recorded.Legacy(FixedLegacyResponses("codex", OpenAiModelId("gpt-5")))),
         )
-        assertFalse(openAiCodec.canReplay(listOf(user), legacySettings))
+        assertFailsWith<SwitchTargetUnsupportedException> {
+            openAiCodec.prepare(
+                openAiSettings,
+                legacySettings,
+                ResponsesSwitchInput(AgentId(1), RevertClock(0L), through, ModelWindow(null, listOf(IndexedAgentCommit(2L, user)))),
+            )
+        }
     }
 
     test("resolveResponsesBinding enforces exact protocol family, special tiers, and legacy DeepSeek tier rejection") {
@@ -757,7 +683,6 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             ),
             groups = emptyList(),
             windowState = null,
-            ambiguous = false,
         )
         val window = ResponsesWindow(
             settings = settings,
@@ -794,24 +719,20 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
 
         val pointer = CompactionPoint.Handoff(5L, 0)
         val existingState = evidence.copy(windowState = CompactionWindowState(v = 1))
-        val replacedState = assertIs<CompactionPoint.Handoff>(
-            assertNotNull(window.select(existingState, pointer, null, HandoffCause.Rejected, null)),
-        )
+        val replacedState = assertNotNull(window.select(existingState, pointer, null, HandoffCause.Rejected, null))
+        assertEquals(pointer, replacedState.artifact)
         assertEquals(listOf<CompactionRetainedItem>(user, title), replacedState.retainedItems)
+        assertTrue(replacedState.active.isEmpty())
         assertEquals(CompactionWindowState(v = 1, anchor = null, groups = emptyList()), replacedState.windowState)
-        val blockedAmbiguous = evidence.copy(ambiguous = true)
-        assertEquals(pointer, window.select(blockedAmbiguous, pointer, null, HandoffCause.Rejected, null))
         val activeGroup = CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)
         val withActiveGroup = evidence.copy(
             work = listOf(ReplaySlot(user, origin = HistoryPosition(3L, 0), inbound = true)),
             groups = listOf(activeGroup),
         )
-        val prunedGroup = assertIs<CompactionPoint.Pruned>(
-            assertNotNull(window.select(withActiveGroup, pointer, null, HandoffCause.Rejected, null)),
-        )
-        assertEquals(listOf<AgentCommit>(user), prunedGroup.items.drop(1))
+        val prunedGroup = assertNotNull(window.select(withActiveGroup, pointer, null, HandoffCause.Rejected, null))
+        assertEquals(pointer, prunedGroup.artifact)
+        assertEquals(listOf<AgentCommit>(user), prunedGroup.active)
         assertEquals(CompactionWindowState(v = 1, anchor = null, groups = listOf(activeGroup)), prunedGroup.windowState)
-        assertNull(window.select(evidence, pointer, null, HandoffCause.Rejected, null, blocksCompaction = true))
 
         val newFormatLeafWindow = evidence.copy(
             history = listOf(testUserMessage("history ".repeat(100)), title),
@@ -819,10 +740,11 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             work = listOf(ReplaySlot(user, origin = HistoryPosition(3L, 0), delivered = true, inbound = true)),
         )
         val selected = assertNotNull(window.select(newFormatLeafWindow, pointer, null, HandoffCause.Manual, null))
-        val handoff = assertIs<CompactionPoint.Handoff>(selected)
-        assertEquals(CompactionWindowState(v = 1, anchor = 0, groups = emptyList()), handoff.windowState)
+        assertEquals(pointer, selected.artifact)
+        assertTrue(selected.active.isEmpty())
+        assertEquals(CompactionWindowState(v = 1, anchor = 0, groups = emptyList()), selected.windowState)
         // Shrinking retreats lower-priority ToolIntentTitle and older history while preserving the fresh inbound anchor.
-        assertEquals(listOf<CompactionRetainedItem>(user), handoff.retainedItems)
+        assertEquals(listOf<CompactionRetainedItem>(user), selected.retainedItems)
 
         val nonShrinking = evidence.copy(
             history = listOf(user, title),
@@ -848,31 +770,27 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val frontier = storage.currentMainTrackFrontier()
         val rows = storage.modelWindowAt(head, frontier.revertClock)
         val modelWindow = ModelWindow(null, rows)
-        val frozen = FrozenSwitchWindow(
-            storage, frontier, head, rows.last().position, rows,
-            continuation = null, settled = emptyList(),
-            prefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix },
-            window = modelWindow,
-        )
-        val codec = ResponsesSwitchCodec(
-            tools = emptyList(),
-            protocol = OpenAiResponsesProtocol.CodexApi,
-            providerResolver = { id -> target.takeIf { it.providerId == id } },
+        val switchInput = ResponsesSwitchInput(
             agentId = AgentId(9),
+            revertClock = frontier.revertClock,
+            handoffThrough = rows.last().position,
+            window = modelWindow,
+            prefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix },
+            storage = storage,
         )
+        val codec = ResponsesSwitchCodec(emptyList()) { id -> target.takeIf { it.providerId == id } }
 
         val legacyTarget = KodexAgentSettings(
             cwd = source.cwd,
             runner = AgentRunnerSettings.Responses(Recorded.Legacy(FixedLegacyResponses("codex", model))),
         )
         assertFailsWith<SwitchTargetUnsupportedException> {
-            codec.prepare(source, legacyTarget, frozen)
+            codec.prepare(source, legacyTarget, switchInput)
         }
 
         // Cost exceeds soft threshold (50) yet stays within effectiveWindow (9_500): must replay without cutting.
-        val prepared = codec.prepare(source, source, frozen)
-        val plan = assertNotNull(prepared.preparedPlanOrNull())
-        assertEquals(SwitchWindowKind.ReplayWindow, plan.kind)
+        val plan = codec.prepare(source, source, switchInput)
+        assertEquals(ResponsesSwitchDecision.ReplayWindow, plan.decision)
         assertNull(plan.checkpoint)
 
         // A text-only target cannot project the image group even with no retained history.
@@ -882,32 +800,44 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val imgHead = imgStorage.appendTestCommits(testCompletedTool(testFunctionCall("img", "c1"), "abc"))
         val imgFrontier = imgStorage.currentMainTrackFrontier()
         val imgRows = imgStorage.modelWindowAt(imgHead, imgFrontier.revertClock)
-        val imgFrozen = FrozenSwitchWindow(
-            imgStorage, imgFrontier, imgHead, imgRows.last().position, imgRows,
-            continuation = null, settled = emptyList(),
-            prefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix },
-            window = ModelWindow(null, imgRows),
-        )
-        val textOnlyCodec = ResponsesSwitchCodec(
-            tools = emptyList(),
-            protocol = OpenAiResponsesProtocol.CodexApi,
-            providerResolver = { id -> textOnlyTarget.takeIf { it.providerId == id } },
+        val imgInput = ResponsesSwitchInput(
             agentId = AgentId(10),
+            revertClock = imgFrontier.revertClock,
+            handoffThrough = imgRows.last().position,
+            window = ModelWindow(null, imgRows),
+            prefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix },
+            storage = imgStorage,
         )
-        val textPlan = assertNotNull(textOnlyCodec.prepare(source, source, imgFrozen).preparedPlanOrNull())
-        assertEquals(CompactionPoint.Handoff(imgHead, imgRows.last().partIndex), textPlan.checkpoint)
+        val textOnlyCodec = ResponsesSwitchCodec(emptyList()) { id -> textOnlyTarget.takeIf { it.providerId == id } }
+        val textPlan = textOnlyCodec.prepare(source, source, imgInput)
+        assertEquals(
+            testCompactionPoint(CompactionPoint.Handoff(imgHead, imgRows.last().partIndex)),
+            textPlan.checkpoint,
+        )
     }
 
-    test("CompactionPoint.Handoff keeps backward-compatible JSON encoding and round-trips retained items") {
-        val legacyJson = """{"type":"CompactionPoint.Handoff","through_commit_index":27,"through_part_index":0}"""
-        val decodedLegacy = assertIs<CompactionPoint.Handoff>(CommitType.CompactionPoint.decodePayloadJson(legacyJson))
-        assertEquals(CompactionPoint.Handoff(27L, 0, emptyList()), decodedLegacy)
-
+    test("CompactionPoint JSON encoding round-trips Handoff, Summary, Native, retained items, and active work") {
         val progressNote = IndexEvent.NoSteer.ProgressNote("Saved state")
-        val withRetained = CompactionPoint.Handoff(27L, 1, listOf(progressNote))
-        val roundTripped = assertIs<CompactionPoint.Handoff>(
-            CommitType.CompactionPoint.decodePayloadJson(withRetained.encodePayloadJson()),
+        val user = testUserMessage("active follow-up")
+        val cases = listOf(
+            testCompactionPoint(CompactionPoint.Handoff(27L, 0)),
+            CompactionPoint(
+                retainedItems = listOf(progressNote),
+                artifact = CompactionPoint.Handoff(27L, 1),
+                active = listOf(user),
+                windowState = CompactionWindowState(
+                    v = 1,
+                    groups = listOf(CompactionGroup(0, 1, CompactionRole.Inbound, CompactionDelivery.Pending)),
+                ),
+            ),
+            testCompactionPoint(CompactionPoint.Summary("summary text"), retainedItems = listOf(progressNote)),
+            testCompactionPoint(CompactionPoint.Native(encryptedContent = "opaque-cipher")),
         )
-        assertEquals(withRetained, roundTripped)
+        for (point in cases) {
+            val roundTripped = assertIs<CompactionPoint>(
+                CommitType.CompactionPoint.decodePayloadJson(point.encodePayloadJson()),
+            )
+            assertEquals(point, roundTripped)
+        }
     }
 }

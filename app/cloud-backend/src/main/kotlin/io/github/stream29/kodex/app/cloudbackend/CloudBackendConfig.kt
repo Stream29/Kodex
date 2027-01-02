@@ -4,9 +4,12 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
-import io.github.stream29.kodex.app.backend.persistence.CommandAdmissionRedisRoot
-import io.github.stream29.kodex.app.backend.persistence.validatePresealConfiguration
+import io.github.stream29.kodex.app.backend.persistence.DefaultEnvTerminalKeyPrefix as SharedDefaultEnvTerminalKeyPrefix
+import io.github.stream29.kodex.app.backend.persistence.ExpectedRedisKeyRoots
+import io.github.stream29.kodex.app.backend.persistence.validateRedisKeyRootsContract
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnAdmissionKeyPrefix as SharedDefaultTurnAdmissionKeyPrefix
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnExecutionKeyPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import java.net.URI
@@ -51,16 +54,12 @@ public data class CloudBackendServerConfig(
     public val workerProbePort: Int = DefaultWorkerProbePort,
     public val turnDrainTimeoutMs: Long = DefaultTurnDrainTimeoutMs,
     public val smtpConfigPath: String? = null,
-    /** Persistent read-only H3/maintenance pre-seal directive file path (API/All only; HU39 L50). */
-    public val presealFilePath: String? = null,
-    /** Writable disk emptyDir path persisting highest pre-seal generation across restarts (API/All only). */
-    public val presealStateFilePath: String? = null,
-    /** Optional local JSON status file path written atomically with pre-seal and in-flight join state (API/All only). */
-    public val presealStatusFilePath: String? = null,
-    /** Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when pre-seal is set). */
-    public val presealImageDigest: String? = null,
-    /** Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization (API/All only). */
-    public val presealBootstrapFilePath: String? = null,
+    /** Preserved stable Redis root for `:admission:{scope}:{commandId}` deduplication continuity. */
+    public val turnAdmissionKeyPrefix: String = DefaultTurnAdmissionKeyPrefix,
+    /** Preserved stable Redis root for `env-terminal:v30` metadata, leases, provenance, and tombstones. */
+    public val envTerminalKeyPrefix: String = DefaultEnvTerminalKeyPrefix,
+    /** Optional order-verified Redis key-root tuple that runtime roots must match verbatim. */
+    public val expectedOrderRedisRoots: ExpectedRedisKeyRoots? = null,
 ) {
     init {
         if (role != CloudBackendRole.All) {
@@ -96,25 +95,6 @@ public data class CloudBackendServerConfig(
                 "--smtp-config / KODEX_SMTP_CONFIG must not be blank or contain control characters."
             }
         }
-        if (role.runsApi) {
-            validatePresealConfiguration(
-                directivePath = presealFilePath,
-                statePath = presealStateFilePath,
-                statusPath = presealStatusFilePath,
-                imageDigest = presealImageDigest,
-                bootstrapAnchorPath = presealBootstrapFilePath,
-            )
-        } else {
-            require(
-                presealFilePath == null &&
-                    presealStateFilePath == null &&
-                    presealStatusFilePath == null &&
-                    presealImageDigest == null &&
-                    presealBootstrapFilePath == null,
-            ) {
-                "Pre-seal options apply only to API/All roles, not worker."
-            }
-        }
         require(sseMaxPerCredential > 0 && sseMaxPerCredential <= sseMaxPerInstance) {
             "SSE limits must satisfy 0 < sseMaxPerCredential <= sseMaxPerInstance."
         }
@@ -122,24 +102,36 @@ public data class CloudBackendServerConfig(
         require(port in 0..65535) { "Bind port must be in 0..65535: $port" }
         require(sessionTtlSeconds > 0L) { "sessionTtlSeconds must be positive: $sessionTtlSeconds" }
         require(turnKeyPrefix.trimEnd(':').isNotBlank()) { "turnKeyPrefix must not be blank." }
+        require(turnAdmissionKeyPrefix.trimEnd(':').isNotBlank()) { "turnAdmissionKeyPrefix must not be blank." }
+        require(envTerminalKeyPrefix.trimEnd(':').isNotBlank()) { "envTerminalKeyPrefix must not be blank." }
         require(turnLeaseTtlMs > 0L) { "turnLeaseTtlMs must be positive: $turnLeaseTtlMs" }
         require(turnClaimTtlMs > 0L) { "turnClaimTtlMs must be positive: $turnClaimTtlMs" }
         require(turnWatchdogIntervalMs > 0L) { "turnWatchdogIntervalMs must be positive: $turnWatchdogIntervalMs" }
         require(turnWakeupPrefetch >= 0) { "turnWakeupPrefetch must be non-negative: $turnWakeupPrefetch" }
         require(authReverifyIntervalMs > 0L) { "authReverifyIntervalMs must be positive: $authReverifyIntervalMs" }
-        require(commandAdmissionNamespace.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "Invalid command admission namespace." }
-        val turnPrefix = turnKeyPrefix.trimEnd(':')
-        val commandPrefix = "$CommandAdmissionRedisRoot:$commandAdmissionNamespace"
-        require(turnPrefix != commandPrefix && !commandPrefix.startsWith("$turnPrefix:") &&
-            !turnPrefix.startsWith("$commandPrefix:")) { "Redis turn and command admission prefixes must not overlap." }
+        validateRedisKeyRootsContract(
+            actual = redisKeyRoots(),
+            requireEnvTerminal = true,
+            expectedOrderRoots = expectedOrderRedisRoots,
+        )
     }
+
+    /** Returns this server configuration's normalized Redis key-root tuple. */
+    public fun redisKeyRoots(): ExpectedRedisKeyRoots = ExpectedRedisKeyRoots(
+        turnKeyPrefix = turnKeyPrefix,
+        turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+        envTerminalKeyPrefix = envTerminalKeyPrefix,
+        commandAdmissionNamespace = commandAdmissionNamespace,
+    )
 
     public companion object {
         public const val DefaultWorkerProbeHost: String = "0.0.0.0"
         public const val DefaultWorkerProbePort: Int = 8081
         public const val DefaultTurnDrainTimeoutMs: Long = 90_000L
         public const val DefaultBrowserSessionTtlSeconds: Long = 30L * 24L * 3600L
-        public const val DefaultTurnKeyPrefix: String = "kodex:turn"
+        public const val DefaultTurnKeyPrefix: String = DefaultTurnExecutionKeyPrefix
+        public const val DefaultTurnAdmissionKeyPrefix: String = SharedDefaultTurnAdmissionKeyPrefix
+        public const val DefaultEnvTerminalKeyPrefix: String = SharedDefaultEnvTerminalKeyPrefix
         public const val DefaultTurnLeaseTtlMs: Long = 5_000L
         public const val DefaultTurnClaimTtlMs: Long = 10_000L
         public const val DefaultTurnWatchdogIntervalMs: Long = 1_000L

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.acp.backend.AcpShellCommandResult
 import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
 import io.github.stream29.kodex.acp.backend.AcpUsageProbePort
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnExecutionKeyPrefix
 import io.github.stream29.kodex.app.backend.persistence.CloudByteStreams
 import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
@@ -29,9 +30,7 @@ import io.github.stream29.kodex.environment.host.EnvironmentDiagnostics
 import io.github.stream29.kodex.environment.host.EnvironmentEnvInjector
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
-import io.github.stream29.kodex.environment.host.ExternalPresealGate
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
-import io.github.stream29.kodex.environment.host.NoOpPresealGate
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.TerminalOutputPullResult
@@ -74,9 +73,7 @@ public class EnvironmentConnectionHub internal constructor(
     internal val namespace: String,
     internal val replicaId: String,
     internal val enableTerminalOutputPull: Boolean = true,
-    presealGate: ExternalPresealGate = NoOpPresealGate,
-    onEnvironmentStateChanged: () -> Unit = {},
-    onEnvironmentUnsettled: (String) -> Unit = {},
+    turnKeyPrefix: String = DefaultTurnExecutionKeyPrefix,
 ) {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + job)
@@ -84,6 +81,7 @@ public class EnvironmentConnectionHub internal constructor(
     internal val acp: RedisAcpBridges = RedisAcpBridges(
         ::currentChannel, owners, agentCliRegistry, scope, redis, bus, namespace, replicaId,
         backendUrlProvider = backendUrlProvider,
+        turnKeyPrefix = turnKeyPrefix,
     )
     private val stateLock = Any()
     internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
@@ -121,9 +119,6 @@ public class EnvironmentConnectionHub internal constructor(
             override fun forLog(failure: Throwable) = failure.forDiagnosticLog()
             override fun describe(failure: Throwable) = failure.businessDiagnostic()
         },
-        presealGate = presealGate,
-        onEnvironmentStateChanged = onEnvironmentStateChanged,
-        onEnvironmentUnsettled = onEnvironmentUnsettled,
     )
 
     private val pullRelay: RedisTerminalOutputPullRelay? = if (enableTerminalOutputPull) {

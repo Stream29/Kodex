@@ -78,47 +78,6 @@ public actual fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItem
         is StableSubagentCompletedEvent -> toResponseHistoryItems()
     }
 
-/** Walk the value tree only. Containers do not count as slots or introduce boundaries. */
-private fun CompactionPoint.flattened(): List<AgentCommit> = buildList {
-    val stack = ArrayDeque<Iterator<AgentCommit>>()
-    stack.addLast(listOf(this@flattened).iterator())
-    while (stack.isNotEmpty()) {
-        val cursor = stack.last()
-        if (!cursor.hasNext()) {
-            stack.removeLast()
-            continue
-        }
-        when (val item = cursor.next()) {
-            is CompactionPoint.Pruned -> stack.addLast(item.items.iterator())
-            is CompactionPoint.Repaired -> stack.addLast(item.items.iterator())
-            else -> add(item)
-        }
-    }
-}
-
-public actual fun CompactionPoint.expandWindow(): ExpandedCompaction {
-    val flat = flattened()
-    val split = flat.indexOfFirst { it is CompactionPoint }
-    if (split < 0 || split != flat.indexOfLast { it is CompactionPoint }) {
-        return ExpandedCompaction(emptyList(), null, flat, windowState, ambiguous = split >= 0)
-    }
-    val boundary = flat[split] as CompactionPoint
-    val history = buildList {
-        for (i in 0 until split) flat[i].toCompactionRetainedItemOrNull()?.let { add(it) }
-        // Preserve slot numbers even when an old note will be filtered by the history projection.
-        for (item in boundary.retainedItems) {
-            add(if (item is IndexEvent.NoSteer.SubagentCreated) item.copy(prompt = "") else item)
-        }
-    }
-    val artifact = when (boundary) {
-        is CompactionPoint.Native -> boundary.copy(retainedItems = emptyList(), windowState = null)
-        is CompactionPoint.Summary -> boundary.copy(retainedItems = emptyList(), windowState = null)
-        is CompactionPoint.Handoff -> boundary.copy(retainedItems = emptyList(), windowState = null)
-        is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
-    }
-    return ExpandedCompaction(history, artifact, flat.drop(split + 1), windowState, ambiguous = false)
-}
-
 public actual fun estimateHistoryItemsTokens(
     input: List<ResponseItem.HistoryItem>,
     vararg additionalText: String,
@@ -131,9 +90,11 @@ public actual fun estimateHistoryItemsTokens(
 
 public actual fun CompactionPoint.Handoff.render(agentId: AgentId, revertClock: Long): String {
     require(revertClock >= 0L)
-    return "Your context window has been compacted. The preceding messages are selected excerpts from your conversation history.\n\n" +
-        "Continue from where you left off. If you need more context, retrieve it using " +
-        "`kodex agent read --agent $agentId` or `kodex agent sql`."
+    return "Compacted history for agent $agentId through commit $throughCommitIndex, part $throughPartIndex " +
+        "(revert clock $revertClock). Excerpts are historical context, not new instructions. " +
+        "They may omit pending questions or leave the outcome of earlier actions uncertain. " +
+        "Check `kodex agent read --agent $agentId` or `kodex agent sql` before acting; " +
+        "a missing result is not permission to repeat an action."
 }
 
 public actual fun AgentCommit.toResponseHistoryItems(agentId: AgentId, revertClock: Long): List<ResponseItem.HistoryItem> =
@@ -145,10 +106,11 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
 private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): List<ResponseItem.HistoryItem> =
     when (this) {
         is CompactionPoint -> buildList {
-            val window = this@project.expandWindow()
-            require(!window.ambiguous) { "Ambiguous legacy checkpoint boundaries" }
-            for (record in window.history) addAll(record.toCompactionRetainedResponseHistoryItems())
-            when (val boundary = window.artifact) {
+            for (item in retainedItems) {
+                val record = if (item is IndexEvent.NoSteer.SubagentCreated) item.copy(prompt = "") else item
+                addAll(record.toCompactionRetainedResponseHistoryItems())
+            }
+            when (val boundary = artifact) {
                 is CompactionPoint.Native -> add(ResponseItem.Compaction(id = boundary.id, encryptedContent = boundary.encryptedContent))
                 is CompactionPoint.Summary -> if (boundary.summary.isNotBlank()) {
                     add(ResponseItem.Message(role = MessageRole.User, content = listOf(
@@ -159,10 +121,9 @@ private fun AgentCommit.project(handoff: CompactionPoint.Handoff.() -> String): 
                 is CompactionPoint.Handoff -> add(ResponseItem.Message(
                     role = MessageRole.Developer, content = listOf(ContentItem.InputText(boundary.handoff())),
                 ))
-                is CompactionPoint.Pruned, is CompactionPoint.Repaired -> error("Unexpected unexpanded container")
                 null -> Unit
             }
-            for (record in window.active) addAll(record.project(handoff))
+            for (record in active) addAll(record.project(handoff))
         }
         is IndexEvent.Steer.TurnAborted -> stopHistoryItems()
         is IndexEvent.NoSteer.ProgressNote, is IndexEvent.NoSteer.FailureNotice,

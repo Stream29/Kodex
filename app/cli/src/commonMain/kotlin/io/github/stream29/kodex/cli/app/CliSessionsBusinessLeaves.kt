@@ -189,7 +189,7 @@ internal fun CliBusinessLeafRegistryBuilder.registerSessionsLeaves() {
             throw CliBusinessUsageException("--agent, --all are mutually exclusive.")
         }
         if (all) {
-            val entries = context.global.listAllSchedules()
+            val entries = context.global.listAllSchedules().sortedBy { it.record.scheduleId }
             CliLocalOutput.scheduleListAll(entries)
         } else {
             val records = context.global.listAgentSchedules(

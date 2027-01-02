@@ -9,11 +9,29 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.provider.llm.LlmProvider
 import io.github.stream29.kodex.tool.contract.Tool
+import io.github.stream29.kodex.tool.spawnterminal.ScriptRunRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Clock
+
+/** Evidence for a single ticket. Frozen prevents future dispatch but says nothing about past execution. */
+public sealed interface BoundTerminalReadOnlyState {
+    public data class Exited(public val exit: DynamicEventBody.ScriptRunExited) : BoundTerminalReadOnlyState
+    public data class Dispatching(public val ticket: String) : BoundTerminalReadOnlyState
+    public data object TerminatedPendingAck : BoundTerminalReadOnlyState
+    public data object Frozen : BoundTerminalReadOnlyState
+    public data object ForeignTicket : BoundTerminalReadOnlyState
+    public data object MissingEvidence : BoundTerminalReadOnlyState
+    public data class Unavailable(public val reason: String) : BoundTerminalReadOnlyState
+}
+
+/** Read the durable exit and ticket without freezing, dispatching or extending its lifetime. */
+public fun interface BoundTerminalInspector {
+    public suspend fun inspect(ref: ScriptRunRef, dispatchTicket: String): BoundTerminalReadOnlyState
+}
 
 /**
  * Capabilities supplied by the host to compose an Agent runtime.
@@ -22,6 +40,7 @@ import kotlin.time.Clock
  */
 public data class KodexAgentDependencies(
     public val llm: LlmProvider,
+    public val inspectBoundTerminal: BoundTerminalInspector,
     /**
      * Built-in context source flags bound when this runtime is constructed.
      * Keep [AgentContextSourceSettings.customSources] empty when [customContextRoots] carries

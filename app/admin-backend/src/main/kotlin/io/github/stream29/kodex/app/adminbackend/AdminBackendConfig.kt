@@ -1,25 +1,15 @@
 package io.github.stream29.kodex.app.adminbackend
 
 import io.github.stream29.kodex.admin.contract.AdminRoutes
-import io.github.stream29.kodex.agentstorage.postgres.requireCanonicalPostgresAppVersion
-import io.github.stream29.kodex.app.backend.persistence.validatePresealConfiguration
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnAdmissionKeyPrefix as SharedDefaultTurnAdmissionKeyPrefix
+import io.github.stream29.kodex.agentturn.redis.DefaultTurnExecutionKeyPrefix
+import io.github.stream29.kodex.app.backend.persistence.ExpectedRedisKeyRoots
+import io.github.stream29.kodex.app.backend.persistence.validateRedisKeyRootsContract
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
 import io.github.stream29.kodex.auth.isLoopbackHost
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import java.io.File
-
-internal object AdminBackendBuildInfo {
-    val version: String by lazy {
-        val fromResource = AdminBackendBuildInfo::class.java.classLoader
-            ?.getResourceAsStream("kodex-admin-version.txt")
-            ?.bufferedReader(Charsets.UTF_8)
-            ?.use { it.readText().trim() }
-            ?.takeIf(String::isNotEmpty)
-            ?: error("Missing compiled version resource 'kodex-admin-version.txt'.")
-        requireCanonicalPostgresAppVersion(fromResource, "kodex-admin-version.txt")
-    }
-}
 
 public data class AdminBackendConfig(
     public val host: String = AdminRoutes.DefaultHost,
@@ -31,20 +21,14 @@ public data class AdminBackendConfig(
     public val staticDir: String? = null,
     public val sessionTtlSeconds: Long = AdminRoutes.DefaultSessionTtlSeconds,
     public val commandAdmissionNamespace: String = "default",
-    public val turnKeyPrefix: String = "kodex:turn",
+    public val turnKeyPrefix: String = DefaultTurnKeyPrefix,
     public val turnLeaseTtlMs: Long = 5_000L,
     public val turnClaimTtlMs: Long = 10_000L,
     public val adminToken: String,
-    /** Persistent read-only H3/maintenance pre-seal directive file path (HU39 L50). */
-    public val presealFilePath: String? = null,
-    /** Writable disk emptyDir path persisting highest pre-seal generation across restarts. */
-    public val presealStateFilePath: String? = null,
-    /** Optional local JSON status file path written atomically with pre-seal and in-flight join state. */
-    public val presealStatusFilePath: String? = null,
-    /** Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when pre-seal is set). */
-    public val presealImageDigest: String? = null,
-    /** Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization. */
-    public val presealBootstrapFilePath: String? = null,
+    /** Preserved stable Redis root for `:admission:{scope}:{commandId}` deduplication continuity. */
+    public val turnAdmissionKeyPrefix: String = DefaultTurnAdmissionKeyPrefix,
+    /** Optional order-verified Redis key-root tuple that runtime roots must match verbatim. */
+    public val expectedOrderRedisRoots: ExpectedRedisKeyRoots? = null,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -52,33 +36,36 @@ public data class AdminBackendConfig(
         require(sessionTtlSeconds in 60L..86_400L) {
             "sessionTtlSeconds must be between 60 and 86400: $sessionTtlSeconds"
         }
-        require(commandAdmissionNamespace.matches(Regex("[A-Za-z0-9_-]{1,64}"))) {
-            "Invalid command admission namespace."
-        }
-        require(turnKeyPrefix.trimEnd(':').isNotBlank()) { "turnKeyPrefix must not be blank." }
+        validateRedisKeyRootsContract(
+            actual = redisKeyRoots(),
+            requireEnvTerminal = false,
+            expectedOrderRoots = expectedOrderRedisRoots,
+        )
         require(adminToken.isNotBlank() && adminToken.length >= MinAdminTokenLength && '\u0000' !in adminToken) {
             "Admin bootstrap token must be at least $MinAdminTokenLength characters without NUL bytes."
         }
         if (publicBaseUrl != null) {
             parseNormalizedBackendEndpoint(publicBaseUrl.trim())
         }
-        validatePresealConfiguration(
-            directivePath = presealFilePath,
-            statePath = presealStateFilePath,
-            statusPath = presealStatusFilePath,
-            imageDigest = presealImageDigest,
-            bootstrapAnchorPath = presealBootstrapFilePath,
-        )
     }
+
+    /** Returns this admin configuration's Redis key-root tuple. */
+    public fun redisKeyRoots(): ExpectedRedisKeyRoots = ExpectedRedisKeyRoots(
+        turnKeyPrefix = turnKeyPrefix,
+        turnAdmissionKeyPrefix = turnAdmissionKeyPrefix,
+        envTerminalKeyPrefix = null,
+        commandAdmissionNamespace = commandAdmissionNamespace,
+    )
 
     override fun toString(): String =
         "AdminBackendConfig(host=$host, port=$port, tls=${tls != null}, insecureHttp=$insecureHttp, " +
-            "trustedProxies=${trustedProxies.size}, sessionTtlSeconds=$sessionTtlSeconds, " +
-            "presealConfigured=${presealFilePath != null}, adminToken=<redacted>)"
+            "trustedProxies=${trustedProxies.size}, sessionTtlSeconds=$sessionTtlSeconds, adminToken=<redacted>)"
 
     public companion object {
         public const val MinAdminTokenLength: Int = 16
         public const val MaxJsonBodyBytes: Int = 16_384
+        public const val DefaultTurnKeyPrefix: String = DefaultTurnExecutionKeyPrefix
+        public const val DefaultTurnAdmissionKeyPrefix: String = SharedDefaultTurnAdmissionKeyPrefix
     }
 }
 

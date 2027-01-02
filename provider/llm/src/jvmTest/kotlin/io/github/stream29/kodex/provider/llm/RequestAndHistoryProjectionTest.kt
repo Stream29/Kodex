@@ -10,6 +10,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
@@ -41,18 +42,23 @@ import kotlin.time.Instant
 
 val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("Responses sends full turn instructions separately from full history projection") {
-        val model = OpenAiModelId("deepseek-pro")
-        val settings = testResponsesSettings(model).copy(instructions = "configured")
         val prefix = "workspace-data".repeat(16)
-        val history = listOf(testUserMessage("question"))
-        for (protocol in listOf(OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi,
-            OpenAiResponsesProtocol.DeepSeekResponses)) {
-            val request = projectResponsesRequestInput(settings, { history }, prefix, emptyList(), protocol)
+        val evidence = ModelWindow(null, listOf(IndexedAgentCommit(2L, testUserMessage("question")))).responsesSlots()
+        val targets: List<Pair<LlmConfig.Responses, OpenAiResponsesProtocol>> = listOf(
+            LlmConfig.Codex("codex", OpenAiModelId("gpt-5"), ReasoningEffort.Medium) to OpenAiResponsesProtocol.ChatGptOAuth,
+            LlmConfig.Codex("codex", OpenAiModelId("gpt-5"), ReasoningEffort.Medium) to OpenAiResponsesProtocol.CodexApi,
+            LlmConfig.DeepSeek("ds", OpenAiModelId("deepseek-v4-pro"), ReasoningEffort.High) to OpenAiResponsesProtocol.DeepSeekResponses,
+        )
+        for ((config, protocol) in targets) {
+            val settings = testResponsesSettings(
+                runner = AgentRunnerSettings.Responses(Recorded.Current(config)),
+            ).copy(instructions = "configured")
+            val request = ResponsesWindow(settings, config, protocol, prefix, emptyList(), null, 0L).project(evidence)
             val user = assertIs<ResponseItem.Message>(request.input.single())
             assertEquals(MessageRole.User, user.role)
             assertEquals(listOf(ContentItem.InputText("question")), user.content)
             assertTrue(request.instructions.startsWith("configured") && request.instructions.endsWith(prefix))
-            val blank = projectResponsesRequestInput(settings, { history }, " ", emptyList(), protocol)
+            val blank = ResponsesWindow(settings, config, protocol, " ", emptyList(), null, 0L).project(evidence)
             assertEquals("configured", blank.instructions)
             assertEquals(request.input, blank.input)
             assertTrue(request.cost(protocol) > blank.cost(protocol))
@@ -78,8 +84,15 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             result = JsonPrimitive("Plan updated"),
             success = true,
         )
-        // Single-boundary legacy Repaired places pre-boundary items in retained history and post-boundary items in active work.
-        val window = listOf(CompactionPoint.Repaired(listOf(progress, CompactionPoint.Summary(""), fallback)))
+        // Unified CompactionPoint keeps retained history and active work strictly separated.
+        val window = listOf<AgentCommit>(
+            CompactionPoint(
+                retainedItems = listOf(progress),
+                artifact = CompactionPoint.Summary(""),
+                active = listOf(fallback),
+                windowState = CompactionWindowState(v = 1),
+            ),
+        )
         val responses = ModelHistoryProjection().project(window)
         assertEquals(3, responses.size)
         val progressMessage = assertIs<ResponseItem.Message>(responses.first())
@@ -87,8 +100,15 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         assertTrue(progress.message in assertIs<ContentItem.InputText>(progressMessage.content.single()).text)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
-        // Without a boundary, legacy Repaired treats items as current-segment active work, so ProgressNote is omitted.
-        val noBoundary = listOf(CompactionPoint.Repaired(listOf(progress, fallback)))
+        // Active-only CompactionPoint omits ProgressNote from active replay while retaining tool pairs.
+        val noBoundary = listOf<AgentCommit>(
+            CompactionPoint(
+                retainedItems = emptyList(),
+                artifact = null,
+                active = listOf(progress, fallback),
+                windowState = CompactionWindowState(v = 1),
+            ),
+        )
         val activeResponses = ModelHistoryProjection().project(noBoundary)
         assertEquals(2, activeResponses.size)
         assertTrue(activeResponses.none { it is ResponseItem.Message })
@@ -98,7 +118,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val part = projectGeminiHistory(rows, null).first().getValue("content").jsonArray.single().jsonObject
         assertTrue(progress.message in part.getValue("text").jsonPrimitive.content)
         fun handoff(id: Int, epoch: Long, commit: Long, partIndex: Int): String {
-            val point = CompactionPoint.Handoff(commit, partIndex)
+            val point = testCompactionPoint(CompactionPoint.Handoff(commit, partIndex))
             val item = assertIs<ResponseItem.Message>(ModelHistoryProjection(AgentId(id), epoch).project(listOf(point)).single())
             assertEquals(MessageRole.Developer, item.role)
             return assertIs<ContentItem.InputText>(item.content.single()).text
@@ -114,16 +134,23 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val stamp = Instant.parse("2026-12-19T00:00:00Z")
         val beforeIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:first", stamp)
         val before = storage.getFirstCommitsIn(beforeIdx..beforeIdx).single()
-        val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
+        val checkpoint = CompactionPoint(
+            retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote),
+            artifact = CompactionPoint.Native(encryptedContent = "opaque"),
+            active = emptyList(),
+            windowState = CompactionWindowState(v = 1),
+        )
         storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
         storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:third", stamp)
         val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
             storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
         }
-        val result = assertIs<CompactionPoint.Pruned>(storage.modelWindowAt(end, turn.revertClock).first().commit)
+        val result = assertIs<CompactionPoint>(storage.modelWindowAt(end, turn.revertClock).first().commit)
+        assertEquals(checkpoint.retainedItems, result.retainedItems)
+        assertEquals(checkpoint.artifact, result.artifact)
         assertEquals(
-            listOf(checkpoint, IndexEvent.NoSteer.ProgressNote("second"), IndexEvent.NoSteer.ProgressNote("first")),
-            result.items,
+            listOf<AgentCommit>(IndexEvent.NoSteer.ProgressNote("second"), IndexEvent.NoSteer.ProgressNote("first")),
+            result.active,
         )
     }
 
@@ -167,14 +194,40 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
     test("only state-track commits project into model input in order and persisted spawn_terminal replays cleanly") {
         val settings = testResponsesSettings()
         val user = StableUserMessage(listOf(ContentItem.InputText("real input")))
-        val checkpoint = CompactionPoint.Native(encryptedContent = "native checkpoint", retainedItems = listOf(user))
-        val cursor = Continuation.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote")
+        val binding = CompactionPrivateBinding(
+            protocol = OpenAiResponsesProtocol.CodexApi.name,
+            providerId = "test-provider",
+            model = "test-model",
+            cwd = settings.cwd,
+            generation = "gen-1",
+            agentId = AgentId(1),
+            revertClock = 0L,
+        )
+        val checkpoint = CompactionPoint(
+            retainedItems = listOf(user),
+            artifact = CompactionPoint.Native(encryptedContent = "native checkpoint"),
+            active = emptyList(),
+            windowState = CompactionWindowState(v = 1, privateBinding = binding),
+        )
+        val cursor = Continuation.Gemini("remote", "scope", "digest")
         val note = IndexEvent.NoSteer.ProgressNote("operator note, not a model message")
-        val projected = ModelHistoryProjection().project(listOf(
-            settings, Snapshot.PendingTools(emptyList()), cursor, checkpoint, StableRetry(1, "retry"),
-            LlmRequestMeta.Usage(42), AskUserSnapshot(emptyList()), Completed.Failure("error"), note,
-            Continuation.Invalid(), user,
-        ))
+        val projected = ModelHistoryProjection().project(
+            ModelWindow(
+                checkpoint = IndexedAgentCommit(1L, checkpoint),
+                suffix = listOf(
+                    IndexedAgentCommit(2L, settings),
+                    IndexedAgentCommit(3L, Snapshot.PendingTools(emptyList())),
+                    IndexedAgentCommit(4L, cursor),
+                    IndexedAgentCommit(5L, StableRetry(1, "retry")),
+                    IndexedAgentCommit(6L, LlmRequestMeta.Usage(42)),
+                    IndexedAgentCommit(7L, AskUserSnapshot(emptyList())),
+                    IndexedAgentCommit(8L, Completed.Failure("error")),
+                    IndexedAgentCommit(9L, note),
+                    IndexedAgentCommit(10L, Continuation.Invalid()),
+                    IndexedAgentCommit(11L, user),
+                ),
+            ),
+        )
         val input = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("real input")))
         assertEquals(listOf(input, ResponseItem.Compaction(encryptedContent = "native checkpoint"), input), projected)
 
@@ -234,7 +287,6 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val commitC2 = AssistantMessage.Commentary(content2, idB)
         val commitF2 = AssistantMessage.Final(content2, idB, MessagePhase.FinalAnswer)
         val commitEmptyC = AssistantMessage.Commentary(emptyContent, idEmpty)
-        val commitU = StableUserMessage(userContent)
         val commitO1 = StableReasoning(rawO1)
         val commitO2 = StableReasoning(rawO2)
         val commitR = StableReasoning(rawR)
@@ -243,7 +295,6 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val wireF1 = ResponseItem.Message(id = idA, role = MessageRole.Assistant, content = content1, phase = MessagePhase.FinalAnswer)
         val wireC2 = ResponseItem.Message(id = idB, role = MessageRole.Assistant, content = content2, phase = MessagePhase.Commentary)
         val wireF2 = ResponseItem.Message(id = idB, role = MessageRole.Assistant, content = content2, phase = MessagePhase.FinalAnswer)
-        val wireU = ResponseItem.Message(id = null, role = MessageRole.User, content = userContent, phase = null)
 
         data class HostedFixture(
             val label: String,
@@ -352,24 +403,17 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             add(TruthCase("A,c", listOf(msgA, msgC2), expectedCommits = listOf(commitC1, commitC2, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1, wireC2), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("c,c", listOf(msgC, msgC2), expectedCommits = listOf(commitC1, commitC2, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1, wireC2), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("f,c", listOf(msgF, msgC2), expectedCommits = listOf(commitC1, commitC2, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1, wireC2), expectCanRequestLlm = false, expectCanPark = true))
-            add(TruthCase("empty-assistant", listOf(msgEmpty), expectedCommits = listOf(commitEmptyC, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = emptyList(), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("empty-assistant,O", listOf(msgEmpty, rawO1), expectedCommits = listOf(commitEmptyC, commitO1, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(rawO1), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("A,empty-assistant", listOf(msgA, msgEmpty), expectedCommits = listOf(commitC1, commitEmptyC, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("f,empty-assistant", listOf(msgF, msgEmpty), expectedCommits = listOf(commitC1, commitEmptyC, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("empty-assistant,A", listOf(msgEmpty, msgA2), expectedCommits = listOf(commitEmptyC, commitF2), expectedPosition = commitF2, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireF2), expectCanRequestLlm = false, expectCanPark = true))
-            add(TruthCase("U", listOf(msgU), expectedCommits = listOf(commitU, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireU), expectCanRequestLlm = false, expectCanPark = true))
-            add(TruthCase("A,U,O", listOf(msgA, msgU, rawO1), expectedCommits = listOf(commitC1, commitU, commitO1, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireC1, wireU, rawO1), expectCanRequestLlm = false, expectCanPark = true))
-            add(TruthCase("U,A,O", listOf(msgU, msgA, rawO1), expectedCommits = listOf(commitU, commitF1, commitO1, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(wireU, wireF1, rawO1), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("O", listOf(rawO1), expectedCommits = listOf(commitO1, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = listOf(rawO1), expectCanRequestLlm = false, expectCanPark = true))
             add(TruthCase("R", listOf(rawR), expectedCommits = listOf(commitR, Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = emptyList(), expectCanRequestLlm = false, expectCanPark = true))
-            add(TruthCase("empty-output", emptyList(), expectedCommits = listOf(Completed.Success), expectedPosition = Completed.Success, expectedState = AgentState.Completed.Success, expectedReplay = emptyList(), expectCanRequestLlm = false, expectCanPark = true))
 
             // endTurn = false rows
             add(TruthCase("no-end A", listOf(msgA), endsTurn = false, expectedCommits = listOf(commitC1), expectedPosition = commitC1, expectedState = AgentState.AssistantCommentary, expectedReplay = listOf(wireC1), expectCanRequestLlm = true, expectCanPark = false))
             add(TruthCase("no-end f,O", listOf(msgF, rawO1), endsTurn = false, expectedCommits = listOf(commitC1, commitO1), expectedPosition = commitO1, expectedState = AgentState.AssistantCommentary, expectedReplay = listOf(wireC1, rawO1), expectCanRequestLlm = true, expectCanPark = false))
             add(TruthCase("no-end R", listOf(rawR), endsTurn = false, expectedCommits = listOf(commitR), expectedPosition = commitR, expectedState = AgentState.AssistantCommentary, expectedReplay = emptyList(), expectCanRequestLlm = true, expectCanPark = false))
-            add(TruthCase("no-end U", listOf(msgU), endsTurn = false, expectedCommits = listOf(commitU), expectedPosition = commitU, expectedState = AgentState.UserMessage, expectedReplay = listOf(wireU), expectCanRequestLlm = true, expectCanPark = false))
-            add(TruthCase("no-end empty", emptyList(), endsTurn = false, expectedCommits = emptyList(), expectedPosition = null, expectedState = AgentState.Empty, expectedReplay = emptyList(), expectCanRequestLlm = false, expectCanPark = false))
 
             // Hosted tool rows across all 3 H types
             for (h in hostedFixtures) {
@@ -443,9 +487,25 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             )
         }
 
+        // RL33: responses with no semantic output (empty or lone blank assistant) or unexpected user-role items are rejected.
+        val rejectedCases = listOf(
+            Triple("empty-assistant", listOf<ResponseItem.HistoryItem>(msgEmpty), true),
+            Triple("no-end empty-assistant", listOf<ResponseItem.HistoryItem>(msgEmpty), false),
+            Triple("empty-output", emptyList(), true),
+            Triple("no-end empty", emptyList(), false),
+            Triple("U", listOf<ResponseItem.HistoryItem>(msgU), true),
+            Triple("A,U,O", listOf<ResponseItem.HistoryItem>(msgA, msgU, rawO1), true),
+            Triple("U,A,O", listOf<ResponseItem.HistoryItem>(msgU, msgA, rawO1), true),
+            Triple("no-end U", listOf<ResponseItem.HistoryItem>(msgU), false),
+        )
         for (protocol in listOf(OpenAiResponsesProtocol.CodexApi, OpenAiResponsesProtocol.ChatGptOAuth)) {
             for (case in coreCases) {
                 verifyCase(protocol, case)
+            }
+            for ((label, items, endsTurn) in rejectedCases) {
+                assertFailsWith<IllegalStateException>("[${protocol.name}] $label") {
+                    responseCommits(items, protocol, emptyList(), endsTurn = endsTurn)
+                }
             }
         }
     }
@@ -494,6 +554,12 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         }
 
         // Empty and blank assistant variants (including explicit final_answer)
+        val priorCommentaryWire = ResponseItem.Message(
+            id = prior.id,
+            role = MessageRole.Assistant,
+            content = prior.content,
+            phase = MessagePhase.Commentary,
+        )
         for (blankParts in listOf(
             emptyList(),
             listOf(ContentItem.InputText("")),
@@ -506,17 +572,18 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         )) {
             val blank = ResponseItem.Message(id = msgId, role = MessageRole.Assistant, content = blankParts, phase = MessagePhase.FinalAnswer)
             val expectedBlank = AssistantMessage.Commentary(blankParts, msgId)
-            val (alone, _) = responseCommits(listOf(blank), protocol, emptyList())
-            assertEquals(listOf(expectedBlank, Completed.Success), alone)
+            assertFailsWith<IllegalStateException> {
+                responseCommits(listOf(blank), protocol, emptyList())
+            }
+
+            val (afterFinal, _) = responseCommits(listOf(prior, blank), protocol, emptyList())
+            assertEquals(listOf(priorCommentary, expectedBlank, Completed.Success), afterFinal)
             val expectedBlankReplay = if (blankParts.isEmpty()) {
                 emptyList()
             } else {
                 listOf(ResponseItem.Message(id = msgId, role = MessageRole.Assistant, content = blankParts, phase = MessagePhase.Commentary))
             }
-            assertEquals(expectedBlankReplay, ModelHistoryProjection().project(alone))
-
-            val (afterFinal, _) = responseCommits(listOf(prior, blank), protocol, emptyList())
-            assertEquals(listOf(priorCommentary, expectedBlank, Completed.Success), afterFinal)
+            assertEquals(listOf(priorCommentaryWire) + expectedBlankReplay, ModelHistoryProjection().project(afterFinal))
         }
 
         // Opaque reasoning variants: null or empty content with empty summary and non-blank ciphertext
@@ -545,6 +612,18 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         )
         for ((raw, normalizedEnc) in nonOpaqueCases) {
             val normalized = raw.copy(encryptedContent = normalizedEnc)
+            val expectStandaloneSemantic = normalizedEnc != null || raw.id?.value in setOf("r_sum", "r_text")
+            if (expectStandaloneSemantic) {
+                assertEquals(
+                    listOf(StableReasoning(normalized), Completed.Success),
+                    responseCommits(listOf(raw), protocol, emptyList()).first,
+                    raw.id?.value,
+                )
+            } else {
+                assertFailsWith<IllegalStateException>(raw.id?.value) {
+                    responseCommits(listOf(raw), protocol, emptyList())
+                }
+            }
             val (afterImplicit, _) = responseCommits(listOf(priorImplicit, raw), protocol, emptyList())
             assertEquals(listOf(priorImplicitCommentary, StableReasoning(normalized), Completed.Success), afterImplicit, raw.id?.value)
 

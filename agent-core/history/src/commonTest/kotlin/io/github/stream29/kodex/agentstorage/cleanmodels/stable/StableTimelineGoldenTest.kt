@@ -6,17 +6,21 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 private val indexGoldenInputs = listOf(
     """{"type":"IndexEvent.Steer.AskUserAnswered","ask_id":1,"arguments":{"questions":[{"id":"q1","header":"Scope","question":"Continue?","isOther":false,"isSecret":false,"isMultiSelect":false}]},"response":{"answers":{"q1":{"answers":["yes"]}}}}""",
     """{"type":"IndexEvent.Steer.UserMessage","content":[{"type":"input_text","text":"Synthetic"}]}""",
-    """{"type":"CompactionPoint.Native","encrypted_content":"synthetic","retained_items":[]}""",
-    """{"type":"CompactionPoint.Summary","summary":"Compacted summary","retained_items":[]}""",
+    """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Native","encrypted_content":"synthetic"},"active":[],"window_state":{"v":1}}""",
+    """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Summary","summary":"Compacted summary"},"active":[],"window_state":{"v":1}}""",
+    """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Handoff","through_commit_index":3,"through_part_index":1},"active":[],"window_state":{"v":1}}""",
+    """{"type":"CompactionPoint.Window","retained_items":[],"active":[],"window_state":{"v":1}}""",
     """{"type":"IndexEvent.Steer.TurnAborted","abort_reason":"cancelled","message":"User cancelled"}""",
 )
 
@@ -40,24 +44,64 @@ val stableTimelineGoldenTest by testSuite {
         assertFailsWith<SerializationException> { OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), title) }
     }
 
-    test("absent state stays absent and a versioned state survives all five checkpoint codecs") {
-        val old = listOf(
+    test("unified window checkpoint preserves versioned state, exposes display-only cuts, and rejects retired checkpoint tags") {
+        val cases = listOf(
+            Triple(
+                """{"type":"CompactionPoint.Window","retained_items":[],"active":[],"window_state":{"v":1}}""",
+                CompactionCut.None,
+                "Window.None",
+            ),
+            Triple(
+                """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Native","encrypted_content":"opaque"},"active":[],"window_state":{"v":1}}""",
+                CompactionCut.Native,
+                "Window.Native",
+            ),
+            Triple(
+                """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Summary","summary":"s"},"active":[],"window_state":{"v":1}}""",
+                CompactionCut.Summary("s"),
+                "Window.Summary",
+            ),
+            Triple(
+                """{"type":"CompactionPoint.Window","retained_items":[],"artifact":{"type":"Handoff","through_commit_index":3,"through_part_index":1},"active":[],"window_state":{"v":1}}""",
+                CompactionCut.Handoff(3, 1),
+                "Window.Handoff",
+            ),
+        )
+        for ((source, expectedCut, expectedCutTag) in cases) {
+            val point = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(source))
+            assertEquals(emptyList(), point.retainedItems)
+            assertEquals(emptyList(), point.active)
+            assertEquals(CompactionWindowState(v = 1), point.windowState)
+            val encoded = point.encodePayloadJsonElement().jsonObject
+            assertTrue("window_state" in encoded)
+            assertFalse("command_id" in encoded)
+            assertEquals(point, CommitType.CompactionPoint.decodePayloadJson(point.encodePayloadJson()))
+            assertEquals(expectedCut, point.cut)
+
+            val cutJson = OpenAiJsonCodec.encodeToJsonElement(HistoryIndexEvent.serializer(), point.cut).jsonObject
+            assertEquals(JsonPrimitive(expectedCutTag), cutJson["type"])
+            assertFalse("encrypted_content" in cutJson)
+            assertFalse("window_state" in cutJson)
+            assertFalse("retained_items" in cutJson)
+            assertFalse("active" in cutJson)
+            assertEquals(point.cut, OpenAiJsonCodec.decodeFromJsonElement(HistoryIndexEvent.serializer(), cutJson))
+            assertFailsWith<SerializationException> {
+                OpenAiJsonCodec.decodeFromString(HistoryIndexEvent.serializer(), source)
+            }
+        }
+
+        val retired = listOf(
             """{"type":"CompactionPoint.Native","encrypted_content":"opaque","command_id":"c"}""",
             """{"type":"CompactionPoint.Summary","summary":"s","command_id":"c"}""",
             """{"type":"CompactionPoint.Handoff","through_commit_index":3,"through_part_index":1}""",
             """{"type":"CompactionPoint.Pruned","items":[]}""",
             """{"type":"CompactionPoint.Repaired","items":[]}""",
+            """{"type":"CompactionPoint.Window","retained_items":[],"active":[]}""",
         )
-        for (source in old) {
-            val point = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(source))
-            assertEquals(emptyList(), point.retainedItems)
-            assertFalse("window_state" in point.encodePayloadJsonElement().jsonObject)
-            val versioned = source.dropLast(1) + ""","window_state":{"v":1}}"""
-            val decoded = assertIs<CompactionPoint>(CommitType.CompactionPoint.decodePayloadJson(versioned))
-            assertEquals(CompactionWindowState(v = 1), decoded.windowState)
-            assertEquals(decoded, CommitType.CompactionPoint.decodePayloadJson(decoded.encodePayloadJson()))
-            assertEquals(point.cut, decoded.cut)
-            assertEquals(point.commandId, decoded.commandId)
+        for (source in retired) {
+            assertFailsWith<SerializationException> {
+                CommitType.CompactionPoint.decodePayloadJson(source)
+            }
         }
     }
 

@@ -58,7 +58,10 @@ public class RedisTurnWakeups(
     public val managedRetention: Boolean = false,
 ) : AutoCloseable {
     init {
-        require(streamKey.isNotBlank()) { "streamKey must not be blank." }
+        require(streamKey == DEFAULT_STREAM_KEY) {
+            "v0.24.0 RedisTurnWakeups streamKey is fixed to '$DEFAULT_STREAM_KEY' " +
+                "(refusing legacy or custom stream '$streamKey')."
+        }
         require(consumerGroup.isNotBlank()) { "consumerGroup must not be blank." }
         require(consumerName.isNotBlank()) { "consumerName must not be blank." }
         require(blockTimeoutMs > 0L) { "blockTimeoutMs must be positive, got $blockTimeoutMs." }
@@ -403,8 +406,20 @@ public class RedisTurnWakeups(
     }
 
     public companion object {
-        public const val DEFAULT_STREAM_KEY: String = "kodex:turn:wakeups"
+        /** Canonical v0.24.0 Redis Turn execution root separating leases, controls, Watchdog, wakeups, streaming, and events. */
+        public const val DEFAULT_TURN_KEY_PREFIX: String = "v24:kodex:turn"
+        public const val DEFAULT_STREAM_KEY: String = "$DEFAULT_TURN_KEY_PREFIX:wakeups"
         public const val DEFAULT_CONSUMER_GROUP: String = "kodex-turn-workers"
+
+        /** Derives the single wakeup stream key under [turnKeyPrefix] (strictly fixed to v0.24.0 execution root). */
+        public fun streamKeyFor(turnKeyPrefix: String): String {
+            val normalized = turnKeyPrefix.trimEnd(':')
+            require(normalized == DEFAULT_TURN_KEY_PREFIX) {
+                "v0.24.0 Redis turnKeyPrefix is fixed to '$DEFAULT_TURN_KEY_PREFIX' " +
+                    "(refusing legacy or custom prefix '$normalized')."
+            }
+            return DEFAULT_STREAM_KEY
+        }
         public const val FIELD_AGENT_ID: String = "agent_id"
         public const val DEFAULT_BLOCK_TIMEOUT_MS: Long = 1_000L
         public const val DEFAULT_MIN_IDLE_CLAIM_MS: Long = 10_000L

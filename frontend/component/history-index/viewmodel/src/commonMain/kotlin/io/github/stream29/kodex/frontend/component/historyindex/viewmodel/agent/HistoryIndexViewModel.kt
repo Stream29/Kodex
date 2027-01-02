@@ -498,7 +498,7 @@ private fun HistoryDisplayRow.toHistoryIndexEntryOrNull(agentId: AgentId): Histo
     }
 
     return when (event) {
-        is CompactionCut.Native, is CompactionCut.Handoff, is CompactionCut.Pruned, is CompactionCut.Repaired ->
+        is CompactionCut.Native, is CompactionCut.Handoff, is CompactionCut.None ->
             entry(
                 summary = "Context compacted",
                 content = "Context compacted",

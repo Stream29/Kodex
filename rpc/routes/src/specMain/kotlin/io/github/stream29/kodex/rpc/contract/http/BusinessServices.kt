@@ -9,13 +9,14 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogInvalidation
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.WorkspaceSubscribeRequest
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -158,21 +159,30 @@ public interface GlobalBusiness {
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope? = null): EnvironmentShellCatalog
     /** Best-effort errors from all agents, with no initial value or replay. */
     public fun turnErrors(): Flow<AgentTurnError>
-    public fun unifiedSessionCatalogNonce(): Flow<Long>
 
-    /** Owner-filtered scoped catalog invalidations (G146). */
-    public fun sessionCatalogInvalidations(): Flow<CatalogInvalidation> =
-        throw UnsupportedOperationException("Scoped catalog invalidations are not available.")
+    /**
+     * Opens strictly one real G168 personal workspace state stream (`POST /api/session-catalog/state/changes`,
+     * §4.1–§4.3).
+     *
+     * Does not consume or advance reducer cursors inside the HTTP transport and does not replay a
+     * cached request body across reconnects; callers must construct a fresh
+     * [WorkspaceSubscribeRequest] from their reducer's last confirmed cursor on each reconnect.
+     * Never accepts owner, `heldQueries`, `heldAgents`, or `detailDemand` parameters.
+     */
+    public fun workspaceStateChanges(
+        request: WorkspaceSubscribeRequest = WorkspaceSubscribeRequest(),
+    ): Flow<WorkspaceFrame> =
+        throw UnsupportedOperationException("Workspace state changes stream is not available.")
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun readTabs(query: TabsQuery): TabsSnapshot
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot
 
-    /** Reads direct children and the immediate parent without opening an Agent. Refresh on [unifiedSessionCatalogNonce]. */
+    /** Reads direct children and the immediate parent without opening an Agent. Reconcile via [workspaceStateChanges] or A72. */
     public suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery = SubagentsQuery()): SubagentsSnapshot =
         throw UnsupportedOperationException("Subagent catalog is not available.")
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
-    /** Read the full schedule catalog on open and on [unifiedSessionCatalogNonce]. */
+    /** Reads the schedule catalog for workspace hydration or CLI summaries. */
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
     /** Updates the supplied fields without changing the target. */
     public suspend fun updateSchedule(

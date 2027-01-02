@@ -1,4 +1,4 @@
 spec-api:
   CrossModuleImplImport:
     compositionRootImports:
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver'
+      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/WorkspaceContextSource.kt|io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver'

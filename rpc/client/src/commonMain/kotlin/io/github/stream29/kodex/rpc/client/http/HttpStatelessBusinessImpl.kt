@@ -14,6 +14,5 @@ public actual fun httpStatelessSessionBusiness(client: BusinessHttpClient): Stat
             global.forkAgentHistory(agentId, boundary.untilExclusive, boundary.expectedRevertClock)
         override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
         override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
-        override fun observeSessionCatalog() = global.unifiedSessionCatalogNonce()
     }
 }

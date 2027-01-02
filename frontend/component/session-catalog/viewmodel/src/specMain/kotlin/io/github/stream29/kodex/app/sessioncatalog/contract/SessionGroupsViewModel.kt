@@ -2,19 +2,12 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val EmptySessionCatalogManualFolds: StateFlow<SessionCatalogManualFolds?> = MutableStateFlow(null)
 private val EmptyTasksCatalogManualFolds: StateFlow<TasksCatalogManualFolds?> = MutableStateFlow(null)
-
-public interface SessionGroupActions : SessionRowActions {
-    public val store: AgentSummaryStore
-    public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
-    public suspend fun requestNewSession(environmentId: String?, cwd: String?)
-}
 
 /** Resolve the current root Session row by typed identity before invoking the shared actions. */
 public interface SessionRowActions {
@@ -50,6 +43,8 @@ public interface SessionGroupsViewModel : SessionRowActions, AutoCloseable {
     ): Unit = Unit
     public fun showMore(key: SessionGroupKey)
     public fun showLess(key: SessionGroupKey)
+    /** Requests the next keyset page of Sessions group heads when [SessionGroupsState.hasMoreGroups] is true (§5.4). */
+    public fun loadMoreGroups(): Unit = Unit
     public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
     public suspend fun requestNewSession(environmentId: String?, cwd: String?)
 }
@@ -82,13 +77,3 @@ public interface TasksCatalogViewModel : SessionRowActions, AutoCloseable {
     public fun showLessIdle()
     public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
 }
-
-public expect fun createSessionGroupsViewModel(
-    scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
-    initialFolds: SessionCatalogManualFolds? = null,
-): SessionGroupsViewModel
-
-public expect fun createTasksCatalogViewModel(
-    scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
-    initialFolds: TasksCatalogManualFolds? = null,
-): TasksCatalogViewModel

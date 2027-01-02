@@ -1,10 +1,9 @@
 package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentDetailFrame
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentStateFrame
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
@@ -22,17 +21,15 @@ import kotlin.reflect.KFunction
 
 /** Session-kernel operations registered through [AgentBusinessRoutes.all]. */
 public object StatelessAgentRoutes {
-    public val headChanges: BusinessHttpRoute<BusinessParameters.Agent, Unit, TimelineHead> =
-        agent("A50", AgentBusiness::observeHead, "/history/head/changes", BusinessScope.LiveAgent)
-            .watch(agentUrl, TimelineHead.serializer())
-
-    public val turnState: BusinessHttpRoute<BusinessParameters.Agent, Unit, TurnState> =
-        agent("A51", AgentBusiness::observeTurnState, "/turn/state/changes", BusinessScope.LiveAgent)
-            .watch(agentUrl, TurnState.serializer())
-
-    public val controlsSnapshot: BusinessHttpRoute<BusinessParameters.Agent, Unit, ControlsSnapshot> =
+    /** Personal-only A52 atomic detail stream (`LiveAgent` → `AgentAction.Personal`, §4.4). */
+    public val controlsSnapshot: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentDetailFrame> =
         agent("A52", AgentBusiness::observeControlsSnapshot, "/controls/changes", BusinessScope.LiveAgent)
-            .watch(agentUrl, ControlsSnapshot.serializer())
+            .watch(agentUrl, AgentDetailFrame.serializer())
+
+    /** Target-scoped A72 state observation stream (`AgentState`/S → `AgentAction.Observe`, §4.3, §4.5). */
+    public val agentState: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentStateFrame> =
+        agent("A72", AgentBusiness::observeAgentState, "/state/changes", BusinessScope.AgentState)
+            .watch(agentUrl, AgentStateFrame.serializer())
 
     /** Ordered JSON frames inside the existing SSE snapshot envelope; never auto-replay the request. */
     public val streamingContent: BusinessHttpRoute<BusinessParameters.Agent, StreamingCursor, StreamingContentFrame> =
@@ -42,7 +39,7 @@ public object StatelessAgentRoutes {
                 recovery = BusinessRecovery.FiniteStream, response = BusinessHttpResponse.Snapshot)
 
     public val subscriptions: List<BusinessHttpRoute<*, *, *>> =
-        listOf(headChanges, turnState, controlsSnapshot, streamingContent)
+        listOf(controlsSnapshot, agentState, streamingContent)
 
     public val submit: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.Submit, TurnControlAccepted> =
         agent(

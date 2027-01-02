@@ -2,9 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
-import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
-import io.github.stream29.kodex.app.backend.persistence.PresealLease
 import io.github.stream29.kodex.auth.EmailDeliveryPort
 import io.github.stream29.kodex.auth.EmailDeliverySlot
 import io.github.stream29.kodex.auth.EmailPurpose
@@ -89,14 +86,12 @@ private val SMTP_PROTOCOL_URL: URLName = URLName("smtp", null, -1, null, null, n
  */
 internal class SmtpDelivery(
     private val config: SmtpConfig,
-    private val preseal: AdmissionPresealController? = null,
 ) : EmailDeliveryPort, AutoCloseable {
     private val fromAddress: InternetAddress
     private val defaultSslSocketFactory: SSLSocketFactory
 
     private val lock = Any()
     private var accepting: Boolean = true
-    private var presealed: Boolean = false
     private var drainTimedOut: Boolean = false
     private var executorsShutDown: Boolean = false
     private val activeSlots: MutableSet<Slot> = HashSet()
@@ -136,35 +131,12 @@ internal class SmtpDelivery(
         defaultSslSocketFactory = SSLContext.getDefault().socketFactory
     }
 
-    /** Stops accepting new SMTP reservations during pre-seal without aborting already-reserved sends. */
-    fun preseal() {
-        synchronized(lock) {
-            presealed = true
+    override fun tryReserve(): EmailDeliverySlot? = synchronized(lock) {
+        if (!accepting || activeSlots.size >= MAX_IN_FLIGHT) {
+            null
+        } else {
+            Slot().also(activeSlots::add)
         }
-    }
-
-    /** Re-opens SMTP reservations after an authorized reversible pre-seal revoke. */
-    fun reopenPreseal() {
-        synchronized(lock) {
-            if (accepting) presealed = false
-        }
-    }
-
-    override fun tryReserve(): EmailDeliverySlot? {
-        val presealLease = preseal?.let { controller ->
-            controller.tryEnter(PresealInFlightKind.BackgroundDispatch) ?: return null
-        }
-        val reserved = synchronized(lock) {
-            if (!accepting || presealed || activeSlots.size >= MAX_IN_FLIGHT) {
-                null
-            } else {
-                Slot(presealLease).also(activeSlots::add)
-            }
-        }
-        if (reserved == null) {
-            presealLease?.close()
-        }
-        return reserved
     }
 
     /**
@@ -232,16 +204,13 @@ internal class SmtpDelivery(
 
     private fun releaseSlot(slot: Slot) {
         val shouldCompleteDrain: Boolean
-        val presealLease: PresealLease?
         synchronized(lock) {
             if (slot.state == SlotState.Released) return
             slot.state = SlotState.Released
             slot.handle = null
-            presealLease = slot.presealLease
             activeSlots.remove(slot)
             shouldCompleteDrain = !accepting && activeSlots.isEmpty()
         }
-        presealLease?.close()
         if (shouldCompleteDrain) {
             shutdownExecutorsOnce()
             drained.complete(Unit)
@@ -325,9 +294,7 @@ internal class SmtpDelivery(
         Released,
     }
 
-    private inner class Slot(
-        val presealLease: PresealLease?,
-    ) : EmailDeliverySlot {
+    private inner class Slot : EmailDeliverySlot {
         var state: SlotState = SlotState.Reserved
         var handle: SmtpAttemptHandle? = null
 

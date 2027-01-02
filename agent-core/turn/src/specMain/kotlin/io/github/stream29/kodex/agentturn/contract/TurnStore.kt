@@ -21,7 +21,9 @@ public interface TurnStore : AutoCloseable {
     /**
      * Atomically acquires the unique Agent slot, registers the Watchdog deadline and clears the
      * pending wakeup marker. A fresh turn starts running without a clock. Cancellation takeover
-     * preserves the cancelling phase, any proposed clock and any issued work boundary.
+     * preserves the cancelling phase, any proposed clock and any issued work boundary, keeps
+     * `p:<k>` provisional unchanged, and advances an issued companion (`i:<k>:s -> i:<k>:s+1`) when
+     * the lease changes atomically in `watchdog:turn_phase_seq`.
      *
      * Implementations verify the store is open and complete start preparation before invoking
      * [verifyBeforeStart] once; exceptions and cancellation from [verifyBeforeStart] propagate.
@@ -31,6 +33,8 @@ public interface TurnStore : AutoCloseable {
      * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
      * @throws TurnRecoveryPendingException if an unprocessed expired turn or active Watchdog claim holds recovery.
      * @throws TurnStartInvalidatedException if start eligibility was confirmed invalidated before lease acquisition.
+     * @throws TurnCompanionCorruptedException if a bound retained turn fails companion integrity or key-type checks before mutation.
+     * @throws TurnLiveSequenceExhaustedException if an issued cancelling takeover reaches [LiveTurnState.MAX_ACTIVE_SEQ] before mutation.
      */
     public suspend fun startTurn(
         agentId: AgentId,
@@ -92,7 +96,8 @@ public interface TurnStore : AutoCloseable {
      * Releases the exact lease and disarms Watchdog only if the FIFO version still equals
      * [expectedControlsVersion], without re-arming Watchdog or emitting wakeups even if deferred
      * controls remain in the queue. If the version has changed, returns `false` and keeps the
-     * lease. Any subsequent enqueue is responsible for its wakeup.
+     * lease. Disarming atomically deletes the agent's companion entry from
+     * `watchdog:turn_phase_seq`. Any subsequent enqueue is responsible for its wakeup.
      * @throws TurnInvalidException if the lease no longer owns the slot.
      * @throws TurnCancellingException if Stop already won; use [releaseAndWake] for cleanup.
      */
@@ -125,20 +130,90 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Compare-and-set of the complete live state, including lease identity, without extending the
-     * lease's TTL. Enforces [canTransitionTurnState]: the lease ID must be unchanged; the clock
-     * may be proposed once before storage's `beginTurn`. Only after issuance may the worker bind
-     * [TurnState.Active.workBoundary]. Once set its `(revertClock, mainTrackIndex)` cannot be cleared
-     * or modified (only `revertedHeadIndex` may be updated). A changed state or lost lease returns
-     * `false` without writing. During manual cancellation only a positive clock proposal on an otherwise
-     * unchanged, unbound state without a drain frontier is allowed, solely for settlement.
-     * Cancellation may only be set by [signalCancel];
-     * a worker losing the lease must stop accepting callbacks.
+     * lease's TTL or altering raw `{agent}:turn` / `watchdog:turn_states` JSON encoding (§3.1–3.2).
+     *
+     * Implementations validate `(expected, next, confirmIssued)` via
+     * [prepareTurnStateTransitionSpec] (deriving `publicChanged` strictly from
+     * [hasPublicLiveTurnChange]), pre-check key types, companion integrity in
+     * `watchdog:turn_phase_seq`, and sequence exhaustion before mutating core state, and atomically:
+     * - reserve `p:<k>` when transitioning `turnClock` from `null -> k`;
+     * - keep `p:<k>` unchanged on provisional same-turn transitions when [confirmIssued] is `false`;
+     * - conditionally confirm `p:<k> -> i:<k>:0` when [confirmIssued] is `true` (preserving any
+     *   concurrent winner `i:<k>:s`, or advancing `s -> s+1` if `publicChanged` is `true`);
+     * - advance `i:<k>:s -> i:<k>:s+1` iff `publicChanged` is `true` on an issued turn;
+     * - leave `i:<k>:s` unchanged on internal-only (`workBoundary` / `geminiDrainFrontier`) or
+     *   identical transitions;
+     * - publish live change notifications when state or companion changes without exposing
+     *   provisional turns as public [LiveTurnState.Active].
+     *
+     * Bound `Cancelling` issuance confirmation must use standalone [confirmLiveTurnIssued] rather
+     * than this CAS.
+     */
+    public suspend fun transitionTurnStateWithCompanion(
+        agentId: AgentId,
+        expected: TurnState.Active,
+        next: TurnState.Active,
+        confirmIssued: Boolean = false,
+    ): TurnStateTransitionResult
+
+    /**
+     * Legacy boolean CAS facade delegating to [transitionTurnStateWithCompanion] with
+     * `confirmIssued = false`. Fails closed by throwing [TurnCompanionCorruptedException] or
+     * [TurnLiveSequenceExhaustedException] rather than masking companion corruption or exhaustion
+     * as a CAS miss.
      */
     public suspend fun transitionTurnState(
         agentId: AgentId,
         expected: TurnState.Active,
         next: TurnState.Active,
-    ): Boolean
+    ): Boolean = when (
+        val result = transitionTurnStateWithCompanion(
+            agentId = agentId,
+            expected = expected,
+            next = next,
+            confirmIssued = false,
+        )
+    ) {
+        is TurnStateTransitionResult.Applied -> true
+        TurnStateTransitionResult.CasMismatch,
+        is TurnStateTransitionResult.Rejected,
+        -> false
+        is TurnStateTransitionResult.SequenceExhausted -> throw TurnLiveSequenceExhaustedException(
+            agentId = agentId,
+            current = result.current,
+        )
+        is TurnStateTransitionResult.Corrupted -> throw TurnCompanionCorruptedException(
+            agentId = agentId,
+            reason = result.reason,
+        )
+    }
+
+    /**
+     * Standalone companion-Hash confirmation primitive (`p:<k> -> i:<k>:0`) for `settleInherited`
+     * and live-discovery fallback (§3.2).
+     *
+     * Atomically verifies the current live turn / retained state, [pg] issuance and handoff basis,
+     * optional [expectedLeaseId], key types, and `watchdog:turn_phase_seq` integrity (including
+     * optional monotonic guard [previousConfirmed]) using the rules of [planLiveTurnConfirmation].
+     * Mutates only `watchdog:turn_phase_seq`, never rewrites raw turn/retained JSON, never applies
+     * [canTransitionTurnState] to bound `Cancelling` turns, returns
+     * [LiveTurnConfirmResult.AlreadyIssued] with the winning sequence when a concurrent confirmer
+     * already promoted `p:<k>`, and fails closed with [LiveTurnConfirmResult.Corrupted] on any
+     * companion integrity violation without mutating storage.
+     */
+    public suspend fun confirmLiveTurnIssued(
+        agentId: AgentId,
+        pg: CommittedPgTurn,
+        expectedLeaseId: TurnLeaseId? = null,
+        previousConfirmed: LiveTurnVersion? = null,
+    ): LiveTurnConfirmResult
+
+    /**
+     * Atomically reads the agent's live turn, lease deadline, retained state, active Watchdog claim,
+     * raw `watchdog:turn_phase_seq` companion value, and authoritative store clock in one snapshot
+     * (§3.1–3.2, §3.5). Never fabricates a missing companion entry or guesses `phaseSeq = 0`.
+     */
+    public suspend fun inspectLiveTurnObservation(agentId: AgentId): LiveTurnObservationSnapshot
 
     public suspend fun getTurnState(agentId: AgentId): TurnState
 
@@ -159,18 +234,16 @@ public interface TurnStore : AutoCloseable {
         listActiveAgents(agentIds).isNotEmpty()
 
     /**
-     * Emits after subscription is established, on reconnect, on explicit `NotActive <-> Active`
-     * transitions (acquisition, release or live deleted-agent cleanup), and when Watchdog first
-     * evicts an expired lease. Phase changes and heartbeats do not invalidate the active set.
-     * Signals may coalesce; reread [listActiveAgents] rather than counting frames.
+     * Shared wakeup for lease, phase, issuance and retained-state changes, including cancellation
+     * and Watchdog cleanup. Also emits on subscription and reconnect. Signals may coalesce;
+     * reread the relevant state rather than counting frames or inferring public activity.
      */
     public fun activeAgentInvalidations(): Flow<Unit>
 
     /**
-     * Emits changed agent IDs on explicit `NotActive <-> Active` transitions (acquisition, parked
-     * stop lease, release, deleted-agent cleanup, and first Watchdog eviction). Emits `null` on
-     * subscription confirmation, reconnect, or when more than 256 distinct IDs coalesce before
-     * delivery (signaling callers to resync active scope).
+     * Identifies agents to recheck for [activeAgentInvalidations]. A hint may concern a provisional
+     * or retained turn, not just a live lease. `null` requests a full resync, including on subscription,
+     * reconnect, or when more than 256 distinct IDs coalesce before delivery.
      */
     public fun activeAgentIdInvalidations(): Flow<Set<AgentId>?> =
         activeAgentInvalidations().map { null }
@@ -184,6 +257,15 @@ public interface TurnStore : AutoCloseable {
      * ([TurnLeaseId.isParkedStopLease]) are never transitioned to cancelling and always return
      * [StopResult.LeaseChanged]. The first request's [reason] survives renewal and
      * expiry; later requests do not change it. Does not mutate the FIFO, renew the lease, or wake work.
+     *
+     * Companion maintenance (§3.2): unbound turns keep `watchdog:turn_phase_seq` absent,
+     * provisional turns keep `p:<k>`, repeated requests (`AlreadyRequested`) keep sequence
+     * unchanged, and the first cancellation of an issued turn atomically advances
+     * `i:<k>:s -> i:<k>:s+1` after pre-validating key types, companion integrity, and sequence
+     * exhaustion before mutating core state.
+     *
+     * @throws TurnCompanionCorruptedException if companion integrity or key-type prevalidation fails.
+     * @throws TurnLiveSequenceExhaustedException if an issued turn is already at [LiveTurnState.MAX_ACTIVE_SEQ].
      */
     public suspend fun signalCancel(
         agentId: AgentId,
@@ -246,6 +328,35 @@ public interface TurnStore : AutoCloseable {
         )
 
     /**
+     * Atomically reads the Agent's four store-authoritative A52 detail facts in one indivisible
+     * store operation (one Redis Lua script or one `InMemoryTurnStore` critical section, §4.4):
+     * 1. Ordered FIFO [TurnDetailSnapshot.controls] and canonical non-negative
+     *    [TurnDetailSnapshot.queueVersion] (`>= 0L`), preserving the full control version legal
+     *    domain and managed-retention guards of [listControlsWithVersion];
+     * 2. [TurnDetailSnapshot.internalActiveOrReserved], covering all live unexpired internal
+     *    leases and pre-publication reservations (unbound `turnClock == null`, parked-stop leases,
+     *    provisional `p:<k>` reservations before PG confirmation, and issued `i:<k>:s` live
+     *    leases — never narrowed to publicly visible [LiveTurnState.Active]);
+     * 3. [TurnDetailSnapshot.retainedOrClaimed], covering any unreleased retained turn state
+     *    (`watchdog:turn_states`) or active Watchdog recovery claim (`watchdog:claims`).
+     *
+     * Implementations must execute as one atomic read rather than assembling multiple separate
+     * reads, and intentionally omit cross-store `acpOptionsRevision` (synthesized independently by
+     * Cloud). Intentionally abstract with no default implementation.
+     *
+     * @throws IllegalStateException if the store is already closed at entry or if any raw queued
+     * control entry fails decoding (never silently dropping unreadable commands).
+     * @throws TurnAgentDeletedException in managed mode when `controls_ver` is absent on an empty
+     * queue and authoritative physical existence confirms the Agent was deleted (never fabricating
+     * version `0` or an idle snapshot).
+     * @throws TurnNotAdmittedException when `controls_ver` is missing on a non-empty queue,
+     * non-canonical, negative, corrupted, or overflowing, or when control/version key types mismatch.
+     * @throws TurnCompanionCorruptedException when turn/watchdog/companion keys fail key-type or
+     * companion integrity checks before reporting idle flags.
+     */
+    public suspend fun readTurnDetailSnapshot(agentId: AgentId): TurnDetailSnapshot
+
+    /**
      * Subscribe before reading the initial FIFO and version in one snapshot. Emit full snapshots;
      * each mutation advances the version, even when notifications coalesce. Refetch on reconnect
      * or a version gap. Emptying or expiring the FIFO must not reuse an observable version.
@@ -303,7 +414,9 @@ public interface TurnStore : AutoCloseable {
     /**
      * Under this exact unexpired claim and with no active lease, disarm Watchdog if the queue is
      * empty. Do not mutate the FIFO or its version. New admission of work for an idle Agent must
-     * supersede a claim rather than losing wakeups.
+     * supersede a claim rather than losing wakeups. Disarming atomically deletes the agent's
+     * `watchdog:turn_phase_seq` companion entry and publishes live change notification when clearing
+     * retained/companion state (§3.1–3.2).
      */
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
 
@@ -311,6 +424,8 @@ public interface TurnStore : AutoCloseable {
      * For a missing Agent, under this exact unexpired claim and with no active lease,
      * atomically discard queued work and disarm Watchdog. Notify observers if the FIFO changed.
      * Do not wake work or clear bounded deduplication markers. A stale claim changes nothing.
+     * Disarming atomically deletes the agent's `watchdog:turn_phase_seq` companion entry and
+     * publishes live change notification when clearing retained/companion state (§3.1–3.2).
      */
     public suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean
 

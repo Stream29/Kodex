@@ -1,15 +1,26 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.acp.contract.AcpMethodPrompt
+import io.github.stream29.kodex.acp.contract.AcpMethodSetConfigOption
+import io.github.stream29.kodex.acp.contract.AcpPromptNotAttemptedException
 import io.github.stream29.kodex.acp.contract.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.acp.contract.AcpV1Bridge
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
+import io.github.stream29.kodex.acp.contract.acpWriteContentSha256
 import io.github.stream29.kodex.env.protocol.AcpBridgeEvent
+import io.github.stream29.kodex.env.protocol.AcpCallBinding
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalCancelWriteMillis
 import io.github.stream29.kodex.env.protocol.MaxAcpLocalOperationTimeoutMillis
+import kotlin.time.TimeSource
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
@@ -21,8 +32,35 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+/**
+ * Single-use Daemon-local write permit bound to one exact `(generation, bridgeId, binding, step)`
+ * and consumed inside [DaemonAcpTransport.sendLineWithTimeout] under the serialized writer lock
+ * immediately before bytes touch stdin (§7).
+ */
+internal class DaemonAcpWritePermit(
+    val generation: ConnectionGeneration,
+    val bridgeId: String,
+    val binding: AcpCallBinding,
+    val step: AcpWriteStep,
+    val expectedParams: JsonObject,
+    val deadline: TimeSource.Monotonic.ValueTimeMark,
+    val verifyAndConsume: suspend (remainingTimeoutMs: Long) -> String?,
+) {
+    val expectedMethod: String
+        get() = when (step.kind) {
+            AcpWriteKind.Configure -> AcpMethodSetConfigOption
+            AcpWriteKind.Prompt, AcpWriteKind.Compact -> AcpMethodPrompt
+        }
+}
+
+internal class AcpWritePermitRejectedException(
+    val timedOut: Boolean,
+    message: String,
+) : AcpPromptNotAttemptedException(message)
 
 /** The host retains sole ownership of the pipes, process termination and exit confirmation. */
 internal class DaemonAcpTransport(
@@ -35,7 +73,29 @@ internal class DaemonAcpTransport(
     private val readerDone = CompletableDeferred<Unit>()
     private val stopped = CompletableDeferred<Unit>()
     private val writer = Mutex()
+    private val permitLock = SynchronizedObject()
+    private var armedPermit: DaemonAcpWritePermit? = null
     override val isOpen: Boolean get() = !stopped.isCompleted
+
+    fun armWritePermit(permit: DaemonAcpWritePermit): Boolean = synchronized(permitLock) {
+        if (!isOpen || permit.generation != generation || permit.bridgeId != bridgeId || armedPermit != null) {
+            return@synchronized false
+        }
+        armedPermit = permit
+        true
+    }
+
+    fun disarmWritePermit(permit: DaemonAcpWritePermit) = synchronized(permitLock) {
+        if (armedPermit === permit) armedPermit = null
+    }
+
+    fun clearWritePermitsForCall(callId: ExecutionCallId) = synchronized(permitLock) {
+        if (armedPermit?.binding?.call?.callId == callId) armedPermit = null
+    }
+
+    fun clearAllWritePermits() = synchronized(permitLock) {
+        armedPermit = null
+    }
 
     fun start(scope: CoroutineScope, owner: DaemonAcpOwner?): AcpV1Bridge {
         var revision = 0L
@@ -91,9 +151,10 @@ internal class DaemonAcpTransport(
         check(isOpen) { "ACP transport closed" }
         val bytes = (jsonRpcLine + '\n').encodeToByteArray()
         require(bytes.size - 1 <= AcpStreamMaxLineBytes) { "ACP JSON-RPC line exceeds 32 MiB" }
+        val effectiveTimeoutMs = verifyAndConsumeMutationPermit(jsonRpcLine, timeoutMs)
         try {
             // Bound the complete line, not each fragment, and never interleave two JSON-RPC records.
-            withTimeout(timeoutMs) {
+            withTimeout(effectiveTimeoutMs) {
                 var offset = 0
                 while (offset < bytes.size) {
                     currentCoroutineContext().ensureActive()
@@ -110,7 +171,44 @@ internal class DaemonAcpTransport(
         }
     }
 
+    /**
+     * Enforces single-use last-writer verification for mutating ACP JSON-RPC writes right before
+     * bytes touch stdin. Rejections throw [AcpWritePermitRejectedException] (a subclass of
+     * [AcpPromptNotAttemptedException]) without tearing down a healthy transport.
+     */
+    private suspend fun verifyAndConsumeMutationPermit(jsonRpcLine: String, requestedTimeoutMs: Long): Long {
+        val obj = runCatching { AcpContractJson.parseToJsonElement(jsonRpcLine) as? JsonObject }.getOrNull()
+            ?: throw IllegalArgumentException("ACP JSON-RPC line must be a JSON object.")
+        val method = (obj["method"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: return requestedTimeoutMs
+        if (method != AcpMethodPrompt && method != AcpMethodSetConfigOption) return requestedTimeoutMs
+        val permit = synchronized(permitLock) { armedPermit.also { armedPermit = null } }
+            ?: throw AcpWritePermitRejectedException(false, "Missing single-use ACP write permit for '$method'.")
+        if (permit.generation != generation || permit.bridgeId != bridgeId) {
+            throw AcpWritePermitRejectedException(false, "ACP write permit does not match transport generation/bridge.")
+        }
+        if (method != permit.expectedMethod) {
+            throw AcpWritePermitRejectedException(false, "ACP write method '$method' does not match permitted '${permit.expectedMethod}'.")
+        }
+        val params = obj["params"] as? JsonObject
+            ?: throw AcpWritePermitRejectedException(false, "ACP write '$method' is missing JSON-RPC params object.")
+        if (params != permit.expectedParams) {
+            throw AcpWritePermitRejectedException(false, "ACP write '$method' generated params diverged from frozen permit.")
+        }
+        if (acpWriteContentSha256(method, params) != permit.step.contentSha256) {
+            throw AcpWritePermitRejectedException(false, "ACP write '$method' digest diverged from frozen step.")
+        }
+        val remainingMs = (-permit.deadline.elapsedNow()).inWholeMilliseconds
+        if (remainingMs <= 0L) {
+            throw AcpWritePermitRejectedException(true, "ACP write deadline expired before serialized wire send.")
+        }
+        val effectiveTimeoutMs = minOf(requestedTimeoutMs, remainingMs).coerceIn(1L, MaxAcpLocalOperationTimeoutMillis)
+        permit.verifyAndConsume(effectiveTimeoutMs)?.let { throw AcpWritePermitRejectedException(false, it) }
+        return effectiveTimeoutMs
+    }
+
     override fun closeUrgently() {
+        clearAllWritePermits()
         if (stopped.complete(Unit)) {
             chunks.cancel()
             abort()
@@ -118,6 +216,7 @@ internal class DaemonAcpTransport(
     }
 
     override fun close() {
+        clearAllWritePermits()
         if (stopped.complete(Unit)) {
             // The stdout pump owns natural EOF and must still drain stderr and observe exit.
             if (chunks.close()) abort()

@@ -21,6 +21,10 @@ package io.github.stream29.kodex.app.backend.persistence.schema
  * Naming notes:
  * - Inline unnamed primary keys on all four tables and the unnamed `CHECK (singleton)` on
  *   `schema_version` use `name = null` and match by structure (`conindid` for PK backing indexes).
+ * - `schema_version` follows DBXYZ §3: `singleton` (`DEFAULT TRUE CHECK (singleton)`),
+ *   `major`/`minor`/`patch` (`int4 NOT NULL`, no default, with explicit named
+ *   `schema_version_<col>_nonnegative` CHECKs), `maintenance` (`bool NOT NULL`, no default),
+ *   no legacy `version` column, and closed constraint counts (`c=4, p=1, u=0, f=0, x=0, t=0`).
  * - `cloud_backend_metadata` CHECK constraint uses explicit `name = "chk_cloud_backend_metadata_singleton"`
  *   per `cloud-v11.sql:3` (re-applied by `v10-to-v11.sql`) and kanban L29 ("全部显式命名 CHECK 严格比对
  *   name + 结构"); legacy `PostgresSchema.kt:671` (orig L731) omitted the name, which `matrix.md:133`
@@ -35,7 +39,7 @@ internal val coreTableContracts: List<TableStructureContract> = listOf(
     cloudAdminAuditLogsTableContract(),
 )
 
-private fun schemaVersionTableContract(): TableStructureContract = TableStructureContract(
+internal fun schemaVersionTableContract(): TableStructureContract = TableStructureContract(
     name = "schema_version",
     columns = setOf(
         ColumnContract(
@@ -47,10 +51,35 @@ private fun schemaVersionTableContract(): TableStructureContract = TableStructur
             collation = CollationKind.None,
         ),
         ColumnContract(
-            name = "version",
+            name = "major",
             type = "int4",
             typeModifier = -1,
             notNull = true,
+            default = ColumnDefaultExpectation.None,
+            collation = CollationKind.None,
+        ),
+        ColumnContract(
+            name = "minor",
+            type = "int4",
+            typeModifier = -1,
+            notNull = true,
+            default = ColumnDefaultExpectation.None,
+            collation = CollationKind.None,
+        ),
+        ColumnContract(
+            name = "patch",
+            type = "int4",
+            typeModifier = -1,
+            notNull = true,
+            default = ColumnDefaultExpectation.None,
+            collation = CollationKind.None,
+        ),
+        ColumnContract(
+            name = "maintenance",
+            type = "bool",
+            typeModifier = -1,
+            notNull = true,
+            default = ColumnDefaultExpectation.None,
             collation = CollationKind.None,
         ),
     ),
@@ -61,6 +90,29 @@ private fun schemaVersionTableContract(): TableStructureContract = TableStructur
             searchPathScope = CheckDeparseScope.BUILTIN,
             definition = CheckDefinitionExpectation.ExactOneOf(setOf("CHECK (singleton)")),
         ),
+        CheckConstraint(
+            name = "schema_version_major_nonnegative",
+            searchPathScope = CheckDeparseScope.BUILTIN,
+            definition = CheckDefinitionExpectation.ExactOneOf(setOf("CHECK ((major >= 0))")),
+        ),
+        CheckConstraint(
+            name = "schema_version_minor_nonnegative",
+            searchPathScope = CheckDeparseScope.BUILTIN,
+            definition = CheckDefinitionExpectation.ExactOneOf(setOf("CHECK ((minor >= 0))")),
+        ),
+        CheckConstraint(
+            name = "schema_version_patch_nonnegative",
+            searchPathScope = CheckDeparseScope.BUILTIN,
+            definition = CheckDefinitionExpectation.ExactOneOf(setOf("CHECK ((patch >= 0))")),
+        ),
+    ),
+    closedConstraintCounts = ConstraintTypeCounts(
+        check = 4,
+        primaryKey = 1,
+        unique = 0,
+        foreignKey = 0,
+        exclusion = 0,
+        trigger = 0,
     ),
     indexes = emptyList(),
 )

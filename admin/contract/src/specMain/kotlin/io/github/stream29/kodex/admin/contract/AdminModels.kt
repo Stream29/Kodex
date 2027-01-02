@@ -246,7 +246,11 @@ public data class ClusterInstanceHeartbeat(
 /**
  * Snapshot of `/admin/api/v1/runtime/overview`.
  *
- * @property schemaVersion Schema version from the global system-counts query; `null` iff counts were not obtained.
+ * @property postgresHealthy Connectivity result of the PostgreSQL readiness probe; independent of [schemaVersion]
+ *   and the global system-counts group (PostgreSQL can be reachable while the schema gate or counts are unavailable).
+ * @property schemaVersion Canonical three-part PostgreSQL schema version (`D`, `major.minor.patch`, distinct from
+ *   software version `A`; `D != A` is valid when no schema change occurred) from the global system-counts query;
+ *   `null` iff the schema gate failed or counts were not obtained.
  * @property tenantCount Total tenant count from the same system-counts query as [schemaVersion]; present together with
  *   [activeUserCount], [deletingUserCount], and [deletingTenantCount], or all `null` when counts were not obtained.
  * @property activeUserCount Active user count from the same system-counts query as [schemaVersion]; `null` only when counts were not obtained.
@@ -257,7 +261,7 @@ public data class ClusterInstanceHeartbeat(
 public data class AdminRuntimeOverview(
     public val postgresHealthy: Boolean,
     public val redisHealthy: Boolean,
-    public val schemaVersion: Int?,
+    public val schemaVersion: String?,
     public val instances: List<ClusterInstanceHeartbeat>,
     public val totalSseStreams: Long,
     public val activeTurnCount: Long,
@@ -267,7 +271,15 @@ public data class AdminRuntimeOverview(
     public val activeUserCount: Long?,
     public val deletingUserCount: Long?,
     public val deletingTenantCount: Long?,
-)
+) {
+    init {
+        if (schemaVersion != null) {
+            require(isCanonicalSchemaVersion(schemaVersion)) {
+                "schemaVersion must be a canonical three-part ASCII version (major.minor.patch)."
+            }
+        }
+    }
+}
 
 @Serializable
 public data class AdminActiveTurnRecord(
@@ -326,7 +338,12 @@ public data class AdminBrowserSessionRecord(
 /**
  * Snapshot of `/admin/api/v1/system/status`.
  *
- * @property schemaVersion Schema version from the global system-counts query; `null` iff counts were not obtained.
+ * @property version Running Admin backend software version (`A`), distinct from the database [schemaVersion] (`D`).
+ * @property postgresHealthy Connectivity result of the PostgreSQL readiness probe; independent of [schemaVersion]
+ *   and the global system-counts group (PostgreSQL can be reachable while the schema gate or counts are unavailable).
+ * @property schemaVersion Canonical three-part PostgreSQL schema version (`D`, `major.minor.patch`, distinct from
+ *   software [version] `A`; `D != A` is valid when no schema change occurred) from the global system-counts query;
+ *   `null` iff the schema gate failed or counts were not obtained.
  * @property invitationsEnabled Policy flag from the same system-counts query as [schemaVersion]; present together with
  *   [tenantCount], [activeUserCount], [deletingUserCount], [activeDeviceTokenCount], [activeSessionCount], and
  *   [pendingInvitationCount], or all `null` when counts were not obtained.
@@ -348,7 +365,7 @@ public data class AdminSystemStatus(
     public val sessionTtlSeconds: Long,
     public val postgresHealthy: Boolean,
     public val redisHealthy: Boolean,
-    public val schemaVersion: Int?,
+    public val schemaVersion: String?,
     public val invitationsEnabled: Boolean?,
     public val tenantCount: Long?,
     public val activeUserCount: Long?,
@@ -356,7 +373,46 @@ public data class AdminSystemStatus(
     public val activeDeviceTokenCount: Long?,
     public val activeSessionCount: Long?,
     public val pendingInvitationCount: Long?,
-)
+) {
+    init {
+        if (schemaVersion != null) {
+            require(isCanonicalSchemaVersion(schemaVersion)) {
+                "schemaVersion must be a canonical three-part ASCII version (major.minor.patch)."
+            }
+        }
+    }
+}
+
+private fun isCanonicalSchemaVersion(raw: String): Boolean {
+    if (raw.isEmpty()) return false
+    var segmentIndex = 0
+    var segmentLength = 0
+    var firstDigit = -1
+    var accumulator = 0L
+    for (index in raw.indices) {
+        val ch = raw[index]
+        if (ch == '.') {
+            if (segmentLength == 0 || segmentIndex >= 2) return false
+            segmentIndex += 1
+            segmentLength = 0
+            firstDigit = -1
+            accumulator = 0L
+        } else if (ch in '0'..'9') {
+            val digit = ch.code - '0'.code
+            if (segmentLength == 0) {
+                firstDigit = digit
+            } else if (firstDigit == 0) {
+                return false
+            }
+            accumulator = accumulator * 10L + digit.toLong()
+            if (accumulator > Int.MAX_VALUE.toLong()) return false
+            segmentLength += 1
+        } else {
+            return false
+        }
+    }
+    return segmentLength > 0 && segmentIndex == 2
+}
 
 @Serializable
 public data class AdminSystemPolicy(

@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.env.protocol
 
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
-import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
+import io.github.stream29.kodex.acp.contract.AcpCallPin
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import kotlinx.serialization.Serializable
@@ -21,6 +22,7 @@ public data class AcpCallIdentity(
     public val bridgeId: String,
     public val clientId: String,
     public val cwd: String,
+    public val pin: AcpCallPin,
 ) {
     init {
         require(turnLeaseId.isNotBlank() && invocationId.isNotBlank() && bridgeId.isNotBlank())
@@ -70,9 +72,7 @@ public class AcpPromptAdmission<P : Any>(
         private set
     public var binding: AcpCallBinding? = null
         private set
-    public var intent: AcpPromptCommitIntent? = null
-        private set
-    public var committed: AcpPromptCommit? = null
+    public var lastTaken: AcpWriteStep? = null
         private set
 
     public fun lookup(request: AcpCallIdentity, input: P): AcpCallObservation =
@@ -92,19 +92,22 @@ public class AcpPromptAdmission<P : Any>(
         return AcpCallObservation.Recorded
     }
 
-    public fun recordIntent(actual: AcpCallBinding, target: AcpPromptCommitIntent): AcpCallObservation {
+    /** Called only by the serialized last writer after its authority and deadline checks.
+     * Duplicate means read back the result, never enter the transport a second time.
+     */
+    public fun takeStep(actual: AcpCallBinding, step: AcpWriteStep): AcpCallObservation {
         checkBinding(actual)?.let { return it }
-        intent?.let { return replay(it, target) }
-        intent = target
-        return AcpCallObservation.Recorded
-    }
-
-    public fun recordCommit(actual: AcpCallBinding, cursor: AcpPromptCommit): AcpCallObservation {
-        checkBinding(actual)?.let { return it }
-        val target = intent ?: return AcpCallObservation.OutOfOrder
-        if (target != cursor.intent) return AcpCallObservation.Conflict
-        committed?.let { return replay(it, cursor) }
-        committed = cursor
+        if (!step.matchesPurpose(call.pin)) return AcpCallObservation.Conflict
+        val previous = lastTaken
+        if (previous == null) {
+            if (step.index != 0L) return AcpCallObservation.OutOfOrder
+        } else {
+            if (step.index == previous.index) return replay(previous, step)
+            if (previous.kind != AcpWriteKind.Configure || previous.index == Long.MAX_VALUE ||
+                step.index != previous.index + 1L
+            ) return AcpCallObservation.OutOfOrder
+        }
+        lastTaken = step
         return AcpCallObservation.Recorded
     }
 

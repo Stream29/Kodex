@@ -1,373 +1,297 @@
 package io.github.stream29.kodex.provider.llm
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.ModelWindow
+import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.provider.llm.gemini.*
-import io.github.stream29.kodex.provider.llm.responses.MAX_RETRIES
-import io.github.stream29.kodex.provider.llm.responses.ResponsesAttemptFailure
-import io.github.stream29.kodex.provider.llm.responses.nextRetry
-import io.github.stream29.kodex.provider.llm.responses.pendingDispatch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.IOException
+import java.io.InputStream
+import java.net.http.HttpClient
+import java.net.http.HttpHeaders
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.util.Optional
+import javax.net.ssl.SSLSession
 import kotlin.test.*
 
 val samplingRecoveryTest by testSuite {
-    test("historical unknown outcome ends on real ACP progress, never on a bare cursor, note or attached resume") {
-        val pending = listOf(
-            IndexedAgentCommit(1, observation("prior", "OutcomeUnconfirmed")),
-            IndexedAgentCommit(2, StableRetry(1, "retry")),
-            IndexedAgentCommit(3, Continuation.Acp("client", AgentCwd("env", "/"), "session", 2, emptySet())),
-            IndexedAgentCommit(4, IndexEvent.NoSteer.ProgressNote("progress")),
-            IndexedAgentCommit(4, LlmRequestMeta.Usage(4L), partIndex = 1),
-            IndexedAgentCommit(5, testResponsesSettings()),
-            IndexedAgentCommit(5, Resume(ResumeReason.UserRequest), partIndex = 1),
+    test("SamplingFailure retryable predicate is strictly unexposed transient and rejects negative Retry-After") {
+        for (kind in SamplingFailure.Kind.entries) {
+            for (exposed in listOf(false, true)) {
+                val failure = SamplingFailure(kind, exposed, retryAfterMs = 100L, cause = IllegalStateException("x"))
+                assertEquals(!exposed && kind == SamplingFailure.Kind.Transient, failure.retryable, "$kind exposed=$exposed")
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SamplingFailure(SamplingFailure.Kind.Transient, exposed = false, retryAfterMs = -1L, cause = IllegalStateException("neg"))
+        }
+    }
+
+    test("Gemini HTTP and transport failure classification covers 300..599 and exposed output downgrades retryability") {
+        val transientStatuses = setOf(408, 429) + (500..599)
+        for (status in 300..599) {
+            val failure = geminiRejected(null, status, hasPrevious = true)
+            assertEquals(status in transientStatuses, failure.transient != null, "HTTP $status")
+            if (status in transientStatuses) {
+                assertEquals(GeminiInteractionsErrorKind.OUTCOME_UNKNOWN, failure.kind, "HTTP $status")
+            } else {
+                assertEquals(GeminiInteractionsErrorKind.REQUEST_REJECTED, failure.kind, "HTTP $status")
+            }
+        }
+        val prevErr = buildJsonObject { put("code", "previous_interaction_not_found") }
+        assertEquals(GeminiInteractionsErrorKind.PREVIOUS_INTERACTION_REJECTED, geminiRejected(prevErr, 404, hasPrevious = true).kind)
+        assertEquals(GeminiInteractionsErrorKind.REQUEST_REJECTED, geminiRejected(prevErr, 404, hasPrevious = false).kind)
+        val ctxErr = buildJsonObject { put("code", "context_length_exceeded") }
+        assertEquals(GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED, geminiRejected(ctxErr, 400, hasPrevious = false).kind)
+
+        val settings = testGeminiSettings()
+        val modelSlug = (settings.runner as AgentRunnerSettings.Gemini).providerConfig.value.model
+        val target = GeminiExecutionTarget(
+            "gemini", "test-key", store = false,
+            baseModels = listOf(ModelInfo(slug = modelSlug, displayName = "model", contextWindow = 16_384L)),
+            catalogIdentity = Any(),
+            privateBindingGeneration = "gen-1",
         )
-        val unresolved = ModelWindow(null, pending).samplingEvidence()
-        assertEquals(setOf("prior"), unresolved.unconfirmed)
-        assertTrue(unresolved.blocksCompaction)
-        for (progress in listOf(
-            LlmRequestMeta.Response(1L, 1L, 1L, timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn),
-            testAssistantMessage("done"), Completed.Success, testUserMessage("next"),
-        )) {
-            val completed = pending + IndexedAgentCommit(6, progress)
-            assertFalse(ModelWindow(null, completed).samplingEvidence().blocksCompaction)
-            val current = ModelWindow(null, completed + IndexedAgentCommit(7, observation("new", "DispatchPending")))
-            assertEquals(setOf("new"), current.samplingEvidence().unconfirmed)
+        val storage = InMemoryKodexAgentStorage(settings, AgentId(77))
+        storage.appendTestCommits(testUserMessage("ping"))
+        val owner = TestTurnOwner(storage, OracleClock).also { it.acquire() }
+        val input = owner.modelInput()
+
+        suspend fun sampleWith(handler: (HttpRequest) -> HttpResponse<InputStream>): SamplingFailure {
+            val provider = GeminiLlmProvider(
+                agentId = AgentId(77),
+                toolSpecs = emptyList(),
+                authority = testProviderAuthority(),
+                resolveTarget = { id -> target.takeIf { it.providerId == id } },
+                clock = OracleClock,
+                client = GeminiInteractionsClient(send = handler),
+            )
+            return withContext(Dispatchers.Default) {
+                assertFailsWith<SamplingFailure> {
+                    provider.sampleOnce(input, ProviderStreamSink {})
+                }
+            }
         }
+
+        val rateLimited = sampleWith { req ->
+            stubHttpResponse(req, 429, "", mapOf("Retry-After" to listOf("9")))
+        }
+        assertEquals(SamplingFailure.Kind.Transient, rateLimited.kind)
+        assertFalse(rateLimited.exposed)
+        assertTrue(rateLimited.retryable)
+        assertEquals(9_000L, rateLimited.retryAfterMs)
+
+        val badRequest = sampleWith { req ->
+            stubHttpResponse(req, 400, """{"error":{"code":"invalid_argument"}}""")
+        }
+        assertEquals(SamplingFailure.Kind.Rejected, badRequest.kind)
+        assertFalse(badRequest.retryable)
+
+        val overflow = sampleWith { req ->
+            stubHttpResponse(req, 400, """{"error":{"code":"context_length_exceeded"}}""")
+        }
+        assertEquals(SamplingFailure.Kind.ContextLengthExceeded, overflow.kind)
+        assertFalse(overflow.retryable)
+
+        val transport = sampleWith { throw IOException("reset by peer") }
+        assertEquals(SamplingFailure.Kind.Transient, transport.kind)
+        assertTrue(transport.retryable)
+
+        val exposedMidStream = sampleWith { req ->
+            val body = object : InputStream() {
+                private val prefix = (
+                    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}]}}\n\n"
+                    ).toByteArray()
+                private var pos = 0
+                override fun read(): Int {
+                    if (pos < prefix.size) return prefix[pos++].toInt() and 0xFF
+                    throw IOException("dropped mid-stream")
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (len == 0) return 0
+                    if (pos < prefix.size) {
+                        val count = minOf(len, prefix.size - pos)
+                        prefix.copyInto(b, off, pos, pos + count)
+                        pos += count
+                        return count
+                    }
+                    throw IOException("dropped mid-stream")
+                }
+            }
+            stubHttpResponse(req, 200, body, mapOf("Content-Type" to listOf("text/event-stream")))
+        }
+        assertTrue(exposedMidStream.exposed)
+        assertFalse(exposedMidStream.retryable)
+        assertNull(exposedMidStream.retryAfterMs)
     }
 
-    test("only the latest outcome per logical request counts, even across recovery pages") {
-        val memory = testStateStorage()
-        memory.appendTestCommits(observation("old", "DispatchPending"))
-        memory.appendTestCommits(testUserMessage("steer"))
-        memory.appendTestCommits(
-            observation("a", "DispatchPending"), observation("a", "Success"),
-            observation("b", "Gemini:DispatchPending"), observation("b", "Gemini:Rejected"),
-            observation("c", "Rejected"), observation("c", "OutcomeUnconfirmed"),
-            observation("d", "Gemini:Success"), StableRetry(6, "backoff"),
-            StableRetry(1, "acp interrupted", recoveryScope = "acp-prompt:2"),
-            StableRetry(2, "acp compact missing", recoveryScope = "acp-compact:cmd-1"),
+    test("planFailureDowngrade enforces RL33 4-tier ladder across Responses, Gemini, and ACP") {
+        val agentId = AgentId(88)
+        val modelId = OpenAiModelId("gpt-5")
+        val codexSettings = testCodexSettings()
+        val codexTarget = ProviderExecutionTarget(
+            providerId = "test-provider",
+            target = ProviderTarget("https://gateway.invalid", "fixture", protocol = OpenAiResponsesProtocol.CodexApi),
+            compactionMode = ResponsesCompactionMode.LocalSummary(),
+            baseModels = listOf(
+                ModelInfo(
+                    slug = modelId,
+                    displayName = "GPT-5",
+                    contextWindow = 16_384L,
+                    supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "medium")),
+                ),
+            ),
+            catalogIdentity = Any(),
+            privateBindingGeneration = "gen-1",
         )
-        repeat(17) { memory.appendTestCommits(Resume(ResumeReason.Recovery)) }
-        assertEquals(SamplingRecoveryDecision.Proceed(2), memory.assess())
-        assertEquals(SamplingRecoveryDecision.FenceRemoteUnconfirmed(listOf("c")), memory.assess(stateful = true))
-    }
+        val geminiSettings = testGeminiSettings()
+        val geminiSlug = (geminiSettings.runner as AgentRunnerSettings.Gemini).providerConfig.value.model
+        val geminiTarget = GeminiExecutionTarget(
+            "gemini", "test-key", store = true,
+            baseModels = listOf(ModelInfo(slug = geminiSlug, displayName = "Gemini", contextWindow = 16_384L)),
+            catalogIdentity = Any(),
+            privateBindingGeneration = "gen-1",
+        )
+        val planner = createWindowPlanner(
+            toolSpecs = emptyList(),
+            providerResolver = { id -> codexTarget.takeIf { it.providerId == id } },
+            geminiProviderResolver = { id -> geminiTarget.takeIf { it.providerId == id } },
+        )
 
-    test("seven consecutive crashes exhaust the budget and stateful uncertainty takes precedence") {
-        val memory = testStateStorage()
-        repeat(MAX_RETRIES + 1) { index ->
-            assertEquals(SamplingRecoveryDecision.Proceed(index), memory.assess())
-            memory.appendTestCommits(observation("id$index", "Gemini:DispatchPending"))
-            memory.appendTestCommits(Resume(ResumeReason.Recovery))
+        // Responses: exposed or transient/rejected always refuse; PreviousIdRejected revokes once; ContextLengthExceeded shrinks.
+        val respStorage = InMemoryKodexAgentStorage(codexSettings, agentId)
+        val respOwner = TestTurnOwner(respStorage).also { it.acquire() }
+        respStorage.appendTestCommits(testUserMessage("history ".repeat(400)))
+        respStorage.appendTestCommits(testAssistantMessage("answer ".repeat(200)), observation("r-1", "Success"))
+        respStorage.appendTestCommits(testUserMessage("next"))
+        val respInput = respOwner.modelInput()
+        for (kind in SamplingFailure.Kind.entries) {
+            assertIs<LocalCompactionPlan.Refused>(
+                planner.planFailureDowngrade(
+                    agentId, respInput,
+                    SamplingFailure(kind, exposed = true, retryAfterMs = null, cause = IllegalStateException("exposed")),
+                    sentCost = 500L,
+                ),
+            )
         }
-        assertEquals(SamplingRecoveryDecision.FenceBudgetExhausted(7, 6), memory.assess())
-        assertEquals((0..6).map { "id$it" },
-            assertIs<SamplingRecoveryDecision.FenceRemoteUnconfirmed>(memory.assess(stateful = true)).requestIds)
-    }
-
-    test("new input, explicit resumes and durable response groups start a new window") {
-        val memory = testStateStorage()
-        for (boundary in listOf(
-            testUserMessage("steer"), Resume(ResumeReason.UserRequest),
-            Resume(ResumeReason.Handoff), Resume(),
-            LlmRequestMeta.Response(1, 1, 1),
-        )) {
-            memory.appendTestCommits(StableRetry(1, "retry"), observation("id", "DispatchPending"))
-            memory.appendTestCommits(boundary)
-            memory.appendTestCommits(Resume(ResumeReason.Recovery))
-            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
+        for (kind in listOf(SamplingFailure.Kind.Transient, SamplingFailure.Kind.Rejected)) {
+            assertIs<LocalCompactionPlan.Refused>(
+                planner.planFailureDowngrade(
+                    agentId, respInput,
+                    SamplingFailure(kind, exposed = false, retryAfterMs = null, cause = IllegalStateException("ordinary")),
+                    sentCost = 500L,
+                ),
+            )
         }
+        val prevIdFailure = SamplingFailure(SamplingFailure.Kind.PreviousIdRejected, exposed = false, retryAfterMs = null, cause = IllegalStateException("missing"))
+        val prevRevoke = assertIs<LocalCompactionPlan.RevokeOnly>(
+            planner.planFailureDowngrade(agentId, respInput, prevIdFailure, sentCost = 500L, revokedOnce = false),
+        )
+        assertTrue(prevRevoke.dropPreviousId)
+        assertIs<LocalCompactionPlan.Refused>(
+            planner.planFailureDowngrade(agentId, respInput, prevIdFailure, sentCost = 500L, revokedOnce = true),
+        )
+        val overflowFailure = SamplingFailure(SamplingFailure.Kind.ContextLengthExceeded, exposed = false, retryAfterMs = null, cause = IllegalStateException("overflow"))
+        val shrunk = assertIs<LocalCompactionPlan.Selected>(
+            planner.planFailureDowngrade(agentId, respInput, overflowFailure, sentCost = 10_000L),
+        )
+        assertIs<CompactionPoint.Handoff>(shrunk.checkpoint.artifact)
+        assertTrue(shrunk.projectedCost < 10_000L)
+
+        // Gemini: PreviousIdRejected revokes only when a valid stored continuation exists; ACP refuses PreviousIdRejected.
+        val gemStorage = InMemoryKodexAgentStorage(geminiSettings, agentId)
+        val gemOwner = TestTurnOwner(gemStorage).also { it.acquire() }
+        gemStorage.appendTestCommits(testUserMessage("prompt"))
+        val gemInputWithoutCursor = gemOwner.modelInput()
+        assertIs<LocalCompactionPlan.Refused>(
+            planner.planFailureDowngrade(agentId, gemInputWithoutCursor, prevIdFailure, sentCost = 500L),
+        )
+        val acpSettings = KodexAgentSettings(cwd = AgentCwd("env", "/repo"), runner = AgentRunnerSettings.fresh(LlmConfig.Acp("acp-1", emptyMap())))
+        val acpStorage = InMemoryKodexAgentStorage(acpSettings, agentId)
+        val acpOwner = TestTurnOwner(acpStorage).also { it.acquire() }
+        acpStorage.appendTestCommits(testUserMessage("prompt"))
+        assertIs<LocalCompactionPlan.Refused>(
+            planner.planFailureDowngrade(agentId, acpOwner.modelInput(), prevIdFailure, sentCost = 500L),
+        )
     }
 
-    test("revert drops abandoned evidence and rejects a stale frontier") {
+    test("geminiRequestMeta preserves usage fallback when timing is absent and produces Response when measured") {
+        val diag = observation("a", "Gemini:Success").diagnostics
+        assertEquals(
+            LlmRequestMeta.Usage(contextWindowTokens = 128),
+            geminiRequestMeta(null, 1, null, null, 128, 0, diag),
+        )
+        val measured = assertIs<LlmRequestMeta.Response>(
+            geminiRequestMeta(1_000_000L, 12L, 100L, null, 128L, 0, diag),
+        )
+        assertEquals(100L, measured.totalTokens)
+        assertEquals(12L, measured.outputTokens)
+        assertEquals(128L, measured.contextWindowTokens)
+    }
+
+    test("revert drops abandoned history and rejects stale revertClock fences on modelWindowAt") {
         val memory = testStateStorage()
         val keep = memory.appendTestCommits(testUserMessage("keep"))
-        memory.appendTestCommits(observation("lost", "DispatchPending"))
+        memory.appendTestCommits(observation("lost", "OutcomeUnconfirmed"))
         val stale = memory.currentMainTrackFrontier()
         memory.revertTo(stale.revertClock, stale.turnClock, keep, resume = false)
         assertFailsWith<RevertClockMismatchException> {
-            memory.assessSamplingRecovery(stale, RemoteEffectMutability.Pure, MAX_RETRIES)
+            memory.modelWindowAt(TimelineHead(stale.revertClock, keep), CommitType.entries.toSet())
         }
-        assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
+        val currentHead = memory.currentHead()
+        val window = memory.modelWindowAt(currentHead, CommitType.entries.toSet())
+        assertTrue(window.suffix.none { it.commit is StableResponsesObservation })
+        assertTrue(window.suffix.any { it.commit == testUserMessage("keep") })
     }
+}
 
-    test("foreground Gemini dispatches share a bounded recovery budget regardless of storage") {
-        val pure = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1,
-            "Gemini:DispatchPending", emptyList(), reason = GEMINI_PURE_DISPATCH)
-        for (marker in listOf("Gemini:store=false", "Gemini:store=true")) {
-            for (outcome in listOf("Gemini:DispatchPending", "Gemini:TransientFailure")) {
-                val pending = mapOf("a" to pure.copy(reason = marker, outcome = outcome))
-                for (k in 0 until SAMPLING_MAX_RECOVERY_RETRIES) {
-                    assertEquals(k + 1, SamplingEvidence(k, pending).geminiRetries())
-                }
-                assertFailsWith<IllegalStateException> {
-                    SamplingEvidence(SAMPLING_MAX_RECOVERY_RETRIES, pending).geminiRetries()
-                }
-            }
-        }
-        for (other in listOf(pure.copy(reason = null), pure.copy(reason = "Gemini:store=true,stream=false"),
-            pure.copy(outcome = "DispatchPending"), pure.copy(reason = "Gemini:background=true"),
-            pure.copy(outcome = "Gemini:OutcomeUnconfirmed"))) {
-            assertFailsWith<IllegalStateException> {
-                SamplingEvidence(0, mapOf("a" to pure, "b" to other.copy(logicalRequestId = "b"))).geminiRetries()
-            }
-        }
-    }
+private fun stubHttpResponse(
+    request: HttpRequest,
+    status: Int,
+    body: String,
+    headers: Map<String, List<String>> = emptyMap(),
+): HttpResponse<InputStream> = stubHttpResponse(request, status, body.byteInputStream(), headers)
 
-    test("Gemini retry admission is the intersection of transient failure, unexposed output and remaining budget") {
-        val transientStatuses = setOf(408, 429) + (500..599)
-        val classifications = (300..599).map { status ->
-            geminiRejected(null, status, hasPrevious = true) to (status in transientStatuses)
-        } + listOf(GeminiTransient.TRANSPORT, GeminiTransient.SSE_IDLE, null).map { origin ->
-            GeminiInteractionsException(GeminiInteractionsErrorKind.OUTCOME_UNKNOWN, "", transient = origin) to
-                (origin != null)
-        }
-        for ((failure, transient) in classifications) {
-            for (used in 0..SAMPLING_MAX_RECOVERY_RETRIES) {
-                assertNull(failure.nextGeminiRetry(used, exposedText = true))
-                val expected = (used + 1).takeIf { transient && it <= SAMPLING_MAX_RECOVERY_RETRIES }
-                assertEquals(expected, failure.nextGeminiRetry(used, exposedText = false)?.attempt)
-            }
-        }
-    }
-
-    test("unconfirmed dispatch and subsequent retries share one budget") {
-        val memory = testStateStorage()
-        val pending = pendingDispatch("a", "provider", "2026-12-20T00:00:00Z", 1)
-        val head = memory.appendTestCommits(StableResponsesObservation(TokenCountDiagnostics(responses = pending)))
-        val evidence = memory.samplingEvidenceAt(memory.currentMainTrackFrontier(), head)
-        assertEquals("DispatchPending", evidence.pending.getValue("a").outcome)
-        memory.appendTestCommits(Resume(ResumeReason.Recovery))
-        var retries = memory.assess().requireRetries("Responses")
-        assertEquals(1, retries)
-        val failure = ResponsesAttemptFailure(null, allowUnmappedRetry = true, mayResample = true)
-        for (attempt in 2..MAX_RETRIES) {
-            val retry = assertNotNull(failure.nextRetry(retries))
-            assertEquals(attempt, retry.attempt)
-            memory.appendTestCommits(retry)
-            retries = retry.attempt
-        }
-        assertNull(failure.nextRetry(retries))
-        assertEquals(SamplingRecoveryDecision.Proceed(MAX_RETRIES), memory.assess())
-        memory.appendTestCommits(observation("b", "OutcomeUnconfirmed"))
-        assertEquals(SamplingRecoveryDecision.FenceBudgetExhausted(7, 6), memory.assess())
-    }
-
-    test("acknowledgement recovery requires exactly one matching success beyond the sampled head") {
-        for (outcome in listOf("Success", "Gemini:Success")) {
-            val memory = testStateStorage()
-            val success = observation("a", outcome)
-            val head = memory.appendTestCommits(success)
-            val frontier = memory.currentMainTrackFrontier()
-            suspend fun receipt() = memory.successAfter(frontier, head, "a", outcome)
-            memory.appendTestCommits(observation("a", outcome.replace("Success", "DispatchPending")),
-                observation("b", outcome))
-            assertNull(receipt())
-            val meta = if (outcome == "Success") {
-                LlmRequestMeta.Response(1, 1, 1, diagnostics = success.diagnostics)
-            } else {
-                geminiRequestMeta(null, 1, null, null, 128, 0, success.diagnostics)
-            }
-            val records = samplingRecords(meta, success.diagnostics)
-            if (outcome == "Gemini:Success") {
-                assertEquals(listOf<AgentCommit>(LlmRequestMeta.Usage(contextWindowTokens = 128), success), records)
-            }
-            val index = memory.appendTestCommits(*records.toTypedArray())
-            assertEquals(index, receipt())
-            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
-            memory.appendTestCommits(success)
-            assertNull(receipt())
-        }
-    }
-
-    test("sampling evidence is closed to the checkpoint suffix and respects same-group part order") {
-        val point = IndexedAgentCommit(500, CompactionPoint.Pruned(listOf(CompactionPoint.Handoff(1L, 0))), partIndex = 2)
-        val preCut = IndexedAgentCommit(500, observation("pre", "OutcomeUnconfirmed"), partIndex = 1)
-        val postDispatch = IndexedAgentCommit(500, observation("post", "DispatchPending"), partIndex = 3)
-        val postRetry = IndexedAgentCommit(500, StableRetry(1, "post-retry"), partIndex = 4)
-        val expected = ModelWindow(point, listOf(postDispatch, postRetry)).samplingEvidence()
-        assertEquals(setOf("post"), expected.unconfirmed)
-        assertTrue(expected.blocksCompaction)
-        assertEquals(SamplingRecoveryDecision.Proceed(2), expected.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
-        assertEquals(
-            SamplingRecoveryDecision.FenceRemoteUnconfirmed(listOf("post")),
-            expected.decide(RemoteEffectMutability.Stateful, MAX_RETRIES),
-        )
-        for (oldCount in listOf(0, 225)) {
-            val prefix = List(oldCount) { index ->
-                val commitIndex = index + 1L
-                if (index % 2 == 0) IndexedAgentCommit(commitIndex, CompactionPoint.Summary("old"))
-                else IndexedAgentCommit(commitIndex, observation("old-$index", "OutcomeUnconfirmed"))
-            }
-            val storage = InMemoryKodexAgentStorage.importCommits(
-                null,
-                prefix + listOf(
-                    IndexedAgentCommit(500, StableRetry(6, "old-retry"), partIndex = 0),
-                    preCut,
-                    point,
-                    postDispatch,
-                    postRetry,
-                ),
-            )
-            val actual = storage.samplingEvidenceAt(MainTrackFrontier(RevertClock(0), TurnClock(0), 500), 500)
-            assertEquals(expected.unconfirmed, actual.unconfirmed)
-            assertEquals(expected.blocksCompaction, actual.blocksCompaction)
-            assertEquals(
-                expected.decide(RemoteEffectMutability.Pure, MAX_RETRIES),
-                actual.decide(RemoteEffectMutability.Pure, MAX_RETRIES),
-            )
-        }
-        val empty = InMemoryKodexAgentStorage.importCommits(null, emptyList())
-        assertFailsWith<RevertClockMismatchException> {
-            empty.samplingEvidenceAt(MainTrackFrontier(RevertClock(1), TurnClock(0), 0), 0)
-        }
-        assertFailsWith<IllegalArgumentException> {
-            ModelWindow(point, listOf(preCut)).samplingEvidence()
-        }
-        assertFailsWith<IllegalArgumentException> {
-            ModelWindow(point, listOf(postRetry, postDispatch)).samplingEvidence()
-        }
-    }
-
-    test("settings, invalidations, switch-attached resumes and ignored types preserve evidence while explicit resumes reset by part") {
-        val requiredTypes = CommitType.StateHistoryCommitTypes +
-            CommitType.LogProviderRequest +
-            CommitType.LogOther +
-            CommitType.SnapshotLlmSettings +
-            CommitType.Continuation
-        assertTrue(samplingEvidenceTypes.containsAll(requiredTypes))
-
-        val settings = testCodexSettings(privateInvalidThrough = HistoryPosition(1, 0))
-        val invalid = Continuation.Invalid(SwitchLlmInvalidationReason)
-        val acpCursor = Continuation.Acp("client", AgentCwd("env", "/repo"), "session", 1)
-        val settled = testCompletedTool(testFunctionCall("a", "c1"), "ok")
-        val base = listOf(
-            IndexedAgentCommit(1, observation("id", "DispatchPending"), partIndex = 0),
-            IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
-        )
-        val nonResetting = listOf(
-            listOf(IndexedAgentCommit(2, settings)),
-            listOf(IndexedAgentCommit(2, invalid)),
-            listOf(IndexedAgentCommit(2, acpCursor)),
-            listOf(IndexedAgentCommit(2, IndexEvent.NoSteer.ProgressNote("note"))),
-            listOf(IndexedAgentCommit(2, Snapshot.PendingTools(emptyList()))),
-            listOf(
-                IndexedAgentCommit(2, settings, partIndex = 0),
-                IndexedAgentCommit(2, invalid, partIndex = 1),
-                IndexedAgentCommit(2, Resume(), partIndex = 2),
-            ),
-            listOf(
-                IndexedAgentCommit(2, settings, partIndex = 0),
-                IndexedAgentCommit(2, Resume(), partIndex = 1),
-            ),
-            listOf(
-                IndexedAgentCommit(2, Resume(), partIndex = 0),
-                IndexedAgentCommit(2, settings, partIndex = 1),
-            ),
-            listOf(
-                IndexedAgentCommit(2, Snapshot.PendingTools(emptyList()), partIndex = 0),
-                IndexedAgentCommit(2, settled, partIndex = 1),
-                IndexedAgentCommit(2, settings, partIndex = 2),
-                IndexedAgentCommit(2, invalid, partIndex = 3),
-                IndexedAgentCommit(2, Resume(), partIndex = 4),
-            ),
-        )
-        for (tail in nonResetting) {
-            val evidence = ModelWindow(null, base + tail).samplingEvidence()
-            assertEquals(setOf("id"), evidence.unconfirmed)
-            assertTrue(evidence.blocksCompaction)
-            assertEquals(SamplingRecoveryDecision.Proceed(2), evidence.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
-        }
-
-        val compactionCut = IndexedAgentCommit(10, CompactionPoint.Native(encryptedContent = "c1"), partIndex = 0)
-        val compactionEvidence = ModelWindow(
-            compactionCut,
-            listOf(
-                IndexedAgentCommit(10, StableRetry(1, "obs"), partIndex = 1),
-                IndexedAgentCommit(10, Resume(), partIndex = 2),
-            ),
-        ).samplingEvidence()
-        assertTrue(compactionEvidence.blocksCompaction)
-        assertEquals(SamplingRecoveryDecision.Proceed(1), compactionEvidence.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
-
-        val partBoundary = ModelWindow(
-            null,
-            listOf(
-                IndexedAgentCommit(3, observation("before", "DispatchPending"), partIndex = 0),
-                IndexedAgentCommit(3, Resume(ResumeReason.UserRequest), partIndex = 1),
-                IndexedAgentCommit(3, observation("after", "DispatchPending"), partIndex = 2),
-            ),
-        ).samplingEvidence()
-        assertEquals(setOf("after"), partBoundary.unconfirmed)
-        assertTrue(partBoundary.blocksCompaction)
-        assertEquals(SamplingRecoveryDecision.Proceed(1), partBoundary.decide(RemoteEffectMutability.Pure, MAX_RETRIES))
-
-        val storage = InMemoryKodexAgentStorage.importCommits(null, base)
-        val beforeResume = storage.currentHead().headIndex
-        val frontier = storage.currentMainTrackFrontier()
-        storage.appendTestCommits(Resume())
-        val afterResume = storage.samplingEvidenceAt(storage.currentMainTrackFrontier(), storage.currentHead().headIndex)
-        assertFalse(afterResume.blocksCompaction)
-        assertEquals(SamplingRecoveryDecision.Proceed(0), afterResume.decide(RemoteEffectMutability.Stateful, MAX_RETRIES))
-        assertNull(storage.successAfter(frontier, beforeResume, "id", "Success"))
-    }
-
-    test("blocksCompaction matches non-empty pending or positive retries") {
-        val pending = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1, "DispatchPending", emptyList())
-        assertFalse(SamplingEvidence(0, emptyMap()).blocksCompaction)
-        assertTrue(SamplingEvidence(1, emptyMap()).blocksCompaction)
-        assertTrue(SamplingEvidence(0, mapOf("a" to pending)).blocksCompaction)
-        assertTrue(SamplingEvidence(1, mapOf("a" to pending)).blocksCompaction)
-
-        val rejectedWithoutRetry = ModelWindow(
-            null,
-            listOf(
-                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
-                IndexedAgentCommit(1, observation("a", "Rejected"), partIndex = 1),
-            ),
-        ).samplingEvidence()
-        assertFalse(rejectedWithoutRetry.blocksCompaction)
-
-        val rejectedAfterRetry = ModelWindow(
-            null,
-            listOf(
-                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
-                IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
-                IndexedAgentCommit(1, observation("a", "Rejected"), partIndex = 2),
-            ),
-        ).samplingEvidence()
-        assertTrue(rejectedAfterRetry.blocksCompaction)
-
-        val succeededWithoutRetry = ModelWindow(
-            null,
-            listOf(
-                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
-                IndexedAgentCommit(1, observation("a", "Success"), partIndex = 1),
-            ),
-        ).samplingEvidence()
-        assertFalse(succeededWithoutRetry.blocksCompaction)
-
-        val succeededAfterRetry = ModelWindow(
-            null,
-            listOf(
-                IndexedAgentCommit(1, observation("a", "DispatchPending"), partIndex = 0),
-                IndexedAgentCommit(1, StableRetry(1, "retry"), partIndex = 1),
-                IndexedAgentCommit(1, observation("a", "Success"), partIndex = 2),
-            ),
-        ).samplingEvidence()
-        assertTrue(succeededAfterRetry.unconfirmed.isEmpty())
-        assertTrue(succeededAfterRetry.blocksCompaction)
-    }
+private fun stubHttpResponse(
+    request: HttpRequest,
+    status: Int,
+    stream: InputStream,
+    headers: Map<String, List<String>> = emptyMap(),
+): HttpResponse<InputStream> = object : HttpResponse<InputStream> {
+    override fun statusCode(): Int = status
+    override fun request(): HttpRequest = request
+    override fun previousResponse(): Optional<HttpResponse<InputStream>> = Optional.empty()
+    override fun headers(): HttpHeaders = HttpHeaders.of(headers) { _, _ -> true }
+    override fun body(): InputStream = stream
+    override fun sslSession(): Optional<SSLSession> = Optional.empty()
+    override fun uri() = request.uri()
+    override fun version(): HttpClient.Version = HttpClient.Version.HTTP_2
 }
 
 private fun testCodexSettings(privateInvalidThrough: HistoryPosition? = null): KodexAgentSettings =
     KodexAgentSettings(
         cwd = AgentCwd("env", "/repo"),
         runner = AgentRunnerSettings.fresh(
-            LlmConfig.Codex("test-provider", OpenAiModelId("test-model"), ReasoningEffort.Medium),
+            LlmConfig.Codex("test-provider", OpenAiModelId("gpt-5"), ReasoningEffort.Medium),
         ),
         privateInvalidThrough = privateInvalidThrough,
     )
@@ -375,8 +299,3 @@ private fun testCodexSettings(privateInvalidThrough: HistoryPosition? = null): K
 private fun observation(id: String, outcome: String) = StableResponsesObservation(TokenCountDiagnostics(
     responses = ResponsesRequestDiagnostics(id, "provider", "2026-12-20T00:00:00Z", 1, outcome, emptyList()),
 ))
-
-private suspend fun KodexAgentStorage.assess(stateful: Boolean = false) = assessSamplingRecovery(
-    currentMainTrackFrontier(), if (stateful) RemoteEffectMutability.Stateful else RemoteEffectMutability.Pure,
-    SAMPLING_MAX_RECOVERY_RETRIES,
-)

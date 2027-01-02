@@ -13,7 +13,7 @@ private val manualCompactionConversationTypes: Set<CommitType> =
     }.toSet()
 
 public actual fun CommitType.atSafePoint(): CommitType = when (this) {
-    CommitType.AssistantMessageFinal, CommitType.CompactionPoint -> CommitType.CompletedSuccess
+    CommitType.AssistantMessageFinal -> CommitType.CompletedSuccess
     else -> this
 }
 
@@ -24,7 +24,7 @@ public actual fun AgentState.resumesAfter(resume: Boolean?): Boolean =
     resume ?: canRequestLlm
 
 public actual fun AgentState.canResume(reason: ResumeReason?): Boolean = when {
-    canRequestLlm || this is AgentState.ToolPending -> true
+    canRequestLlm -> true
     this is AgentState.Completed -> reason == ResumeReason.UserRequest || reason == ResumeReason.Handoff
     else -> false
 }

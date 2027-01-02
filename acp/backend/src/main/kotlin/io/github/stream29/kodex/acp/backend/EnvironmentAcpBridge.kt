@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.acp.backend
 
-import io.github.stream29.kodex.acp.contract.AcpPromptCommit
-import io.github.stream29.kodex.acp.contract.AcpPromptCommitIntent
+import io.github.stream29.kodex.acp.contract.AcpCallPin
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpWriteKind
+import io.github.stream29.kodex.acp.contract.AcpWriteStep
 import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -96,6 +98,14 @@ public class HubAcpEnvironmentBridgeProvider(
         if (directory == null) emit(null) else emitAll(directory.observeProjection(agentId, environmentId))
     }
 
+    public override fun observeVersionedProjection(
+        agentId: AgentId,
+        environmentId: String,
+    ): Flow<AcpVersionedConfigProjection?> = flow {
+        val directory = currentMount()?.acp
+        if (directory == null) emit(null) else emitAll(directory.observeVersionedProjection(agentId, environmentId))
+    }
+
     public override suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement? =
         currentMount()?.acp?.captureProcess(agentId)
 
@@ -126,26 +136,35 @@ public class HubAcpEnvironmentBridgeProvider(
         return mount.acp.localCallClient().acquire(target, mode)
     }
 
-    public override suspend fun stagePrompt(binding: AcpCallBinding, stageId: String, payloadBytes: ByteArray): AcpLocalStageOutcome =
-        requireCallClient()?.stagePrompt(binding, stageId, payloadBytes) ?: AcpLocalStageOutcome.Stale(stageId)
+    public override suspend fun stagePrompt(binding: AcpCallBinding, stageId: String, payloadBytes: ByteArray): AcpLocalStageOutcome {
+        if (binding.call.pin.compactCommandId != null) {
+            return AcpLocalStageOutcome.Rejected(
+                stageId = stageId,
+                stage = "purpose_mismatch",
+                message = "Native /compact call must not stage prompt parts.",
+                retryable = false,
+            )
+        }
+        return requireCallClient()?.stagePrompt(binding, stageId, payloadBytes) ?: AcpLocalStageOutcome.Stale(stageId)
+    }
 
     public override suspend fun abortStage(binding: AcpCallBinding, stageId: String) {
         requireCallClient()?.abortStage(binding, stageId)
     }
 
-    public override suspend fun recordCommitIntent(binding: AcpCallBinding, intent: AcpPromptCommitIntent): Boolean =
-        requireCallClient()?.recordCommitIntent(binding, intent) == true
-
-    public override suspend fun recordCommitted(binding: AcpCallBinding, commit: AcpPromptCommit): Boolean =
-        requireCallClient()?.recordCommitted(binding, commit) == true
-
     public override suspend fun authorizePrompt(
         binding: AcpCallBinding,
         stageId: String,
-        commit: AcpPromptCommit,
+        step: AcpWriteStep,
         writeTimeoutMs: Long,
-        isCompact: Boolean,
-    ): Boolean = requireCallClient()?.authorizePrompt(binding, stageId, commit, writeTimeoutMs, isCompact) == true
+    ): Boolean {
+        if (stageId.isBlank() || step.kind == AcpWriteKind.Configure || !step.matchesPurpose(binding.call.pin)) {
+            return false
+        }
+        if (writeTimeoutMs <= 0L) return false
+        val boundedTimeoutMs = minOf(writeTimeoutMs, MaxAcpLocalOperationTimeoutMillis)
+        return requireCallClient()?.authorizePrompt(binding, stageId, step, boundedTimeoutMs) == true
+    }
 
     public override suspend fun cancelPrompt(
         binding: AcpCallBinding,
@@ -161,10 +180,27 @@ public class HubAcpEnvironmentBridgeProvider(
         opId: String,
         configId: String,
         value: String,
+        step: AcpWriteStep,
         timeoutMs: Long,
-    ): AcpLocalConfigOutcome =
-        requireCallClient()?.writeConfig(binding, opId, configId, value, timeoutMs)
+    ): AcpLocalConfigOutcome {
+        if (opId.isBlank() || configId.isBlank() || step.kind != AcpWriteKind.Configure || !step.matchesPurpose(binding.call.pin)) {
+            return AcpLocalConfigOutcome.Rejected(
+                stage = "invalid_step",
+                message = "ACP config write step or target is invalid.",
+                retryable = false,
+            )
+        }
+        if (timeoutMs <= 0L) {
+            return AcpLocalConfigOutcome.Rejected(
+                stage = "timeout",
+                message = "ACP config write deadline expired before forwarding.",
+                retryable = false,
+            )
+        }
+        val boundedTimeoutMs = minOf(timeoutMs, MaxAcpLocalOperationTimeoutMillis)
+        return requireCallClient()?.writeConfig(binding, opId, configId, value, step, boundedTimeoutMs)
             ?: AcpLocalConfigOutcome.Disconnected
+    }
 
     public override fun observeEventChunks(binding: AcpCallBinding): Flow<EnvironmentControlFrame.AcpLocalEventChunk> = flow {
         val client = requireCallClient() ?: return@flow
@@ -187,8 +223,9 @@ public class HubAcpEnvironmentBridgeProvider(
         cwd: String,
         launchHash: String,
         externalSessionId: String?,
+        pin: AcpCallPin,
     ): Pair<AcpCallIdentity, AcpCallBinding>? =
-        requireCallClient()?.lookupLiveBinding(agentId, envId, generation, clientId, cwd, launchHash, externalSessionId)
+        requireCallClient()?.lookupLiveBinding(agentId, envId, generation, clientId, cwd, launchHash, externalSessionId, pin)
 
     public override suspend fun clearSettledCall(call: AcpCallIdentity): Boolean =
         requireCallClient()?.clearSettledCall(call) == true
@@ -203,7 +240,7 @@ public class HubAcpEnvironmentBridgeProvider(
         binding: AcpCallBinding,
         launchHash: String,
         configRev: Long,
-        options: List<io.github.stream29.kodex.acp.contract.AcpConfigOption>,
+        options: List<AcpConfigOption>,
     ): Boolean = requireCallClient()?.publishConfigProjection(binding, launchHash, configRev, options) == true
 
     public override suspend fun reconcileWatchdogSettled(agentId: AgentId, expiredTurnLeaseId: String?): Boolean =

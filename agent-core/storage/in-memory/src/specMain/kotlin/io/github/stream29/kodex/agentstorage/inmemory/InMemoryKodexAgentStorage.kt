@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.RecordedLlmConfig
@@ -18,15 +17,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
-import io.github.stream29.kodex.agentstorage.contract.AcpDispatchReadback
-import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
+import io.github.stream29.kodex.agentstorage.contract.AcpCursorChange
+import io.github.stream29.kodex.agentstorage.contract.AcpQuestionObligations
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionCursor
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
+import io.github.stream29.kodex.agentstorage.contract.CancellingHandoffSettlementReceipt
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
 import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
-import io.github.stream29.kodex.agentstorage.contract.DispatchFactKind
-import io.github.stream29.kodex.agentstorage.contract.DispatchFactPage
+import io.github.stream29.kodex.agentstorage.contract.ExecutionBoundary
+import io.github.stream29.kodex.agentstorage.contract.ExecutionWrite
+import io.github.stream29.kodex.agentstorage.contract.ExecutionWriteResult
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchInput
 import io.github.stream29.kodex.agentstorage.contract.FailureBatchReceipt
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
@@ -35,16 +37,18 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionCommitResult
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionFollowup
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPendingFence
+import io.github.stream29.kodex.agentstorage.contract.ManualCompactionPreReclaimSource
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.ManualCompactionWriteOutcome
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.ResumeIntent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnHandoffStatus
 import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStatus
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -55,14 +59,33 @@ import kotlin.time.Instant
 public expect class InMemoryKodexAgentStorage(
     initialSettings: KodexAgentSettings,
     agentId: AgentId? = null,
-) : MutableObservableKodexAgentStorage {
+) : MutableKodexAgentStorage {
     override val agentId: AgentId?
-    override val revertClockFlow: StateFlow<Long>
-    override val latestIndexFlow: StateFlow<Long>
+    public val revertClockFlow: StateFlow<Long>
+    public val latestIndexFlow: StateFlow<Long>
 
     override suspend fun currentHead(): TimelineHead
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier
     override suspend fun currentTurnStop(): TurnStopSnapshot
+    override suspend fun currentTurnHandoffStatus(): TurnHandoffStatus
+    override suspend fun executionBoundary(): ExecutionBoundary
+    override suspend fun readAcpCursor(expected: ExecutionBoundary): AcpSessionCursor?
+    override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long
+    override suspend fun reconcileExecution(write: ExecutionWrite): ExecutionWriteResult
+    override suspend fun readAcpQuestions(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+    ): AcpQuestionObligations
+    override suspend fun takeAcpCursorIfAt(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+        expectedLeaseId: String,
+        preReclaim: ManualCompactionPreReclaimSource?,
+    )
+    override suspend fun sealTurnIfAt(
+        expected: ExecutionBoundary,
+        target: TurnStatus,
+    ): Boolean
     override suspend fun findSourceRow(sourceEventId: String, through: TimelineHead): IndexedAgentCommit?
     override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
@@ -78,6 +101,22 @@ public expect class InMemoryKodexAgentStorage(
         verifyLease: (() -> Unit)?,
     ): Pair<TimelineHead, MainTrackFrontier>
     override suspend fun stopTurn(turnClock: TurnClock): Boolean
+
+    /**
+     * Atomically pre-seals [turnClock] under the storage lock with §3.4 cancelling-handoff
+     * evaluation equivalent to PostgreSQL `settleAgentStopWithHead`:
+     * - Non-positive or mismatched [turnClock] performs no write and returns current [TurnHandoffStatus].
+     * - An existing `cancellingHandoffPending == true` is preserved (pre-seal never clears handoff).
+     * - `isCancelling == false` closes `turnStatus` to `Parked` without setting or clearing `cancellingHandoffPending`.
+     * - `isCancelling == true` inspects locked valid history for `turn-failure:<revertClock>:<k>`
+     *   (`Completed.Failure`) and latest effective main-track `Completed.Success > successLowerBoundFor(revertClock)`;
+     *   if neither is proven, closes `turnStatus` to `Parked` and sets `cancellingHandoffPending = true` atomically.
+     */
+    public suspend fun preSealTurnStop(
+        turnClock: TurnClock,
+        isCancelling: Boolean,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): TurnHandoffStatus
     override suspend fun countCommitsIn(range: LongRange, types: Set<CommitType>, expectedRevertClock: RevertClock?): Int
     override suspend fun getFirstCommitsIn(
         range: LongRange,
@@ -99,14 +138,6 @@ public expect class InMemoryKodexAgentStorage(
         limit: Int,
         direction: CommitGroupPageDirection,
     ): List<IndexedAgentCommit>
-    override suspend fun readDispatchFactPage(
-        through: TimelineHead,
-        kinds: Set<DispatchFactKind>,
-        afterExclusive: HistoryPosition?,
-        throughPartIndex: Int,
-        limit: Int,
-        direction: CommitGroupPageDirection,
-    ): DispatchFactPage
     override suspend fun readCommitGroupPage(
         range: LongRange,
         types: Set<CommitType>,
@@ -142,11 +173,6 @@ public expect class InMemoryKodexAgentStorage(
         ranges: List<PositionSpan>,
         expectedRevertClock: RevertClock?,
     ): List<WorkIntervalSummary>
-    override suspend fun readBackAcpDispatch(
-        before: MainTrackFrontier,
-        expectedCursor: Continuation.Acp,
-        verifyLease: () -> Unit,
-    ): AcpDispatchReadback
     override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant)
     override suspend fun commitIfAt(
         revertClock: RevertClock,
@@ -175,6 +201,7 @@ public expect class InMemoryKodexAgentStorage(
         expectedLeaseId: String?,
         sourceEventIds: Map<Int, String>,
         pendingFence: ManualCompactionPendingFence?,
+        acp: AcpCursorChange?,
     ): ManualCompactionCommitResult
     override suspend fun commitFailureBatchIfAt(
         revertClock: RevertClock,
@@ -183,7 +210,13 @@ public expect class InMemoryKodexAgentStorage(
         batch: FailureBatchInput,
         timestamp: Instant,
         expectedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): FailureBatchReceipt
+    override suspend fun settleCancellingHandoffByEvidence(
+        turnClock: TurnClock,
+        verifyLease: () -> Unit,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): CancellingHandoffSettlementReceipt.NonWrite
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
@@ -243,7 +276,7 @@ public expect class InMemoryKodexAgentStorage(
         verifyLease: (() -> Unit)?,
     ): Long
 
-    /** Inherits the admission and rejection order of [MutableKodexAgentStorage.createAskUser]. */
+    /** Inherits the admission and rejection order of `MutableKodexAgentStorage.createAskUser`. */
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -252,7 +285,7 @@ public expect class InMemoryKodexAgentStorage(
         source: AskUserSource?,
     ): AskUserCreation
 
-    /** Inherits the fenced admission contract of [MutableKodexAgentStorage.createAskUser]. */
+    /** Inherits the fenced admission contract of `MutableKodexAgentStorage.createAskUser`. */
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -262,13 +295,13 @@ public expect class InMemoryKodexAgentStorage(
         acpDispatchFence: AcpNativeAskDispatchFence,
     ): AskUserCreation
 
-    /** Inherits the narrow C-diff withdrawal contract of [MutableKodexAgentStorage.withdrawPendingAcpNativeAsksIfAtCursor]. */
-    override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+    /** Inherits the owned native-ask withdrawal contract of `MutableKodexAgentStorage.withdrawPendingAcpNativeAsksIfOwned`. */
+    override suspend fun withdrawPendingAcpNativeAsksIfOwned(
         fence: AcpNativeAskDispatchFence,
         timestamp: Instant,
-    ): AcpNativeAskCleanupOutcome
+    ): Boolean
 
-    /** Inherits the first-answer contract of [MutableKodexAgentStorage.answerAskUser]. */
+    /** Inherits the first-answer contract of `MutableKodexAgentStorage.answerAskUser`. */
     override suspend fun answerAskUser(
         askId: AskId,
         response: RequestUserInputResponse,

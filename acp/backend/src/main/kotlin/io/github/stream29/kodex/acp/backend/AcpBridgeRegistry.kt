@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpOptionsRevision
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
@@ -8,17 +9,27 @@ import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionCursor
+import io.github.stream29.kodex.agentstorage.contract.AcpSessionReader
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canAccessAgent
+import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.originalAgentCaller
 import java.security.MessageDigest
 import java.util.HexFormat
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -34,6 +45,23 @@ public data class AcpConfigProjection(
     public val externalSessionId: String,
     public val options: List<AcpConfigOption>,
 )
+
+/**
+ * Authoritative live ACP config projection paired with the real non-credential bridge instance ID
+ * ([bridgeId], changing whenever the underlying bridge is replaced) and its positive per-bridge
+ * monotonic revision ([configRev]) (§4.4).
+ */
+@Serializable
+public data class AcpVersionedConfigProjection(
+    public val bridgeId: String,
+    public val configRev: Long,
+    public val projection: AcpConfigProjection,
+) {
+    init {
+        require(bridgeId.isNotBlank()) { "AcpVersionedConfigProjection.bridgeId must not be blank." }
+        require(configRev > 0L) { "AcpVersionedConfigProjection.configRev must be positive, got $configRev." }
+    }
+}
 
 public data class AcpProjectionWrite(
     public val bridgeId: String,
@@ -53,23 +81,33 @@ public interface AcpBridgeDirectory {
     ): LiveAcpAttachment?
     public suspend fun publishAttachment(write: AcpProjectionWrite): Boolean
     public fun observeProjection(agentId: AgentId, environmentId: String): Flow<AcpConfigProjection?>
+
+    /**
+     * Observe the authoritative versioned ACP config projection `(bridgeId, configRev, projection)`
+     * for [agentId] in [environmentId]. Emits `null` strictly when a live versioned projection
+     * cannot be proven (absent/unattached bridge, unauthorized/offline environment, or transient
+     * disconnect prior to re-acquisition); never fabricates `bridgeId` or `configRev` (§4.4).
+     */
+    public fun observeVersionedProjection(agentId: AgentId, environmentId: String): Flow<AcpVersionedConfigProjection?>
+
     public suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement?
     public suspend fun closeAgent(agentId: AgentId) { captureProcess(agentId)?.action?.retire() }
 }
 
-public data class AcpObservedBinding(public val runner: AgentRunnerSettings.Acp, public val cursor: Continuation.Acp?)
+public data class AcpObservedBinding(public val runner: AgentRunnerSettings.Acp, public val cursor: AcpSessionCursor?)
 
-public suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey): AcpObservedBinding? {
+public suspend fun AcpSessionReader.readBindingForObservation(key: AcpBridgeKey): AcpObservedBinding? {
     suspend fun read(): AcpObservedBinding? {
-        val frontier = currentMainTrackFrontier()
+        require(agentId == key.agentId)
+        val cut = executionBoundary()
+        val frontier = cut.frontier
         if (frontier.mainTrackIndex == 0L) return null
         val settings = getLastCommitsIn(
             1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), limit = 1, expectedRevertClock = frontier.revertClock,
         ).lastOrNull()?.commit as? KodexAgentSettings ?: return null
         val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
         if (settings.cwd != key.cwd || runner.providerConfig.value.clientConfigId != key.clientConfigId) return null
-        val active = latestActiveContinuationWithIndex(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
-        val cursor = (active as? Continuation.Acp)?.takeIf { it.clientConfigId == key.clientConfigId && it.cwd == key.cwd }
+        val cursor = readAcpCursor(cut)?.takeIf { it.clientConfigId == key.clientConfigId && it.cwd == key.cwd }
         return AcpObservedBinding(runner, cursor)
     }
     return try { read() } catch (_: RevertClockMismatchException) { read() }
@@ -80,7 +118,7 @@ public class AcpBridgeQueries(
     private val directory: AcpBridgeDirectory,
     private val configService: AcpClientConfigService,
     private val ownerForAgent: suspend (AgentId) -> UserContext?,
-    private val storageForAgent: suspend (AgentId) -> KodexAgentStorage,
+    private val storageForAgent: suspend (AgentId) -> AcpSessionReader,
 ) : AcpBridgeRegistry {
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
         directory.hasLiveBridge(agentId, invocationId, envId, generation)
@@ -108,9 +146,83 @@ public class AcpBridgeQueries(
         }
     }.distinctUntilChanged()
 
+    override fun observeConfigOptionsRevision(key: AcpBridgeKey): Flow<AcpOptionsRevision> = flow {
+        var lastBridgeId: String? = null
+        var lastBridgeMaxRev = 0L
+        emitAll(
+            flow {
+                val storage = storageForAgent(key.agentId)
+                directory.observeVersionedProjection(key.agentId, key.cwd.environmentId).collect { versioned ->
+                    val resolved = resolveConfigOptionsRevision(
+                        key = key,
+                        storage = storage,
+                        versioned = versioned,
+                        lastBridgeId = lastBridgeId,
+                        lastBridgeMaxRev = lastBridgeMaxRev,
+                    )
+                    if (resolved is AcpOptionsRevision.Available) {
+                        lastBridgeId = resolved.bridgeId
+                        lastBridgeMaxRev = resolved.configRev
+                    }
+                    emit(resolved)
+                }
+            }.retryWhen { failure, _ ->
+                if (failure is CancellationException || failure !is Exception) return@retryWhen false
+                currentCoroutineContext().ensureActive()
+                emit(AcpOptionsRevision.Unavailable)
+                delay(RevisionRetryDelay)
+                true
+            },
+        )
+    }.distinctUntilChanged()
+
+    private suspend fun resolveConfigOptionsRevision(
+        key: AcpBridgeKey,
+        storage: AcpSessionReader,
+        versioned: AcpVersionedConfigProjection?,
+        lastBridgeId: String?,
+        lastBridgeMaxRev: Long,
+    ): AcpOptionsRevision {
+        val owner = ownerForAgent(key.agentId) ?: return AcpOptionsRevision.Unavailable
+        val caller = currentUserOrNull()
+        if (caller != null) {
+            if (originalAgentCaller() != caller ||
+                caller != owner ||
+                !caller.canAccessAgent(owner, AgentAction.Personal)
+            ) {
+                return AcpOptionsRevision.Unavailable
+            }
+        }
+        val binding = storage.readBindingForObservation(key) ?: return AcpOptionsRevision.Unbound
+        val launch = configService.bindClientConfig(owner, key.clientConfigId)
+            ?.takeIf { it.environmentId == key.cwd.environmentId }
+            ?.launchKey()
+            ?: return AcpOptionsRevision.Unavailable
+        val cursor = binding.cursor ?: return AcpOptionsRevision.Unbound
+        val live = versioned?.takeIf {
+            it.bridgeId.isNotBlank() &&
+                it.configRev > 0L &&
+                it.projection.clientConfigId == key.clientConfigId &&
+                it.projection.cwd == key.cwd.path &&
+                it.projection.launchHash == launch.projectionHash() &&
+                it.projection.externalSessionId == cursor.externalSessionId
+        } ?: return AcpOptionsRevision.Unavailable
+        if (lastBridgeId == live.bridgeId && live.configRev < lastBridgeMaxRev) {
+            return AcpOptionsRevision.Unavailable
+        }
+        return AcpOptionsRevision.Available(
+            bridgeId = live.bridgeId,
+            configRev = live.configRev,
+        )
+    }
+
     override suspend fun captureRetirement(agentId: AgentId): AcpRetirement =
         directory.captureProcess(agentId)?.action ?: AcpRetirement {}
     override suspend fun closeAgent(agentId: AgentId): Unit = directory.closeAgent(agentId)
     override suspend fun onEnvironmentDisconnected(envId: String, generation: Long): Unit = Unit
     override suspend fun close(): Unit = Unit
+
+    private companion object {
+        val RevisionRetryDelay = 1.seconds
+    }
 }

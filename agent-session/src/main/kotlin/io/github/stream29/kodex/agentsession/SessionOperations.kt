@@ -63,10 +63,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -99,18 +95,12 @@ public class SessionOperations(
     private val repository: SessionApplicationService,
     private val invocations: InvocationVerifierPort,
     private val creation: AgentCreationResolver = AgentCreationResolver(),
-    private val catalogChanges: Flow<Long> = emptyFlow(),
     private val checkAdmission: () -> Unit = {},
     private val titleGeneration: SessionTitleGenerationConfig? = null,
     reviewer: AgentAccessReviewer,
 ) {
     private val access = AgentAccess(repository, checkAdmission, reviewer)
     private val inFlightTitles = mutableMapOf<Pair<AgentId, RevertClock>, Job>()
-
-    public fun observeSessionCatalog(): Flow<Long> = flow {
-        access.caller()
-        emitAll(catalogChanges)
-    }
 
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
         access.caller()

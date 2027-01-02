@@ -17,6 +17,7 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     api(project(":agent-core-turn"))
+    implementation(project(":auth"))
     implementation(project(":openai-json-codec"))
     implementation(project(":tool-spawn-terminal-contract"))
     implementation(libs.postgresql)

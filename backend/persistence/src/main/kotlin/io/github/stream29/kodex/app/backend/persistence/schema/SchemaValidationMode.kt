@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
 /**
- * Selects post-match handling of catalog objects outside the required PG33 contract:
- * - [EXACT]: used by `migrate` and `migrate --verify-only`; rejects every unmatched object,
- *   including `INVALID` / concurrently-building indexes.
- * - [RUNTIME_SUBSET]: used by `requireKodexPostgresSchema` and `verifyReadOnlySqlRole`; runs the
- *   exact same required contract first, then admits only the four RMF38 §1 safe incremental
- *   classes (and rejects everything else).
+ * Selects post-match handling of catalog objects outside the required managed schema contract:
+ * - [EXACT]: used by `migrate`, `migrate --verify-only`, and `verifyKodexPostgresSchema`; rejects
+ *   every unmatched object, including `INVALID` / concurrently-building indexes.
+ * - [RUNTIME_SUBSET]: used by `requireKodexPostgresSchemaPhase`, `requireKodexPostgresSchema`, and
+ *   `verifyReadOnlySqlRole` on finalized `F` schemas; runs the exact same required contract first,
+ *   then admits only the four RMF38 §1 safe incremental classes (and rejects everything else).
  */
 internal enum class SchemaValidationMode {
     EXACT,

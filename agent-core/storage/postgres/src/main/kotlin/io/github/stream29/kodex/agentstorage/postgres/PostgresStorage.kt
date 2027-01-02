@@ -2,13 +2,21 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.CancellingHandoffSettlement
+import io.github.stream29.kodex.agentturn.contract.CommittedPgTurn
+import io.github.stream29.kodex.agentturn.contract.PreSealHandoffDecision
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
+import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
+import io.github.stream29.kodex.agentturn.contract.decidePreSealCancellingHandoff
+import io.github.stream29.kodex.agentturn.contract.evaluateMissingRetainedHandoffRecovery
+import io.github.stream29.kodex.agentturn.contract.isTurnSuccessAfterBoundary
 
 import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionException
+import io.github.stream29.kodex.agentstate.contract.atSafePoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -16,7 +24,9 @@ import io.github.stream29.kodex.eventing.router.DirectWakeup
 import io.github.stream29.kodex.eventing.router.lateTerminalWakeup
 import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
 import io.github.stream29.kodex.scheduler.contract.*
 import io.github.stream29.kodex.scheduler.postgres.withJobs
@@ -32,9 +42,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -63,11 +70,11 @@ import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
+import java.sql.Types
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.ArrayDeque
 import kotlin.coroutines.CoroutineContext
-import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.toJavaInstant
@@ -79,6 +86,7 @@ private data class WriteOutcome<out T>(
     val catalogChanged: Boolean = false,
     val changedTypes: Set<CommitType>? = null,
     val publishHead: Boolean = true,
+    val projectionWrite: Boolean = false,
 )
 
 private data class RawIndexedCommitRow(
@@ -335,11 +343,155 @@ private fun JdbcTransaction.flushOutboxAndJobs(
     }
 }
 
+/** Frozen 0.24.0 physical schema binding for `agent_acp_session_cursors` (`kodex-fresh-core-tables.sql`). */
+public val DefaultPostgresAcpCursorSchema: PostgresAcpCursorSchema = PostgresAcpCursorSchema(
+    tableName = "agent_acp_session_cursors",
+    agentIdColumn = "agent_id",
+    clientConfigIdColumn = "client_config_id",
+    cwdEnvironmentColumn = "cwd_environment",
+    cwdPathColumn = "cwd_path",
+    externalSessionIdColumn = "external_session_id",
+    throughCommitIndexColumn = "through_commit_index",
+    throughPartIndexColumn = "through_part_index",
+)
+
 /** One unclosed turn row returned by [scanUnclosedTurnAgents]. */
 public data class UnclosedTurnAgentRow(
     public val agentId: AgentId,
     public val turnClock: TurnClock,
 )
+
+/** Maximum bounded page size for [scanCancellingHandoffAgents] (`idx_agents_cancelling_handoff`, §3.5). */
+public const val CancellingHandoffScanMaxLimit: Int = 256
+
+/**
+ * One `WHERE cancelling_handoff_pending` row returned by [scanCancellingHandoffAgents] (§3.5).
+ * Carries immutable ownership (`tenantId`, `ownerUserId`) and authoritative PG turn clocks so the
+ * recovery coordinator can enforce tenant isolation and exact `(revertClock, turnClock)` receipt
+ * verification without scanning cold history or inferring `Idle` from `turnOpen == false`.
+ */
+public data class CancellingHandoffAgentRow(
+    public val agentId: AgentId,
+    public val tenantId: TenantId,
+    public val ownerUserId: UserId,
+    public val status: TurnHandoffStatus,
+) {
+    init {
+        require(status.cancellingHandoffPending) {
+            "CancellingHandoffAgentRow requires status.cancellingHandoffPending == true for $agentId."
+        }
+        require(status.turnClock.value > 0L) {
+            "CancellingHandoffAgentRow requires positive turnClock for $agentId (got ${status.turnClock.value})."
+        }
+    }
+
+    public val revertClock: RevertClock
+        get() = status.revertClock
+
+    public val turnClock: TurnClock
+        get() = status.turnClock
+
+    public val turnOpen: Boolean
+        get() = status.turnOpen
+
+    public val committedTurn: CommittedPgTurn
+        get() = CommittedPgTurn(
+            turnClock = status.turnClock,
+            turnOpen = status.turnOpen,
+            cancellingHandoffPending = status.cancellingHandoffPending,
+        )
+}
+
+/** Bounded ascending-`agent_id` keyset page returned by [scanCancellingHandoffAgents] (§3.5). */
+public data class CancellingHandoffScanPage(
+    public val rows: List<CancellingHandoffAgentRow>,
+    public val hasMore: Boolean,
+) {
+    init {
+        require(!hasMore || rows.isNotEmpty()) {
+            "CancellingHandoffScanPage.hasMore == true requires at least one row."
+        }
+    }
+
+    public val nextAfterAgentId: AgentId?
+        get() = rows.lastOrNull()?.agentId
+}
+
+/**
+ * Authoritative result of §3.5 step 5 locked receipt recovery for a PG `cancelling_handoff_pending`
+ * agent whose Redis live/retained/claim state was independently proven empty.
+ *
+ * Only [ClearedByReceipt] and [AlreadyCleared] prove `cancelling_handoff_pending == false` for the
+ * expected positive `(revertClock, turnClock)`. [BlockedUnconfirmed], [ClockMismatch], and
+ * [NotAccessible] never clear the flag and must keep execution and `Idle` blocked.
+ */
+public sealed interface MissingRetainedHandoffRecoveryResult {
+    /** `true` iff this locked check proved `turnClock == expectedTurnClock && !cancellingHandoffPending`. */
+    public val allowsRecoveryRelease: Boolean
+        get() = this is ClearedByReceipt || this is AlreadyCleared
+
+    /**
+     * Locked `(revertClock, turnClock)` matched and a real committed `Completed.Failure` row with
+     * `source_event_id == "turn-failure:<revertClock>:<turnClock>"` was verified; cleared
+     * `cancelling_handoff_pending = false` in the same transaction without appending history,
+     * emitting completion events, or advancing `durable_version`.
+     */
+    public data class ClearedByReceipt(
+        public val revertClock: RevertClock,
+        public val turnClock: TurnClock,
+        public val receiptCommitIndex: Long,
+    ) : MissingRetainedHandoffRecoveryResult {
+        init {
+            require(turnClock.value > 0L) {
+                "ClearedByReceipt requires positive turnClock, got ${turnClock.value}."
+            }
+            require(receiptCommitIndex > 0L) {
+                "ClearedByReceipt requires positive receiptCommitIndex, got $receiptCommitIndex."
+            }
+        }
+    }
+
+    /** Locked `(revertClock, turnClock)` matched and `cancelling_handoff_pending` was already `false`. */
+    public data class AlreadyCleared(
+        public val revertClock: RevertClock,
+        public val turnClock: TurnClock,
+    ) : MissingRetainedHandoffRecoveryResult {
+        init {
+            require(turnClock.value > 0L) {
+                "AlreadyCleared requires positive turnClock, got ${turnClock.value}."
+            }
+        }
+    }
+
+    /**
+     * Locked `(revertClock, turnClock)` matched with `cancelling_handoff_pending == true`, but
+     * either Redis emptiness could not be confirmed or no matching `Completed.Failure` receipt
+     * exists; flag remains `true` and recovery stays blocked.
+     */
+    public data class BlockedUnconfirmed(
+        public val status: TurnHandoffStatus,
+    ) : MissingRetainedHandoffRecoveryResult {
+        init {
+            require(status.cancellingHandoffPending) {
+                "BlockedUnconfirmed requires status.cancellingHandoffPending == true."
+            }
+        }
+    }
+
+    /**
+     * Locked agent exists in scope, but its current `(revertClock, turnClock)` disagreed with the
+     * expected recovery target; flag was left untouched.
+     */
+    public data class ClockMismatch(
+        public val actual: TurnHandoffStatus,
+    ) : MissingRetainedHandoffRecoveryResult
+
+    /**
+     * Agent does not exist, owner/tenant is deleting, or caller authorization/tenant isolation
+     * rejected access; no state was mutated or disclosed across tenant boundaries.
+     */
+    public data object NotAccessible : MissingRetainedHandoffRecoveryResult
+}
 
 private val MaxCommitIndexExpr = AgentCommitsTable.commitIndex.max()
 private val CoalescedMaxCommitIndexExpr = coalesce(MaxCommitIndexExpr, longLiteral(0L))
@@ -418,80 +570,364 @@ internal fun latestAskUserEntriesAt(sqlAgentId: Int, throughIndex: Long): List<A
         ?.let { (CommitType.SnapshotAskUser.decodePayloadJson(it[AgentCommitsTable.payload], OpenAiJsonCodec) as AskUserSnapshot).entries }
         .orEmpty()
 
-private fun latestContinuationRow(sqlAgentId: Int, throughIndex: Long, after: HistoryPosition?): IndexedAgentCommit? =
-    AgentCommitsTable
-        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.partIndex, AgentCommitsTable.payload)
-        .where {
-            (AgentCommitsTable.agentId eq sqlAgentId) and
-                (AgentCommitsTable.commitType eq CommitType.Continuation.wireName) and
-                AgentCommitsTable.commitIndex.between(after?.commitIndex ?: 1L, throughIndex) and
-                (if (after == null) Op.TRUE else
-                    (AgentCommitsTable.commitIndex greater after.commitIndex) or
-                        ((AgentCommitsTable.commitIndex eq after.commitIndex) and
-                            (AgentCommitsTable.partIndex greater after.partIndex)))
-        }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
-        .limit(1)
-        .singleOrNull()
-        ?.let { row ->
-            IndexedAgentCommit(
-                commitIndex = row[AgentCommitsTable.commitIndex],
-                partIndex = row[AgentCommitsTable.partIndex],
-                commit = CommitType.Continuation.decodePayloadJson(row[AgentCommitsTable.payload], OpenAiJsonCodec),
-            )
-        }
+private data class StoredCommitPartRow(
+    val partIndex: Int,
+    val wireType: String,
+    val payloadJson: String,
+    val createdAt: Instant,
+    val sourceEventId: String?,
+)
 
-private fun latestCompactionPosition(
+private fun JdbcTransaction.readCommitGroupWithSourcesInTx(
     sqlAgentId: Int,
-    fromIndex: Long = 1L,
-    throughIndex: Long = Long.MAX_VALUE,
-): HistoryPosition? =
-    AgentCommitsTable
-        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.partIndex)
-        .where {
-            (AgentCommitsTable.agentId eq sqlAgentId) and
-                (AgentCommitsTable.commitType eq CommitType.CompactionPoint.wireName) and
-                AgentCommitsTable.commitIndex.between(fromIndex, throughIndex)
+    commitIndex: Long,
+): List<StoredCommitPartRow> = (connection.connection as Connection).prepareStatement(
+    "SELECT part_index, commit_type, payload, created_at, source_event_id " +
+        "FROM agent_commits WHERE agent_id = ? AND commit_index = ? ORDER BY part_index ASC",
+).use { stmt ->
+    stmt.setInt(1, sqlAgentId)
+    stmt.setLong(2, commitIndex)
+    stmt.executeQuery().use { rs ->
+        buildList {
+            while (rs.next()) {
+                add(
+                    StoredCommitPartRow(
+                        partIndex = rs.getInt(1),
+                        wireType = rs.getString(2),
+                        payloadJson = rs.getString(3),
+                        createdAt = rs.getObject(4, OffsetDateTime::class.java).toInstant().toKotlinInstant().normalizeToPostgresMicros(),
+                        sourceEventId = rs.getString(5),
+                    ),
+                )
+            }
         }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
-        .limit(1)
-        .singleOrNull()
-        ?.let { HistoryPosition(it[AgentCommitsTable.commitIndex], it[AgentCommitsTable.partIndex]) }
-
-private fun activeAcpContinuationInTx(
-    sqlAgentId: Int,
-    throughIndex: Long = Long.MAX_VALUE,
-): IndexedContinuation<Continuation.Acp>? {
-    val checkpoint = latestCompactionPosition(sqlAgentId, throughIndex = throughIndex)
-    val row = latestContinuationRow(sqlAgentId, throughIndex, checkpoint) ?: return null
-    val cursor = row.activeContinuationAfter(checkpoint) as? Continuation.Acp ?: return null
-    return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
+    }
 }
 
-private fun resolveNonCompactionAcpOriginInTx(
+private fun JdbcTransaction.queryCommittedSourceEventIdsThrough(
     sqlAgentId: Int,
-    active: IndexedContinuation<Continuation.Acp>,
-): IndexedContinuation<Continuation.Acp>? {
-    var candidate = active
-    while (true) {
-        val hasCompactionInGroup = latestCompactionPosition(
-            sqlAgentId = sqlAgentId,
-            fromIndex = candidate.commitIndex,
-            throughIndex = candidate.commitIndex,
-        ) != null
-        if (!hasCompactionInGroup) return candidate
-        if (candidate.commitIndex <= 1L) return null
-        val prev = activeAcpContinuationInTx(sqlAgentId, candidate.commitIndex - 1L) ?: return null
-        val prevCursor = prev.cursor
-        if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
-            prevCursor.clientConfigId != active.cursor.clientConfigId ||
-            prevCursor.cwd != active.cursor.cwd ||
-            prevCursor.waitingForAskIds != active.cursor.waitingForAskIds
-        ) {
-            return null
+    throughIndex: Long,
+    candidates: Set<String>,
+): Set<String> {
+    if (throughIndex <= 0L || candidates.isEmpty()) return emptySet()
+    val jdbc = connection.connection as Connection
+    val array = jdbc.createArrayOf("text", candidates.toTypedArray())
+    return try {
+        jdbc.prepareStatement(
+            "SELECT source_event_id FROM agent_commits WHERE agent_id = ? AND commit_index <= ? AND source_event_id = ANY(?::text[])",
+        ).use { stmt ->
+            stmt.setInt(1, sqlAgentId)
+            stmt.setLong(2, throughIndex)
+            stmt.setArray(3, array)
+            stmt.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getString(1)) } }
         }
-        candidate = prev
+    } finally {
+        array.free()
     }
+}
+
+private fun JdbcTransaction.queryFrozenOutcomeIndicesInTx(
+    sqlAgentId: Int,
+    commitIndex: Long,
+    partIndex: Int,
+): Set<Int> = (connection.connection as Connection).prepareStatement(
+    "SELECT f.item_index FROM agent_frozen_outcomes f JOIN agent_commits c ON c.id = f.commit_id " +
+        "WHERE c.agent_id = ? AND c.commit_index = ? AND c.part_index = ?",
+).use { stmt ->
+    stmt.setInt(1, sqlAgentId)
+    stmt.setLong(2, commitIndex)
+    stmt.setInt(3, partIndex)
+    stmt.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getInt(1)) } }
+}
+
+private fun JdbcTransaction.headPositionAtInTx(sqlAgentId: Int, throughIndex: Long): HistoryPosition? {
+    if (throughIndex <= 0L) return null
+    return (connection.connection as Connection).prepareStatement(
+        "SELECT commit_index, part_index FROM agent_commits WHERE agent_id = ? AND commit_index <= ? ORDER BY commit_index DESC, part_index DESC LIMIT 1",
+    ).use { stmt ->
+        stmt.setInt(1, sqlAgentId)
+        stmt.setLong(2, throughIndex)
+        stmt.executeQuery().use { rs -> if (rs.next()) HistoryPosition(rs.getLong(1), rs.getInt(2)) else null }
+    }
+}
+
+private fun JdbcTransaction.mainTrackIndexAtInTx(sqlAgentId: Int, throughIndex: Long): MainTrackCommitIndex {
+    if (throughIndex <= 0L) return 0L
+    val jdbc = connection.connection as Connection
+    val excluded = jdbc.createArrayOf("text", NonMainTrackWireTypes.toTypedArray())
+    return try {
+        jdbc.prepareStatement(
+            "SELECT COALESCE(MAX(commit_index), 0) FROM agent_commits WHERE agent_id = ? AND commit_index <= ? AND commit_type <> ALL(?::text[])",
+        ).use { stmt ->
+            stmt.setInt(1, sqlAgentId)
+            stmt.setLong(2, throughIndex)
+            stmt.setArray(3, excluded)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+        }
+    } finally {
+        excluded.free()
+    }
+}
+
+private fun JdbcTransaction.pendingBoundaryAtInTx(sqlAgentId: Int, throughIndex: Long): PendingBoundary {
+    if (throughIndex <= 0L) return PendingBoundary(null, emptyList())
+    return (connection.connection as Connection).prepareStatement(
+        "SELECT commit_index, part_index, payload FROM agent_commits WHERE agent_id = ? AND commit_type = ? AND commit_index <= ? ORDER BY commit_index DESC, part_index DESC LIMIT 1",
+    ).use { stmt ->
+        stmt.setInt(1, sqlAgentId)
+        stmt.setString(2, CommitType.SnapshotPendingTools.wireName)
+        stmt.setLong(3, throughIndex)
+        stmt.executeQuery().use { rs ->
+            if (!rs.next()) PendingBoundary(null, emptyList()) else {
+                val position = HistoryPosition(rs.getLong(1), rs.getInt(2))
+                val snapshot = CommitType.SnapshotPendingTools
+                    .decodePayloadJson(rs.getString(3), OpenAiJsonCodec) as Snapshot.PendingTools
+                PendingBoundary(position, snapshot.items)
+            }
+        }
+    }
+}
+
+private fun normalizePgCommitForComparison(commit: AgentCommit): AgentCommit {
+    val publicCommit = if (commit is Snapshot.PendingTools) Snapshot.PendingTools(commit.items.publicPending()) else commit
+    return publicCommit.commitType.decodePayloadJson(publicCommit.encodePayloadJson(OpenAiJsonCodec), OpenAiJsonCodec)
+}
+
+private fun JdbcTransaction.pendingSnapshotMatchesStoredInTx(
+    sqlAgentId: Int,
+    commitIndex: Long,
+    partIndex: Int,
+    expected: Snapshot.PendingTools,
+    actual: Snapshot.PendingTools,
+): Boolean {
+    val expectedItems = (normalizePgCommitForComparison(expected) as Snapshot.PendingTools).items
+    val actualItems = actual.items
+    if (expectedItems.size != actualItems.size) return false
+    val needsFrozenCheck = expectedItems.any { it is PendingAwait } || actualItems.any { it is PendingAwait }
+    val frozenIndices = if (needsFrozenCheck) queryFrozenOutcomeIndicesInTx(sqlAgentId, commitIndex, partIndex) else emptySet()
+    for (i in expectedItems.indices) {
+        val exp = expectedItems[i]
+        val act = actualItems[i]
+        if (exp is PendingAwait && act is PendingAwait) {
+            val matched = when {
+                exp.outcomeFrozen -> act == exp && i in frozenIndices
+                act.outcomeFrozen -> act == exp.frozenMarker() && i in frozenIndices
+                else -> act == exp && i !in frozenIndices
+            }
+            if (!matched) return false
+        } else if (act != exp) {
+            return false
+        }
+    }
+    return true
+}
+
+private fun Instant.isValidTerminalBindingInstant(): Boolean =
+    this != Instant.DISTANT_PAST && this != Instant.DISTANT_FUTURE
+
+private fun validateTerminalPendingReplacement(
+    oldPending: PendingRecord,
+    newPending: PendingRecord,
+    commitTimestamp: Instant,
+    compareTimestampMicros: Boolean = false,
+) {
+    when {
+        oldPending is PendingSpawnTerminal && newPending is PendingSpawnTerminal -> {
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments,
+            ) {
+                "PendingSpawnTerminal replacement must preserve call identity and arguments."
+            }
+            val oldRef = oldPending.terminalId
+            val oldStartedAt = oldPending.startedAt
+            val newRef = newPending.terminalId
+            val newStartedAt = newPending.startedAt
+            if (oldRef != null) {
+                check(oldStartedAt != null && oldStartedAt.isValidTerminalBindingInstant()) {
+                    "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${oldPending.callId} terminal=${oldRef.value}."
+                }
+                require(
+                    newRef == oldRef &&
+                        newPending.dispatchTicket == oldPending.dispatchTicket &&
+                        newStartedAt == oldStartedAt,
+                ) {
+                    "Already-bound PendingSpawnTerminal must not change terminalId, dispatchTicket, or startedAt."
+                }
+            } else if (newRef != null) {
+                require(newStartedAt != null && newStartedAt.isValidTerminalBindingInstant()) {
+                    "PendingSpawnTerminal binding requires a finite startedAt."
+                }
+                val matchesCommitTime = if (compareTimestampMicros) {
+                    newStartedAt.normalizeToPostgresMicros() == commitTimestamp.normalizeToPostgresMicros()
+                } else {
+                    newStartedAt == commitTimestamp
+                }
+                require(matchesCommitTime) {
+                    "PendingSpawnTerminal binding startedAt ($newStartedAt) must match commit timestamp ($commitTimestamp)."
+                }
+            }
+        }
+        oldPending is PendingSpawnTerminal && newPending is PendingSpawnTerminalAwait -> {
+            val oldRef = requireNotNull(oldPending.terminalId) {
+                "PendingSpawnTerminal must be bound before transitioning to PendingSpawnTerminalAwait."
+            }
+            val oldStartedAt = oldPending.startedAt
+            check(oldStartedAt != null && oldStartedAt.isValidTerminalBindingInstant()) {
+                "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${oldPending.callId} terminal=${oldRef.value}."
+            }
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments &&
+                    newPending.terminalId == oldRef,
+            ) {
+                "PendingSpawnTerminalAwait must preserve bound call identity, arguments, and terminalId."
+            }
+            require(newPending.startedAt == oldStartedAt) {
+                "PendingSpawnTerminalAwait startedAt (${newPending.startedAt}) must preserve persisted binding startedAt ($oldStartedAt)."
+            }
+        }
+        oldPending is PendingSpawnTerminalAwait && newPending is PendingSpawnTerminalAwait -> {
+            check(oldPending.startedAt.isValidTerminalBindingInstant()) {
+                "Persisted PendingSpawnTerminalAwait has invalid startedAt for call=${oldPending.callId} terminal=${oldPending.terminalId.value}."
+            }
+            require(
+                newPending.callId == oldPending.callId &&
+                    newPending.itemId == oldPending.itemId &&
+                    newPending.arguments == oldPending.arguments &&
+                    newPending.terminalId == oldPending.terminalId,
+            ) {
+                "PendingSpawnTerminalAwait replacement must preserve call identity, arguments, and terminalId."
+            }
+            require(newPending.startedAt == oldPending.startedAt) {
+                "PendingSpawnTerminalAwait replacement must preserve persisted startedAt (${oldPending.startedAt})."
+            }
+        }
+        oldPending is PendingSpawnTerminal -> {
+            throw IllegalArgumentException(
+                "PendingSpawnTerminal can only be bound or transitioned to PendingSpawnTerminalAwait.",
+            )
+        }
+        oldPending is PendingSpawnTerminalAwait -> {
+            throw IllegalArgumentException(
+                "PendingSpawnTerminalAwait cannot be replaced with ${newPending::class.simpleName}.",
+            )
+        }
+        newPending is PendingSpawnTerminal -> {
+            val newStartedAt = newPending.startedAt
+            if (newStartedAt != null) {
+                require(newStartedAt.isValidTerminalBindingInstant()) {
+                    "PendingSpawnTerminal requires a finite startedAt."
+                }
+            }
+        }
+        newPending is PendingSpawnTerminalAwait -> {
+            require(newPending.startedAt.isValidTerminalBindingInstant()) {
+                "PendingSpawnTerminalAwait requires a finite startedAt."
+            }
+        }
+    }
+}
+
+private fun validateTerminalPendingSnapshotTransition(
+    previous: () -> List<PendingRecord>,
+    next: List<PendingRecord>,
+    commitTimestamp: Instant,
+    compareTimestampMicros: Boolean = false,
+) {
+    if (next.none { it is PendingSpawnTerminal || it is PendingSpawnTerminalAwait }) return
+    val priorTerminals = previous().mapNotNull { record ->
+        when (record) {
+            is PendingSpawnTerminal -> (record.callId to record.itemId) to record
+            is PendingSpawnTerminalAwait -> (record.callId to record.itemId) to record
+            else -> null
+        }
+    }.groupBy({ it.first }, { it.second })
+    for (item in next) {
+        when (item) {
+            is PendingSpawnTerminal -> {
+                val prior = priorTerminals[item.callId to item.itemId]?.singleOrNull()
+                if (prior != null) {
+                    validateTerminalPendingReplacement(prior, item, commitTimestamp, compareTimestampMicros)
+                } else {
+                    val itemStartedAt = item.startedAt
+                    if (itemStartedAt != null) {
+                        require(itemStartedAt.isValidTerminalBindingInstant()) {
+                            "PendingSpawnTerminal requires a finite startedAt."
+                        }
+                    }
+                }
+            }
+            is PendingSpawnTerminalAwait -> {
+                val prior = priorTerminals[item.callId to item.itemId]?.singleOrNull()
+                if (prior != null) {
+                    validateTerminalPendingReplacement(prior, item, commitTimestamp, compareTimestampMicros)
+                } else {
+                    require(item.startedAt.isValidTerminalBindingInstant()) {
+                        "PendingSpawnTerminalAwait requires a finite startedAt."
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+}
+
+private fun appendWithdrawAllPendingAcpNativeAsks(
+    commits: List<AgentCommit>,
+    latestEntries: List<AskUserEntry>,
+): List<AgentCommit> {
+    val index = commits.indexOfFirst { it is AskUserSnapshot }
+    val entries = if (index < 0) latestEntries else (commits[index] as AskUserSnapshot).entries
+    val changed = entries.filterNot { it.isPendingAcpNative() }.takeIf { it.size != entries.size } ?: return commits
+    val snapshot = AskUserSnapshot(changed)
+    return if (index < 0) commits + snapshot else commits.toMutableList().apply { set(index, snapshot) }
+}
+
+private data class LegacyPgAcpBatchResolution(
+    val commits: List<AgentCommit>,
+    val clearCursor: Boolean,
+)
+
+private fun JdbcTransaction.resolveLegacyPgAcpBatchInTx(
+    agentId: AgentId,
+    commits: List<AgentCommit>,
+    schema: PostgresAcpCursorSchema?,
+): LegacyPgAcpBatchResolution {
+    val sqlAgentId = agentId.value
+    if (commits.any { it is IndexEvent.Steer.TurnAborted }) {
+        return LegacyPgAcpBatchResolution(
+            commits = appendWithdrawAllPendingAcpNativeAsks(commits, latestAskUserEntries(sqlAgentId)),
+            clearCursor = schema != null,
+        )
+    }
+    if (schema == null) return LegacyPgAcpBatchResolution(commits, clearCursor = false)
+    val invalidation = commits.filterIsInstance<Continuation.Invalid>().lastOrNull()
+    if (invalidation != null) {
+        val cursor = readAcpCursorInTx(agentId, schema, forUpdate = true)
+        val adjusted = if (cursor != null) {
+            val effect = if (invalidation.reason == SwitchLlmInvalidationReason) {
+                AcpNativeAskBatchEffect.Unbind(cursor.externalSessionId)
+            } else {
+                AcpNativeAskBatchEffect.Withdraw(cursor.externalSessionId)
+            }
+            applyAcpNativeAskBatchEffect(commits, effect, latestAskUserEntries(sqlAgentId))
+        } else if (invalidation.reason == SwitchLlmInvalidationReason) {
+            commits
+        } else {
+            appendWithdrawAllPendingAcpNativeAsks(commits, latestAskUserEntries(sqlAgentId))
+        }
+        return LegacyPgAcpBatchResolution(adjusted, clearCursor = true)
+    }
+    if (commits.any { it is Completed.Failure } && readAcpCursorInTx(agentId, schema, forUpdate = true) == null) {
+        return LegacyPgAcpBatchResolution(
+            commits = appendWithdrawAllPendingAcpNativeAsks(commits, latestAskUserEntries(sqlAgentId)),
+            clearCursor = false,
+        )
+    }
+    return LegacyPgAcpBatchResolution(commits, clearCursor = false)
 }
 
 public fun latestAskUserEntries(sqlAgentId: Int): List<AskUserEntry> =
@@ -668,6 +1104,14 @@ private fun <T> JdbcTransaction.appendBatchWithResult(
     }
     val validatedBatch = validateCommitBatch(commits) { previous }
     val pendingSnapshot = validatedBatch.filterIsInstance<Snapshot.PendingTools>().singleOrNull()
+    if (pendingSnapshot != null) {
+        validateTerminalPendingSnapshotTransition(
+            previous = { previous },
+            next = pendingSnapshot.items,
+            commitTimestamp = normalizedTimestamp,
+            compareTimestampMicros = true,
+        )
+    }
     val selectedCompletion = if (publishCompletion) validatedBatch.selectEffectiveCompletion() else null
 
     fun persistCommitsAndMetadata(batch: List<AgentCommit>) {
@@ -678,14 +1122,32 @@ private fun <T> JdbcTransaction.appendBatchWithResult(
             val publicCommit = if (it is Snapshot.PendingTools) Snapshot.PendingTools(it.items.publicPending()) else it
             it.commitType.wireName to publicCommit.encodePayloadJson(OpenAiJsonCodec)
         }
-        AgentCommitsTable.batchInsert(encoded.withIndex().asIterable(), shouldReturnGeneratedValues = false) { row ->
-            this[AgentCommitsTable.agentId] = sqlAgentId
-            this[AgentCommitsTable.commitIndex] = commitIndex
-            this[AgentCommitsTable.partIndex] = row.index
-            this[AgentCommitsTable.commitType] = row.value.first
-            this[AgentCommitsTable.createdAt] = normalizedTimestamp
-            this[AgentCommitsTable.payload] = row.value.second
-            this[AgentCommitsTable.sourceEventId] = resolvedSourceIds[row.index]
+        val jdbc = connection.connection as Connection
+        val physicalCommitsTable = qualifiedPhysicalAgentCommits(jdbc.requirePhysicalSchema())
+        val pgTimestamp = normalizedTimestamp.toJavaInstant().atOffset(ZoneOffset.UTC)
+        jdbc.prepareStatement(
+            """
+            INSERT INTO $physicalCommitsTable (
+                agent_id, commit_index, part_index, commit_type, created_at, payload, source_event_id
+            ) VALUES (?, ?, ?, ?, ?, ?::jsonb, ?)
+            """.trimIndent(),
+        ).use { stmt ->
+            for ((partIndex, entry) in encoded.withIndex()) {
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, commitIndex)
+                stmt.setInt(3, partIndex)
+                stmt.setString(4, entry.first)
+                stmt.setObject(5, pgTimestamp)
+                stmt.setString(6, entry.second)
+                val sourceId = resolvedSourceIds[partIndex]
+                if (sourceId != null) {
+                    stmt.setString(7, sourceId)
+                } else {
+                    stmt.setNull(7, Types.VARCHAR)
+                }
+                stmt.addBatch()
+            }
+            stmt.executeBatch()
         }
         val snapshot = batch.filterIsInstance<Snapshot.PendingTools>().singleOrNull()
         if (snapshot != null && snapshot.items.any { it is PendingAwait && it.hasImmediateOutcome }) {
@@ -699,7 +1161,7 @@ private fun <T> JdbcTransaction.appendBatchWithResult(
         } else {
             false
         }
-        touchAgentTimestamps(locked.agentId, commitIndex, normalizedTimestamp)
+        touchAgentTimestampsV34InTx(locked.agentId, commitIndex, normalizedTimestamp)
         hintCatalogAfterCommit(CatalogHintKeys.agentHistory(locked.agentId))
         if (workspaceChanged) {
             hintCatalogAfterCommit(CatalogHintKeys.agentWorkspace(locked.agentId))
@@ -798,88 +1260,346 @@ private fun <T> JdbcTransaction.appendBatchWithResult(
         resultFor(batch),
         catalogChanged = locked.isRoot,
         changedTypes = batch.mapTo(mutableSetOf()) { it.commitType },
+        projectionWrite = true,
     )
 }
 
-/** Outcome of sealing one issued PostgreSQL turn, including optional Level 3 ask withdrawal head. */
+/**
+ * Outcome of sealing one issued PostgreSQL turn, including optional Level 3 ask withdrawal head
+ * and the same-lock §3.4 `cancelling_handoff_pending` pre-seal disposition.
+ */
 public data class AgentTurnSettlement(
     public val stopped: Boolean,
     public val updatedHead: TimelineHead? = null,
     public val withdrawnAcpNativeAsks: Boolean = false,
     public val isSubagent: Boolean = false,
+    public val handoffDecision: PreSealHandoffDecision = PreSealHandoffDecision.IgnoreClockMismatch,
+    public val cancellingHandoffPending: Boolean = false,
 )
 
+private fun JdbcTransaction.readLockedCancellingHandoffPending(agentId: AgentId): Boolean =
+    (connection.connection as Connection).prepareStatement(
+        "SELECT cancelling_handoff_pending FROM agents WHERE agent_id = ?",
+    ).use { stmt ->
+        stmt.setInt(1, agentId.value)
+        stmt.executeQuery().use { rs ->
+            check(rs.next()) { "Missing locked Agent $agentId when reading cancelling_handoff_pending." }
+            val pending = rs.getBoolean(1)
+            check(!rs.wasNull()) { "agents.cancelling_handoff_pending returned NULL for $agentId." }
+            pending
+        }
+    }
+
+private fun JdbcTransaction.readLockedCommittedPgTurn(locked: LockedAgentMetadata): CommittedPgTurn =
+    CommittedPgTurn(
+        turnClock = locked.turnClock,
+        turnOpen = locked.turnOpen,
+        cancellingHandoffPending = readLockedCancellingHandoffPending(locked.agentId),
+    )
+
+private fun JdbcTransaction.clearCancellingHandoffPendingForTurnInTx(
+    locked: LockedAgentMetadata,
+    turnClock: TurnClock,
+) {
+    require(turnClock.value > 0L && locked.turnClock == turnClock) {
+        "Cannot clear cancelling_handoff_pending for mismatched or non-positive turnClock " +
+            "(expected=${turnClock.value}, locked=${locked.turnClock.value}, agent=${locked.agentId})."
+    }
+    val jdbc = connection.connection as Connection
+    jdbc.prepareStatement(
+        """
+        UPDATE agents
+        SET cancelling_handoff_pending = FALSE
+        WHERE agent_id = ?
+          AND turn_clock = ?
+          AND cancelling_handoff_pending
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, locked.agentId.value)
+        stmt.setLong(2, turnClock.value)
+        stmt.executeUpdate()
+    }
+}
+
+private fun JdbcTransaction.findMatchingFailureReceiptCommitIndexInTx(
+    locked: LockedAgentMetadata,
+    turnClock: TurnClock,
+): Long? {
+    if (turnClock.value <= 0L) return null
+    val receiptId = turnFailureReceiptSourceEventId(locked.revertClock, turnClock)
+    val existing = queryCommittedSourceRowByEventId(locked.agentId.value, receiptId) ?: return null
+    if (existing.index <= 0L || existing.wireType != CommitType.CompletedFailure.wireName) return null
+    val validFailure = try {
+        CommitType.CompletedFailure.decodePayloadJson(existing.payloadJson, OpenAiJsonCodec) is Completed.Failure
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+    return if (validFailure) existing.index else null
+}
+
+private fun JdbcTransaction.findLatestCompletedSuccessCommitIndexInTx(
+    locked: LockedAgentMetadata,
+): MainTrackCommitIndex? {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
+        "SELECT state_index, state_type, pending_payload FROM agent_history_position(?, 9223372036854775807)",
+    ).use { stmt ->
+        stmt.setInt(1, locked.agentId.value)
+        stmt.executeQuery().use { rs ->
+            if (!rs.next()) return@use null
+            val pendingEmpty = try {
+                rs.effectivePending().isEmpty()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@use null
+            }
+            if (!pendingEmpty) return@use null
+            val stateType = try {
+                rs.getString("state_type")?.let(CommitType::fromWireName)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@use null
+            }
+            if (stateType?.atSafePoint() != CommitType.CompletedSuccess) return@use null
+            rs.getLong("state_index").takeUnless { rs.wasNull() }?.takeIf { it > 0L }
+        }
+    }
+}
+
+private fun JdbcTransaction.hasProvenSuccessWonInTx(
+    locked: LockedAgentMetadata,
+    workBoundary: TurnWorkBoundary?,
+): Boolean {
+    if (workBoundary == null) return false
+    val successCommitIndex = findLatestCompletedSuccessCommitIndexInTx(locked) ?: return false
+    return isTurnSuccessAfterBoundary(
+        workBoundary = workBoundary,
+        currentRevertClock = locked.revertClock,
+        successCommitIndex = successCommitIndex,
+    )
+}
+
+private fun JdbcTransaction.evaluatePreSealHandoffDecisionInTx(
+    locked: LockedAgentMetadata,
+    turnClock: TurnClock,
+    currentHandoffPending: Boolean,
+    isCancelling: Boolean,
+    workBoundary: TurnWorkBoundary?,
+): PreSealHandoffDecision {
+    if (turnClock.value <= 0L || locked.turnClock != turnClock) {
+        return PreSealHandoffDecision.IgnoreClockMismatch
+    }
+    // Pre-seal never clears an already-pending handoff flag; dedicated settlement / recovery clears it (§3.4–3.5).
+    if (currentHandoffPending) {
+        return PreSealHandoffDecision.SealWithHandoffPending
+    }
+    if (!isCancelling) {
+        return PreSealHandoffDecision.SealWithoutHandoff
+    }
+    val hasMatchingFailureReceipt = findMatchingFailureReceiptCommitIndexInTx(locked, turnClock) != null
+    val hasProvenSuccessWon = if (hasMatchingFailureReceipt) {
+        false
+    } else {
+        hasProvenSuccessWonInTx(locked, workBoundary)
+    }
+    return decidePreSealCancellingHandoff(
+        lockedTurnClock = locked.turnClock,
+        targetTurnClock = turnClock,
+        isCancelling = true,
+        hasMatchingFailureReceipt = hasMatchingFailureReceipt,
+        hasProvenSuccessWon = hasProvenSuccessWon,
+        currentHandoffPending = false,
+    )
+}
+
+/**
+ * Seals issued PostgreSQL [turnClock] under the agent's `NoKeyUpdate` lock and atomically decides
+ * `agents.cancelling_handoff_pending` per §3.4 using explicit [isCancelling] and [workBoundary].
+ *
+ * Never defaults an expired `Cancelling` handoff to `false` and never clears an already-pending
+ * handoff obligation during pre-seal; transitioning `turn_status` to `'parked'` alone does not
+ * authorize public `Idle`.
+ */
 public suspend fun PostgresDatabase.settleAgentStopWithHead(
     agentId: AgentId,
     turnClock: TurnClock,
-): AgentTurnSettlement = suspendTransactionRetryingDrift {
-    exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    isCancelling: Boolean,
+    workBoundary: TurnWorkBoundary?,
+    projectionWriteSink: AgentProjectionWriteSink? = null,
+    acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
+): AgentTurnSettlement = suspendTransactionRetryingDrift(
+    isolationSql = PostgresTransactionIsolation.ReadCommitted.sqlClause,
+) {
     val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
         ?: return@suspendTransactionRetryingDrift AgentTurnSettlement(stopped = false)
-    settleCurrentTurnInTx(locked, turnClock)
+    val committedTurn = readLockedCommittedPgTurn(locked)
+    if (turnClock.value <= 0L || locked.turnClock != turnClock) {
+        return@suspendTransactionRetryingDrift AgentTurnSettlement(
+            stopped = false,
+            isSubagent = !locked.isRoot,
+            handoffDecision = PreSealHandoffDecision.IgnoreClockMismatch,
+            cancellingHandoffPending = committedTurn.cancellingHandoffPending,
+        )
+    }
+    val decision = evaluatePreSealHandoffDecisionInTx(
+        locked = locked,
+        turnClock = turnClock,
+        currentHandoffPending = committedTurn.cancellingHandoffPending,
+        isCancelling = isCancelling,
+        workBoundary = workBoundary,
+    )
+    if (locked.turnStatus == TurnStatus.Parked) {
+        val markHandoffPending = !committedTurn.cancellingHandoffPending &&
+            decision == PreSealHandoffDecision.SealWithHandoffPending
+        if (markHandoffPending) {
+            setCancellingHandoffPending(agentId, pending = true)
+        }
+        return@suspendTransactionRetryingDrift AgentTurnSettlement(
+            stopped = false,
+            isSubagent = !locked.isRoot,
+            handoffDecision = decision,
+            cancellingHandoffPending = committedTurn.cancellingHandoffPending || markHandoffPending,
+        )
+    }
+    val before = captureAgentDurableSnapshot(agentId)
+    val settlement = settleCurrentTurnInTx(
+        locked = locked,
+        turnClock = turnClock,
+        currentHandoffPending = committedTurn.cancellingHandoffPending,
+        handoffDecision = decision,
+        targetStatus = TurnStatus.Parked,
+        acpCursorSchema = acpCursorSchema,
+    )
+    if (settlement.withdrawnAcpNativeAsks) {
+        settleAndDispatchAgentProjectionInTx(
+            database = this@settleAgentStopWithHead,
+            agentId = agentId,
+            before = before,
+            explicitSink = projectionWriteSink,
+        )
+    }
+    settlement
 }
 
 public suspend fun PostgresDatabase.settleAgentStop(
     agentId: AgentId,
     turnClock: TurnClock,
-): Boolean = settleAgentStopWithHead(agentId, turnClock).stopped
+    isCancelling: Boolean,
+    workBoundary: TurnWorkBoundary?,
+    projectionWriteSink: AgentProjectionWriteSink? = null,
+    acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
+): Boolean = settleAgentStopWithHead(
+    agentId = agentId,
+    turnClock = turnClock,
+    isCancelling = isCancelling,
+    workBoundary = workBoundary,
+    projectionWriteSink = projectionWriteSink,
+    acpCursorSchema = acpCursorSchema,
+).stopped
 
 private fun JdbcTransaction.settleCurrentTurnInTx(
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
+    currentHandoffPending: Boolean,
+    handoffDecision: PreSealHandoffDecision,
+    targetStatus: TurnStatus = TurnStatus.Parked,
+    acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
 ): AgentTurnSettlement {
-    if (turnClock.value <= 0L || !locked.turnOpen || locked.turnClock != turnClock) {
-        return AgentTurnSettlement(stopped = false)
+    require(targetStatus != TurnStatus.Open) { "settleCurrentTurnInTx targetStatus must be Parked or Interrupted." }
+    if (turnClock.value <= 0L || locked.turnClock != turnClock) {
+        return AgentTurnSettlement(
+            stopped = false,
+            isSubagent = !locked.isRoot,
+            handoffDecision = PreSealHandoffDecision.IgnoreClockMismatch,
+            cancellingHandoffPending = currentHandoffPending,
+        )
     }
+    val illegalTransition = when (targetStatus) {
+        TurnStatus.Interrupted -> locked.turnStatus != TurnStatus.Open || currentHandoffPending
+        TurnStatus.Parked -> locked.turnStatus == TurnStatus.Parked
+        TurnStatus.Open -> true
+    }
+    if (illegalTransition) {
+        return AgentTurnSettlement(
+            stopped = false,
+            isSubagent = !locked.isRoot,
+            handoffDecision = handoffDecision,
+            cancellingHandoffPending = currentHandoffPending,
+        )
+    }
+    val nextHandoffPending = currentHandoffPending ||
+        (targetStatus == TurnStatus.Parked && handoffDecision == PreSealHandoffDecision.SealWithHandoffPending)
     val jdbc = connection.connection as Connection
-    val tenant = jdbc.prepareStatement(
-        "UPDATE agents SET turn_open = FALSE WHERE agent_id = ? AND turn_clock = ? AND turn_open RETURNING tenant_id",
-    ).use { stmt ->
+    val updateSql = when {
+        targetStatus == TurnStatus.Interrupted ->
+            "UPDATE agents SET turn_status = '${TurnStatus.Interrupted.wireName}' " +
+                "WHERE agent_id = ? AND turn_clock = ? AND turn_status = '${TurnStatus.Open.wireName}' " +
+                "AND NOT cancelling_handoff_pending RETURNING tenant_id"
+        nextHandoffPending && !currentHandoffPending ->
+            "UPDATE agents SET turn_status = '${TurnStatus.Parked.wireName}', cancelling_handoff_pending = TRUE " +
+                "WHERE agent_id = ? AND turn_clock = ? AND turn_status <> '${TurnStatus.Parked.wireName}' RETURNING tenant_id"
+        else ->
+            "UPDATE agents SET turn_status = '${TurnStatus.Parked.wireName}' " +
+                "WHERE agent_id = ? AND turn_clock = ? AND turn_status <> '${TurnStatus.Parked.wireName}' RETURNING tenant_id"
+    }
+    val tenant = jdbc.prepareStatement(updateSql).use { stmt ->
         stmt.setInt(1, locked.agentId.value)
         stmt.setLong(2, turnClock.value)
         stmt.executeQuery().use { rows ->
-            check(rows.next()) { "Expected open turn ${turnClock.value} for agent ${locked.agentId.value}." }
+            if (!rows.next()) {
+                return AgentTurnSettlement(
+                    stopped = false,
+                    isSubagent = !locked.isRoot,
+                    handoffDecision = handoffDecision,
+                    cancellingHandoffPending = currentHandoffPending,
+                )
+            }
             TenantId(rows.getString(1))
         }
     }
     var updatedHead: TimelineHead? = null
     var withdrawn = false
     val sqlAgentId = locked.agentId.value
-    val active = activeAcpContinuationInTx(sqlAgentId)
-    if (active != null && active.cursor.waitingForAskIds == emptySet<AskId>()) {
-        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
-        if (origin != null && origin.cursor.waitingForAskIds == emptySet<AskId>()) {
-            val baselineIds = latestAskUserEntriesAt(sqlAgentId, origin.commitIndex).mapTo(HashSet()) { it.askId }
-            val latestEntries = latestAskUserEntries(sqlAgentId)
-            val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
-            if (filtered != null) {
-                val now = pgClockTimestamp()
-                val index = nextIndex(tailUnsafe(sqlAgentId))
-                val outcome = appendBatch(
-                    sqlAgentId = sqlAgentId,
-                    locked = locked,
-                    commitIndex = index,
-                    commits = listOf(AskUserSnapshot(filtered)),
-                    timestamp = now,
-                    result = Unit,
-                    skipAwaitSync = true,
-                )
-                updatedHead = outcome.head
-                withdrawn = true
-            }
+    if (acpCursorSchema != null && readAcpCursorInTx(locked.agentId, acpCursorSchema, forUpdate = true) == null) {
+        val latestEntries = latestAskUserEntries(sqlAgentId)
+        val filtered = latestEntries.filterNot { it.isPendingAcpNative() }.takeIf { it.size != latestEntries.size }
+        if (filtered != null) {
+            val now = pgClockTimestamp()
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            val outcome = appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = listOf(AskUserSnapshot(filtered)),
+                timestamp = now,
+                result = Unit,
+                skipAwaitSync = true,
+            )
+            updatedHead = outcome.head
+            withdrawn = true
         }
     }
     // Level 3 Snapshot.AskUser above must commit/run before Level 4 AgentStopped emission.
-    val stopped = emitAgentStoppedInTx(tenant, locked, turnClock, pgClockTimestamp())
+    val stopped = if (targetStatus == TurnStatus.Parked) {
+        emitAgentStoppedInTx(tenant, locked, turnClock, pgClockTimestamp())
+    } else {
+        true
+    }
     return AgentTurnSettlement(
         stopped = stopped,
         updatedHead = updatedHead,
         withdrawnAcpNativeAsks = withdrawn,
         isSubagent = !locked.isRoot,
+        handoffDecision = handoffDecision,
+        cancellingHandoffPending = nextHandoffPending,
     )
 }
 
-/** Finds issued turns whose current stop fact has not yet been recorded. */
+/** Finds issued turns whose current stop fact has not yet been recorded (`turn_status <> 'parked'`). */
 public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
     limit: Int = 100,
     afterAgentId: AgentId? = null,
@@ -890,7 +1610,7 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
             """
             SELECT agent_id, turn_clock
             FROM agents
-            WHERE turn_open
+            WHERE turn_status <> '${TurnStatus.Parked.wireName}'
               AND agent_id > ?
             ORDER BY agent_id ASC
             LIMIT ?
@@ -912,6 +1632,340 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
             }
         }
     }
+
+/**
+ * Bounded ascending-`agent_id` keyset scan over `WHERE cancelling_handoff_pending` hitting partial
+ * index `idx_agents_cancelling_handoff` independently of [scanUnclosedTurnAgents] and without
+ * scanning cold history (§2.1, §3.5).
+ *
+ * Enforces caller authorization and tenant isolation via [agentScopeSql] when a `UserContext` is
+ * bound (`currentUserOrNull()`); background system recovery runs without a user context, excludes
+ * deleting owners/tenants, and returns explicit `(tenantId, ownerUserId, status)` facts.
+ */
+public suspend fun PostgresDatabase.scanCancellingHandoffAgents(
+    limit: Int = 100,
+    afterAgentId: AgentId? = null,
+    tenantId: TenantId? = null,
+    dispatcher: CoroutineDispatcher = ioDispatcher,
+): CancellingHandoffScanPage {
+    require(limit in 1..CancellingHandoffScanMaxLimit) {
+        "scanCancellingHandoffAgents limit must be in 1..$CancellingHandoffScanMaxLimit, got $limit."
+    }
+    val caller = currentUserOrNull()
+    if (caller != null && tenantId != null) {
+        require(tenantId == caller.tenantId) {
+            "Requested tenantId does not match caller tenant."
+        }
+    }
+    val effectiveTenantId = caller?.tenantId ?: tenantId
+    return suspendTransaction(dispatcher) {
+        val jdbc = connection.connection as Connection
+        val sql = if (caller != null) {
+            """
+            SELECT a.agent_id,
+                   a.tenant_id,
+                   a.owner_user_id,
+                   a.revert_clock,
+                   a.turn_clock,
+                   a.turn_status,
+                   a.cancelling_handoff_pending
+            FROM agents a
+            WHERE a.cancelling_handoff_pending
+              AND a.agent_id > ?
+              AND ${agentScopeSql("a")}
+            ORDER BY a.agent_id ASC
+            LIMIT ?
+            """.trimIndent()
+        } else {
+            val tenantFilter = if (effectiveTenantId != null) "\n              AND a.tenant_id = ?" else ""
+            """
+            SELECT a.agent_id,
+                   a.tenant_id,
+                   a.owner_user_id,
+                   a.revert_clock,
+                   a.turn_clock,
+                   a.turn_status,
+                   a.cancelling_handoff_pending
+            FROM agents a
+            JOIN tenants t
+              ON t.tenant_id = a.tenant_id
+             AND t.deleting_at IS NULL
+            JOIN users u
+              ON u.tenant_id = a.tenant_id
+             AND u.user_id = a.owner_user_id
+             AND u.deleting_at IS NULL
+            WHERE a.cancelling_handoff_pending
+              AND a.agent_id > ?$tenantFilter
+            ORDER BY a.agent_id ASC
+            LIMIT ?
+            """.trimIndent()
+        }
+        jdbc.prepareStatement(sql).use { stmt ->
+            var param = 1
+            stmt.setInt(param++, afterAgentId?.value ?: Int.MIN_VALUE)
+            if (caller != null) {
+                param = stmt.bindAgentScope(param, AgentAction.Control)
+            } else if (effectiveTenantId != null) {
+                stmt.setString(param++, effectiveTenantId.value)
+            }
+            stmt.setInt(param, limit + 1)
+            stmt.executeQuery().use { rs ->
+                val collected = ArrayList<CancellingHandoffAgentRow>(limit + 1)
+                while (rs.next()) {
+                    val rawAgentId = rs.getInt(1)
+                    check(!rs.wasNull()) { "agents.agent_id returned NULL during cancelling handoff scan." }
+                    val rowAgentId = AgentId(rawAgentId)
+                    val rowTenant = checkNotNull(rs.getString(2)) {
+                        "agents.tenant_id returned NULL for agent $rawAgentId."
+                    }
+                    val rowOwner = checkNotNull(rs.getString(3)) {
+                        "agents.owner_user_id returned NULL for agent $rawAgentId."
+                    }
+                    val revertClock = rs.getLong(4)
+                    check(!rs.wasNull()) { "agents.revert_clock returned NULL for agent $rawAgentId." }
+                    val turnClock = rs.getLong(5)
+                    check(!rs.wasNull()) { "agents.turn_clock returned NULL for agent $rawAgentId." }
+                    val turnStatus = parsePostgresTurnStatus(rs.getString(6), TurnClock(turnClock), rowAgentId)
+                    val handoffPending = rs.getBoolean(7)
+                    check(!rs.wasNull()) { "agents.cancelling_handoff_pending returned NULL for agent $rawAgentId." }
+                    collected.add(
+                        CancellingHandoffAgentRow(
+                            agentId = rowAgentId,
+                            tenantId = TenantId(rowTenant),
+                            ownerUserId = UserId(rowOwner),
+                            status = TurnHandoffStatus(
+                                revertClock = RevertClock(revertClock),
+                                turnClock = TurnClock(turnClock),
+                                turnOpen = turnStatus != TurnStatus.Parked,
+                                cancellingHandoffPending = handoffPending,
+                            ),
+                        ),
+                    )
+                }
+                val hasMore = collected.size > limit
+                val rows = if (hasMore) collected.subList(0, limit).toList() else collected
+                CancellingHandoffScanPage(rows = rows, hasMore = hasMore)
+            }
+        }
+    }
+}
+
+/**
+ * §3.5 step 5 locked receipt-verified recovery entry point for a PG `cancelling_handoff_pending`
+ * agent whose Redis live turn, retained state, and Watchdog claim have been independently proven
+ * empty (e.g. after Redis AOF loss or run-generation change).
+ *
+ * Enforces §2.3 lock order (membership `FOR SHARE OF u` -> shared tree lock -> `agents(agentId)
+ * FOR NO KEY UPDATE`), verifies exact `(expectedRevertClock, expectedTurnClock)`, checks for a
+ * real committed `Completed.Failure` row carrying
+ * `source_event_id == "turn-failure:<expectedRevertClock>:<expectedTurnClock>"`, re-verifies Redis
+ * absence via [verifyRedisRetainedAbsent] before mutating, and only then conditionally clears
+ * `cancelling_handoff_pending = false` for `turn_clock = expectedTurnClock` without appending
+ * history, emitting completion events, or advancing `durable_version`. Empty Redis alone or
+ * `turn_status == 'parked'` never clears the flag.
+ */
+public suspend fun PostgresDatabase.recoverMissingRetainedCancellingHandoff(
+    agentId: AgentId,
+    expectedRevertClock: RevertClock,
+    expectedTurnClock: TurnClock,
+    expectedTenantId: TenantId? = null,
+    dispatcher: CoroutineDispatcher = ioDispatcher,
+    verifyRedisRetainedAbsent: suspend () -> Boolean,
+): MissingRetainedHandoffRecoveryResult {
+    require(expectedTurnClock.value > 0L) {
+        "recoverMissingRetainedCancellingHandoff requires positive expectedTurnClock, got ${expectedTurnClock.value}."
+    }
+    val caller = currentUserOrNull()
+    if (caller != null && expectedTenantId != null) {
+        require(expectedTenantId == caller.tenantId) {
+            "Requested expectedTenantId does not match caller tenant."
+        }
+    }
+    val maxDriftAttempts = 16
+    var lastDrift: LockOrderDriftException? = null
+    repeat(maxDriftAttempts) {
+        currentCoroutineContext().ensureActive()
+        try {
+            return withCancelableLogicalTransaction(
+                dispatcher = dispatcher,
+                isolation = PostgresTransactionIsolation.ReadCommitted,
+                autoCommitAfterPrepare = false,
+                prepare = prepare@{ jdbc ->
+                    val expectedOwnerTenant = if (caller != null) {
+                        val allowedOwner = jdbc.lockAgentAccess(agentId, AgentAction.Control)
+                            ?: return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                        allowedOwner.tenantId
+                    } else {
+                        val activeOwner = jdbc.activeAgentOwner(agentId, lock = true)
+                            ?: return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                        if (expectedTenantId != null && activeOwner.tenantId != expectedTenantId) {
+                            return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                        }
+                        activeOwner.tenantId
+                    }
+                    val preRoot = jdbc.lookupRootAgentId(agentId)
+                        ?: return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                    jdbc.acquireSessionTreeSharedLock(preRoot)
+                    val lockedRow = jdbc.prepareStatement(
+                        """
+                        SELECT ${rootAgentIdSql("a.agent_id")},
+                               a.tenant_id,
+                               a.revert_clock,
+                               a.turn_clock,
+                               a.turn_status,
+                               a.cancelling_handoff_pending
+                        FROM agents a
+                        WHERE a.agent_id = ?
+                        ${RowLockMode.NoKeyUpdate.sqlClause}
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        stmt.setInt(1, agentId.value)
+                        stmt.executeQuery().use { rs ->
+                            if (!rs.next()) {
+                                null
+                            } else {
+                                val rawRootId = rs.getInt(1)
+                                check(!rs.wasNull()) { "Root agent_id returned NULL for locked $agentId." }
+                                val rowTenant = TenantId(
+                                    checkNotNull(rs.getString(2)) { "agents.tenant_id returned NULL for $agentId." },
+                                )
+                                val revertClock = rs.getLong(3)
+                                check(!rs.wasNull()) { "agents.revert_clock returned NULL for $agentId." }
+                                val turnClock = rs.getLong(4)
+                                check(!rs.wasNull()) { "agents.turn_clock returned NULL for $agentId." }
+                                val turnStatus = parsePostgresTurnStatus(rs.getString(5), TurnClock(turnClock), agentId)
+                                val handoffPending = rs.getBoolean(6)
+                                check(!rs.wasNull()) {
+                                    "agents.cancelling_handoff_pending returned NULL for $agentId."
+                                }
+                                Triple(
+                                    AgentId(rawRootId),
+                                    rowTenant,
+                                    TurnHandoffStatus(
+                                        revertClock = RevertClock(revertClock),
+                                        turnClock = TurnClock(turnClock),
+                                        turnOpen = turnStatus != TurnStatus.Parked,
+                                        cancellingHandoffPending = handoffPending,
+                                    ),
+                                )
+                            }
+                        }
+                    } ?: return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                    val (lockedRoot, lockedTenant, status) = lockedRow
+                    if (lockedRoot != preRoot) {
+                        throw LockOrderDriftException("Agent $agentId root drifted from $preRoot to $lockedRoot.")
+                    }
+                    val tenantActive = lockedTenant == expectedOwnerTenant && jdbc.prepareStatement(
+                        "SELECT 1 FROM tenants WHERE tenant_id = ? AND deleting_at IS NULL",
+                    ).use { stmt ->
+                        stmt.setString(1, lockedTenant.value)
+                        stmt.executeQuery().use { rs -> rs.next() }
+                    }
+                    if (!tenantActive) {
+                        return@prepare MissingRetainedHandoffRecoveryResult.NotAccessible to null
+                    }
+                    if (status.revertClock != expectedRevertClock || status.turnClock != expectedTurnClock) {
+                        return@prepare MissingRetainedHandoffRecoveryResult.ClockMismatch(status) to null
+                    }
+                    if (!status.cancellingHandoffPending) {
+                        return@prepare MissingRetainedHandoffRecoveryResult.AlreadyCleared(
+                            revertClock = status.revertClock,
+                            turnClock = status.turnClock,
+                        ) to null
+                    }
+                    val receiptId = turnFailureReceiptSourceEventId(status.revertClock, expectedTurnClock)
+                    val receiptCommitIndex = jdbc.prepareStatement(
+                        """
+                        SELECT commit_index, commit_type, payload
+                        FROM agent_commits
+                        WHERE agent_id = ? AND source_event_id = ?
+                        LIMIT 1
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        stmt.setInt(1, agentId.value)
+                        stmt.setString(2, receiptId)
+                        stmt.executeQuery().use { rs ->
+                            if (!rs.next()) {
+                                null
+                            } else {
+                                val index = rs.getLong(1).takeUnless { rs.wasNull() }
+                                val wireType = rs.getString(2)
+                                val payloadJson = rs.getString(3)
+                                if (index == null || index <= 0L ||
+                                    wireType != CommitType.CompletedFailure.wireName ||
+                                    payloadJson == null
+                                ) {
+                                    null
+                                } else {
+                                    val validFailure = try {
+                                        CommitType.CompletedFailure.decodePayloadJson(
+                                            payloadJson,
+                                            OpenAiJsonCodec,
+                                        ) is Completed.Failure
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    if (validFailure) index else null
+                                }
+                            }
+                        }
+                    }
+                    val committedTurn = CommittedPgTurn(
+                        turnClock = status.turnClock,
+                        turnOpen = status.turnOpen,
+                        cancellingHandoffPending = status.cancellingHandoffPending,
+                    )
+                    val decision = evaluateMissingRetainedHandoffRecovery(
+                        pg = committedTurn,
+                        hasMatchingFailureReceipt = receiptCommitIndex != null,
+                    )
+                    if (decision != CancellingHandoffSettlement.AlreadySettled || receiptCommitIndex == null) {
+                        return@prepare MissingRetainedHandoffRecoveryResult.BlockedUnconfirmed(status) to null
+                    }
+                    MissingRetainedHandoffRecoveryResult.BlockedUnconfirmed(status) to receiptCommitIndex
+                },
+                afterPrepare = { jdbc, (immediateResult, receiptCommitIndex) ->
+                    if (receiptCommitIndex == null) {
+                        jdbc.rollback()
+                        immediateResult
+                    } else {
+                        currentCoroutineContext().ensureActive()
+                        if (!verifyRedisRetainedAbsent()) {
+                            jdbc.rollback()
+                            immediateResult
+                        } else {
+                            currentCoroutineContext().ensureActive()
+                            jdbc.prepareStatement(
+                                """
+                                UPDATE agents
+                                SET cancelling_handoff_pending = FALSE
+                                WHERE agent_id = ?
+                                  AND turn_clock = ?
+                                  AND cancelling_handoff_pending
+                                """.trimIndent(),
+                            ).use { stmt ->
+                                stmt.setInt(1, agentId.value)
+                                stmt.setLong(2, expectedTurnClock.value)
+                                stmt.executeUpdate()
+                            }
+                            jdbc.commit()
+                            MissingRetainedHandoffRecoveryResult.ClearedByReceipt(
+                                revertClock = expectedRevertClock,
+                                turnClock = expectedTurnClock,
+                                receiptCommitIndex = receiptCommitIndex,
+                            )
+                        }
+                    }
+                },
+            )
+        } catch (drift: LockOrderDriftException) {
+            lastDrift = drift
+        }
+    }
+    throw checkNotNull(lastDrift)
+}
 
 private fun JdbcTransaction.emitAgentStoppedInTx(
     tenant: TenantId,
@@ -969,17 +2023,33 @@ private class StandaloneReads(
     private val tenant = currentUser().tenantId
 
     override suspend fun <T> read(expectedRevertClock: RevertClock?, block: JdbcTransaction.() -> T): T =
-        database.suspendTransaction(dispatcher) {
+        database.suspendTransaction(
+            isolation = if (expectedRevertClock != null) {
+                PostgresTransactionIsolation.RepeatableRead
+            } else {
+                PostgresTransactionIsolation.Default
+            },
+            dispatcher = dispatcher,
+        ) {
             if (currentUser().tenantId != tenant) throw NoSuchElementException("Missing agent $agentId.")
-            if (expectedRevertClock != null) exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             requireAccess()
             expectedRevertClock?.let { checkRevertClock(it, readRevertClock()) }
+            block()
+        }
+
+    suspend fun <T> readRepeatableReadOnly(block: JdbcTransaction.() -> T): T =
+        database.suspendTransaction(
+            isolation = PostgresTransactionIsolation.RepeatableReadReadOnly,
+            dispatcher = dispatcher,
+        ) {
+            if (currentUser().tenantId != tenant) throw NoSuchElementException("Missing agent $agentId.")
+            requireAccess()
             block()
         }
 }
 
 /**
- * PostgreSQL-backed [MutableObservableKodexAgentStorage] for one [agentId].
+ * PostgreSQL-backed [MutableKodexAgentStorage] for one [agentId].
  *
  * All in-tree writes enforce §四.1 global lock order (`acquireSessionTreeSharedLock` -> ascending
  * `agents` locks -> lower-level tables) and PG v10 turn-barrier / dynamic-event invariants.
@@ -991,9 +2061,10 @@ public class PostgresAgentStorage private constructor(
     private val requireAccess: () -> Unit,
     private val onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)?,
     private val onSessionGroupsChanged: (() -> Unit)?,
-    initialHead: TimelineHead,
+    private val projectionWriteSink: AgentProjectionWriteSink? = null,
+    private val acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
     private val reads: StandaloneReads = StandaloneReads(agentId, database, dispatcher, requireAccess),
-) : MutableObservableKodexAgentStorage, DynamicEventAgentStorage, KodexAgentStorage by reads {
+) : MutableKodexAgentStorage, DynamicEventAgentStorage, KodexAgentStorage by reads {
     public constructor(
         database: PostgresDatabase,
         agentId: AgentId,
@@ -1001,14 +2072,21 @@ public class PostgresAgentStorage private constructor(
         requireAccess: () -> Unit = {},
         onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)? = null,
         onSessionGroupsChanged: (() -> Unit)? = null,
+        projectionWriteSink: AgentProjectionWriteSink? = null,
+        acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
     ) : this(
         database = database,
-        agentId = agentId.also { require(it.value >= 0) { "Agent ID must be non-negative: $it" } },
+        agentId = agentId.also {
+            require(it.value >= 0) { "Agent ID must be non-negative: $it" }
+            database.transaction { readTimelineHeadFor(it.value) }
+        },
         dispatcher = dispatcher,
         requireAccess = requireAccess,
         onHistoryChanged = onHistoryChanged,
         onSessionGroupsChanged = onSessionGroupsChanged,
-        initialHead = database.transaction { readTimelineHeadFor(agentId.value) },
+        projectionWriteSink = projectionWriteSink,
+        acpCursorSchema = acpCursorSchema,
+        reads = StandaloneReads(agentId, database, dispatcher, requireAccess),
     )
 
     public companion object {
@@ -1019,9 +2097,11 @@ public class PostgresAgentStorage private constructor(
             requireAccess: () -> Unit = {},
             onHistoryChanged: ((TimelineHead, Set<CommitType>?) -> Unit)? = null,
             onSessionGroupsChanged: (() -> Unit)? = null,
+            projectionWriteSink: AgentProjectionWriteSink? = null,
+            acpCursorSchema: PostgresAcpCursorSchema? = DefaultPostgresAcpCursorSchema,
         ): PostgresAgentStorage {
             require(agentId.value >= 0) { "Agent ID must be non-negative: $agentId" }
-            val initialHead = database.suspendTransaction(dispatcher) {
+            database.suspendTransaction(dispatcher) {
                 requireAccess()
                 readTimelineHeadFor(agentId.value)
             }
@@ -1032,32 +2112,21 @@ public class PostgresAgentStorage private constructor(
                 requireAccess = requireAccess,
                 onHistoryChanged = onHistoryChanged,
                 onSessionGroupsChanged = onSessionGroupsChanged,
-                initialHead = initialHead,
+                projectionWriteSink = projectionWriteSink,
+                acpCursorSchema = acpCursorSchema,
             )
         }
     }
 
     private val sqlAgentId: Int = agentId.value
     private val publishMutex = Mutex()
-    private val observableTail = MutableStateFlow(initialHead.headIndex)
-    private val observableRevertClock = MutableStateFlow(initialHead.revertClock.value)
-    public override val latestIndexFlow: StateFlow<Long> = observableTail.asStateFlow()
-    public override val revertClockFlow: StateFlow<Long> = observableRevertClock.asStateFlow()
-
-    private fun publishTimelineHead(head: TimelineHead) {
-        observableRevertClock.value = head.revertClock.value
-        observableTail.value = head.headIndex
-    }
-
-    public suspend fun refreshObservableState() {
-        publishMutex.withLock { publishTimelineHead(currentHead()) }
-    }
 
     private suspend fun <T> writeTimeline(
         lockParentAscending: Boolean = false,
         lockRecipient: Boolean = false,
         callerAction: AgentAction? = null,
         lockForWrite: (JdbcTransaction.() -> LockedAgentMetadata)? = null,
+        captureDurableProjection: Boolean = true,
         block: JdbcTransaction.(LockedAgentMetadata) -> WriteOutcome<T>,
     ): T {
         currentCoroutineContext().ensureActive()
@@ -1065,8 +2134,9 @@ public class PostgresAgentStorage private constructor(
             withContext(NonCancellable) {
                 withContext(dispatcher) {
                     requireAccess()
-                    val outcome = database.suspendTransactionRetryingDrift {
-                        exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    val outcome = database.suspendTransactionRetryingDrift(
+                        isolationSql = PostgresTransactionIsolation.ReadCommitted.sqlClause,
+                    ) {
                         // Both paths lock the recipient before the tree. User writes also lock
                         // the caller, in the same user_id order as membership changes.
                         if (callerAction != null) {
@@ -1075,10 +2145,19 @@ public class PostgresAgentStorage private constructor(
                             activeAgentOwner(agentId, lock = true) ?: throw NoSuchElementException("Missing agent $agentId.")
                         }
                         val locked = lockForWrite?.invoke(this) ?: lockSelfInTree(lockParentAscending)
-                        block(locked)
+                        val before = if (captureDurableProjection) captureAgentDurableSnapshot(agentId) else null
+                        val writeOutcome = block(locked)
+                        if (writeOutcome.projectionWrite) {
+                            settleAndDispatchAgentProjectionInTx(
+                                database = database,
+                                agentId = agentId,
+                                before = before,
+                                explicitSink = projectionWriteSink,
+                            )
+                        }
+                        writeOutcome
                     }
                     outcome.head?.let { head ->
-                        publishTimelineHead(head)
                         // These hooks only enqueue facts. Never do network I/O under publishMutex.
                         if (outcome.publishHead) onHistoryChanged?.invoke(head, outcome.changedTypes)
                         if (outcome.catalogChanged) onSessionGroupsChanged?.invoke()
@@ -1122,6 +2201,334 @@ public class PostgresAgentStorage private constructor(
         checkNotNull(queryAgentCwd(agentId)) { "Agent has no workspace." }
     }
 
+    public override suspend fun executionBoundary(): ExecutionBoundary = reads.readRepeatableReadOnly {
+        readExecutionBoundaryInTx(agentId)
+    }
+
+    public override suspend fun readAcpCursor(expected: ExecutionBoundary): AcpSessionCursor? =
+        requireBoundAcpCursorSchema(acpCursorSchema).let { schema ->
+            reads.readRepeatableReadOnly {
+                val actual = readExecutionBoundaryInTx(agentId)
+                requireExecutionBoundaryMatches(expected, actual)
+                readAcpCursorInTx(agentId, schema, forUpdate = false)
+            }
+        }
+
+    public override suspend fun readAcpQuestions(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+    ): AcpQuestionObligations = reads.readRepeatableReadOnly {
+        val actual = readExecutionBoundaryInTx(agentId)
+        requireExecutionBoundaryMatches(expected, actual)
+        readAcpQuestionsInTx(agentId, expected, cursor)
+    }
+
+    public override suspend fun takeAcpCursorIfAt(
+        expected: ExecutionBoundary,
+        cursor: AcpSessionCursor,
+        expectedLeaseId: String,
+        preReclaim: ManualCompactionPreReclaimSource?,
+    ) {
+        require(expected.status == TurnStatus.Open) { "takeAcpCursorIfAt requires an Open ExecutionBoundary." }
+        require(expectedLeaseId.isNotBlank()) { "expectedLeaseId must not be blank." }
+        val schema = requireBoundAcpCursorSchema(acpCursorSchema)
+        writeTimeline(lockParentAscending = false, lockRecipient = true) { locked ->
+            val actual = readExecutionBoundaryInTx(agentId, locked = locked)
+            requireExecutionBoundaryMatches(expected, actual, requireOpen = true)
+            val currentCursor = readAcpCursorInTx(agentId, schema, forUpdate = true)
+            if (currentCursor != cursor) {
+                throw MainTrackFrontierMismatchException(
+                    expected.frontier.turnClock,
+                    expected.frontier.mainTrackIndex,
+                    actual.frontier,
+                )
+            }
+            val obligations = readAcpQuestionsInTx(agentId, expected, cursor)
+            if (!obligations.clear) {
+                throw AcpNativeAskFenceMismatchException(
+                    "Cannot take ACP cursor for '${cursor.externalSessionId}': " +
+                        "unanswered=${obligations.unanswered.size}, undelivered=${obligations.undelivered.size}.",
+                )
+            }
+            if (!deleteAcpCursorExactInTx(agentId, cursor, schema)) {
+                throw MainTrackFrontierMismatchException(
+                    expected.frontier.turnClock,
+                    expected.frontier.mainTrackIndex,
+                    actual.frontier,
+                )
+            }
+            if (preReclaim == null) {
+                WriteOutcome(head = null, result = Unit, publishHead = false)
+            } else {
+                val orderedPreReclaimIds = manualCompactionPreReclaimSourceIds(preReclaim.commandId).values
+                val checkedIds = orderedPreReclaimIds.toSet()
+                val committedPreReclaim = queryCommittedSourceEventIds(sqlAgentId, checkedIds)
+                val existingConflict = preReclaim.sourceEventId.takeIf { it in committedPreReclaim }
+                    ?: orderedPreReclaimIds.firstOrNull { it in committedPreReclaim }
+                if (existingConflict != null) {
+                    throw DuplicateSourceEventException(existingConflict)
+                }
+                val preCommits = listOf(Continuation.Invalid(CompactionDetachInvalidationReason))
+                val preSources = manualCompactionPreReclaimSourceMap(preCommits, preReclaim)
+                val index = nextIndex(expected.head?.commitIndex ?: 0L)
+                appendBatch(
+                    sqlAgentId = sqlAgentId,
+                    locked = locked,
+                    commitIndex = index,
+                    commits = preCommits,
+                    timestamp = pgClockTimestamp(),
+                    result = Unit,
+                    explicitSourceEventIds = preSources,
+                    skipAwaitSync = true,
+                    knownPreviousPending = expected.pending.items,
+                    checkedSourceEventIds = checkedIds,
+                    knownCommittedSourceEventIds = emptySet(),
+                )
+            }
+        }
+    }
+
+    public override suspend fun commitExecutionIfAt(write: ExecutionWrite): Long {
+        require(write.pendingDrafts == null || write.commits.none { it is Snapshot.PendingTools }) {
+            "pendingDrafts cannot be combined with an explicit Snapshot.PendingTools."
+        }
+        val acpChange = write.acp
+        val schema = if (acpChange != null) requireBoundAcpCursorSchema(acpCursorSchema) else null
+        val containsCompletion = write.commits.hasEffectiveCompletion()
+        val hasPendingAwaits = write.pendingDrafts.orEmpty().any {
+            it is PendingToolDraft.Await || (it is PendingToolDraft.Ready && it.record is PendingAwaitRecord)
+        }
+        val hasPendingSnapshotCommit = write.commits.any { it is Snapshot.PendingTools }
+        val settlingSwitch = write.expected.pending.items.isNotEmpty() && write.commits.any { it is KodexAgentSettings }
+        val clearingPendingOnCompletion = containsCompletion && write.expected.pending.items.isNotEmpty()
+        val lockRecipient = settlingSwitch || clearingPendingOnCompletion || hasPendingSnapshotCommit ||
+            hasPendingAwaits || acpChange != null
+        return writeTimeline(
+            lockParentAscending = containsCompletion,
+            lockRecipient = lockRecipient,
+        ) { locked ->
+            val actual = readExecutionBoundaryInTx(agentId, locked = locked)
+            requireExecutionBoundaryMatches(write.expected, actual, requireOpen = true)
+            val now = pgClockTimestamp()
+            val pendingDrafts = write.pendingDrafts
+            val baseCommits = if (pendingDrafts == null) {
+                write.commits
+            } else {
+                write.commits + Snapshot.PendingTools(
+                    pendingDrafts.map { draft ->
+                        when (draft) {
+                            is PendingToolDraft.Ready -> draft.record
+                            is PendingToolDraft.Await -> draft.intent.anchor(now)
+                        }
+                    },
+                )
+            }
+            val withAskEffects = if (acpChange != null && acpChange.questions != AcpNativeAskBatchEffect.None) {
+                applyAcpNativeAskBatchEffect(baseCommits, acpChange.questions, latestAskUserEntries(sqlAgentId))
+            } else {
+                baseCommits
+            }
+            val persistedPreview = validateCommitBatch(withAskEffects) { actual.pending.items }
+            val index = nextIndex(actual.head?.commitIndex ?: 0L)
+            if (acpChange != null) {
+                applyAcpCursorChangeInTx(
+                    agentId = agentId,
+                    change = acpChange,
+                    maxHead = HistoryPosition(index, persistedPreview.lastIndex),
+                    expected = write.expected,
+                    actualFrontier = actual.frontier,
+                    schema = checkNotNull(schema),
+                )
+            }
+            appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = withAskEffects,
+                timestamp = now,
+                result = index,
+                explicitSourceEventIds = write.sourceEventIds,
+                publishCompletion = containsCompletion,
+                knownPreviousPending = actual.pending.items,
+            )
+        }
+    }
+
+    public override suspend fun reconcileExecution(write: ExecutionWrite): ExecutionWriteResult {
+        require(write.pendingDrafts == null || write.commits.none { it is Snapshot.PendingTools }) {
+            "pendingDrafts cannot be combined with an explicit Snapshot.PendingTools."
+        }
+        val acpChange = write.acp
+        val schema = if (acpChange != null) requireBoundAcpCursorSchema(acpCursorSchema) else null
+        return writeTimeline(lockParentAscending = false, lockRecipient = false, captureDurableProjection = false) { locked ->
+            val expected = write.expected
+            val actual = readExecutionBoundaryInTx(agentId, locked = locked)
+            val outcome: ExecutionWriteResult = when {
+                actual.frontier.revertClock != expected.frontier.revertClock -> ExecutionWriteResult.Unknown
+                actual.head == expected.head ->
+                    if (actual.frontier.mainTrackIndex == expected.frontier.mainTrackIndex &&
+                        actual.pending == expected.pending
+                    ) ExecutionWriteResult.NotWritten else ExecutionWriteResult.Unknown
+                actual.frontier.turnClock != expected.frontier.turnClock -> ExecutionWriteResult.Unknown
+                else -> reconcileCommittedCandidateInTx(write, actual, schema)
+            }
+            WriteOutcome(head = null, result = outcome, publishHead = false, projectionWrite = false)
+        }
+    }
+
+    private fun JdbcTransaction.reconcileCommittedCandidateInTx(
+        write: ExecutionWrite,
+        actual: ExecutionBoundary,
+        schema: PostgresAcpCursorSchema?,
+    ): ExecutionWriteResult {
+        val expected = write.expected
+        val expectedHeadIndex = expected.head?.commitIndex ?: 0L
+        if ((actual.head?.commitIndex ?: 0L) <= expectedHeadIndex) return ExecutionWriteResult.Unknown
+        if (headPositionAtInTx(sqlAgentId, expectedHeadIndex) != expected.head ||
+            mainTrackIndexAtInTx(sqlAgentId, expectedHeadIndex) != expected.frontier.mainTrackIndex ||
+            pendingBoundaryAtInTx(sqlAgentId, expectedHeadIndex) != expected.pending
+        ) {
+            return ExecutionWriteResult.Unknown
+        }
+        val candidateIndex = expectedHeadIndex + 1L
+        val candidateRows = readCommitGroupWithSourcesInTx(sqlAgentId, candidateIndex)
+        if (candidateRows.isEmpty()) return ExecutionWriteResult.Unknown
+        val candidateTimestamp = candidateRows.first().createdAt
+        val pendingDrafts = write.pendingDrafts
+        val baseCommits = if (pendingDrafts == null) {
+            write.commits
+        } else {
+            write.commits + Snapshot.PendingTools(
+                pendingDrafts.map { draft ->
+                    when (draft) {
+                        is PendingToolDraft.Ready -> draft.record
+                        is PendingToolDraft.Await -> draft.intent.anchor(candidateTimestamp)
+                    }
+                },
+            )
+        }
+        val acpChange = write.acp
+        val withAskEffects = if (acpChange != null && acpChange.questions != AcpNativeAskBatchEffect.None) {
+            applyAcpNativeAskBatchEffect(baseCommits, acpChange.questions, latestAskUserEntriesAt(sqlAgentId, expectedHeadIndex))
+        } else {
+            baseCommits
+        }
+        val expectedPersisted = try {
+            validateCommitBatch(withAskEffects) { expected.pending.items }
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        val inferSource: (AgentCommit) -> InferredSourceCandidate? = { commit ->
+            inferTerminalExitSource(commit) { ref -> "event:${DynamicEventId.Exited(ref).encode()}:$sqlAgentId" }
+        }
+        val expectedSources = expectedPersisted?.let { persisted ->
+            try {
+                val candidates = collectBatchSourceEventIdCandidates(persisted, write.sourceEventIds, inferSource)
+                if (candidates.isEmpty()) emptyMap() else resolveBatchSourceEventIds(
+                    commits = persisted,
+                    explicitSourceEventIds = write.sourceEventIds,
+                    committedSourceEventIds = queryCommittedSourceEventIdsThrough(sqlAgentId, expectedHeadIndex, candidates),
+                    inferSource = inferSource,
+                )
+            } catch (_: DuplicateSourceEventException) {
+                null
+            }
+        }
+        val actualSources = buildMap {
+            for (row in candidateRows) {
+                row.sourceEventId?.let { put(row.partIndex, it) }
+            }
+        }
+        val groupMatches = expectedPersisted != null &&
+            expectedSources != null &&
+            candidateRows.size == expectedPersisted.size &&
+            actualSources == expectedSources &&
+            expectedPersisted.indices.all { partIndex ->
+                val row = candidateRows[partIndex]
+                val expectedCommit = expectedPersisted[partIndex]
+                if (row.partIndex != partIndex || row.wireType != expectedCommit.commitType.wireName) {
+                    false
+                } else {
+                    val actualCommit = expectedCommit.commitType.decodePayloadJson(row.payloadJson, OpenAiJsonCodec)
+                    if (expectedCommit is Snapshot.PendingTools && actualCommit is Snapshot.PendingTools) {
+                        pendingSnapshotMatchesStoredInTx(sqlAgentId, candidateIndex, partIndex, expectedCommit, actualCommit)
+                    } else {
+                        actualCommit == normalizePgCommitForComparison(expectedCommit)
+                    }
+                }
+            }
+        if (groupMatches) {
+            if (acpChange == null) return ExecutionWriteResult.Written(candidateIndex)
+            val candidateHead = HistoryPosition(candidateIndex, candidateRows.last().partIndex)
+            if (actual.head == candidateHead || actual.frontier.mainTrackIndex == mainTrackIndexAtInTx(sqlAgentId, candidateIndex)) {
+                val currentK = readAcpCursorInTx(agentId, checkNotNull(schema), forUpdate = true)
+                return if (currentK == acpChange.replacement) {
+                    ExecutionWriteResult.Written(candidateIndex)
+                } else {
+                    ExecutionWriteResult.Unknown
+                }
+            }
+            return if (write.sourceEventIds.isNotEmpty()) {
+                ExecutionWriteResult.Written(candidateIndex)
+            } else {
+                ExecutionWriteResult.Unknown
+            }
+        }
+        if (write.sourceEventIds.isNotEmpty() &&
+            queryCommittedSourceEventIds(sqlAgentId, write.sourceEventIds.values.toSet()).isNotEmpty()
+        ) {
+            return ExecutionWriteResult.Unknown
+        }
+        return ExecutionWriteResult.NotWritten
+    }
+
+    public override suspend fun sealTurnIfAt(
+        expected: ExecutionBoundary,
+        target: TurnStatus,
+    ): Boolean {
+        require(target != TurnStatus.Open) { "sealTurnIfAt target must be Parked or Interrupted." }
+        return writeTimeline(lockParentAscending = false, lockRecipient = false) { locked ->
+            val actual = readExecutionBoundaryInTx(agentId, locked = locked)
+            if (actual != expected || readLockedCancellingHandoffPending(agentId)) {
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = false,
+                    publishHead = false,
+                    projectionWrite = false,
+                )
+            }
+            val legalTransition = when (expected.status) {
+                TurnStatus.Open -> true
+                TurnStatus.Interrupted -> target == TurnStatus.Parked
+                TurnStatus.Parked -> false
+            }
+            if (!legalTransition) {
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = false,
+                    publishHead = false,
+                    projectionWrite = false,
+                )
+            }
+            val settlement = settleCurrentTurnInTx(
+                locked = locked,
+                turnClock = expected.frontier.turnClock,
+                currentHandoffPending = false,
+                handoffDecision = PreSealHandoffDecision.SealWithoutHandoff,
+                targetStatus = target,
+                acpCursorSchema = acpCursorSchema,
+            )
+            WriteOutcome(
+                head = settlement.updatedHead,
+                result = settlement.stopped,
+                catalogChanged = settlement.withdrawnAcpNativeAsks && locked.isRoot,
+                changedTypes = if (settlement.withdrawnAcpNativeAsks) setOf(CommitType.SnapshotAskUser) else null,
+                publishHead = settlement.updatedHead != null,
+                projectionWrite = settlement.withdrawnAcpNativeAsks,
+            )
+        }
+    }
+
     private fun mainTrackIndex(): MainTrackCommitIndex =
         AgentCommitsTable.select(MaxCommitIndexExpr)
             .where { (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitType notInList NonMainTrackWireTypes) }
@@ -1137,17 +2544,30 @@ public class PostgresAgentStorage private constructor(
                 expectedTurnClock, null, MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
             )
         }
+        val committedTurn = readLockedCommittedPgTurn(locked)
+        if (!committedTurn.allowsBeginTurn) {
+            throw TurnRecoveryPendingException(
+                "Agent $agentId has an unsettled cancelling handoff obligation for turn ${locked.turnClock.value}.",
+            )
+        }
 
         if (locked.turnClock.value == Long.MAX_VALUE) {
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId turn_clock is exhausted.")
         }
         verifyLease?.invoke()
-        // Settle the prior open turn (including Level 3 C-diff ask withdrawal) before Level 4 resetCompletion.
-        val settlement = settleCurrentTurnInTx(locked, locked.turnClock)
+        // Settle the prior non-parked turn (including Level 3 K-empty ask withdrawal) before Level 4 resetCompletion.
+        val settlement = settleCurrentTurnInTx(
+            locked = locked,
+            turnClock = locked.turnClock,
+            currentHandoffPending = false,
+            handoffDecision = PreSealHandoffDecision.SealWithoutHandoff,
+            targetStatus = TurnStatus.Parked,
+            acpCursorSchema = acpCursorSchema,
+        )
         PostgresEventLedger(this).resetCompletion(agentId)
         val nextTurn = locked.turnClock.value + 1L
         jdbc.prepareStatement(
-            "UPDATE agents SET turn_clock = ?, turn_open = TRUE WHERE agent_id = ?",
+            "UPDATE agents SET turn_clock = ?, turn_status = '${TurnStatus.Open.wireName}' WHERE agent_id = ? AND NOT cancelling_handoff_pending",
         ).use { stmt ->
             stmt.setLong(1, nextTurn)
             stmt.setInt(2, sqlAgentId)
@@ -1160,83 +2580,34 @@ public class PostgresAgentStorage private constructor(
             result = result,
             catalogChanged = settlement.withdrawnAcpNativeAsks && locked.isRoot,
             changedTypes = if (settlement.withdrawnAcpNativeAsks) setOf(CommitType.SnapshotAskUser) else null,
+            projectionWrite = true,
         )
     }
 
     public override suspend fun stopTurn(turnClock: TurnClock): Boolean = writeTimeline { locked ->
-        val settlement = settleCurrentTurnInTx(locked, turnClock)
+        val committedTurn = readLockedCommittedPgTurn(locked)
+        val decision = evaluatePreSealHandoffDecisionInTx(
+            locked = locked,
+            turnClock = turnClock,
+            currentHandoffPending = committedTurn.cancellingHandoffPending,
+            isCancelling = false,
+            workBoundary = null,
+        )
+        val settlement = settleCurrentTurnInTx(
+            locked = locked,
+            turnClock = turnClock,
+            currentHandoffPending = committedTurn.cancellingHandoffPending,
+            handoffDecision = decision,
+            targetStatus = TurnStatus.Parked,
+            acpCursorSchema = acpCursorSchema,
+        )
         WriteOutcome(
             head = settlement.updatedHead,
             result = settlement.stopped,
             catalogChanged = settlement.withdrawnAcpNativeAsks && locked.isRoot,
             changedTypes = if (settlement.withdrawnAcpNativeAsks) setOf(CommitType.SnapshotAskUser) else null,
+            projectionWrite = settlement.withdrawnAcpNativeAsks,
         )
-    }
-
-    public override suspend fun readBackAcpDispatch(
-        before: MainTrackFrontier,
-        expectedCursor: Continuation.Acp,
-        verifyLease: () -> Unit,
-    ): AcpDispatchReadback {
-        require(before.mainTrackIndex >= 0L) { "Main track index ${before.mainTrackIndex} must be non-negative." }
-        return writeTimeline(lockRecipient = false) { locked ->
-            checkRevertClock(before.revertClock, locked.revertClock)
-            val now = MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex())
-            val stopped = locked.turnClock == before.turnClock && before.turnClock.value > 0L && !locked.turnOpen
-            if (locked.turnClock != before.turnClock || !locked.turnOpen) {
-                throw MainTrackFrontierMismatchException(
-                    before.turnClock,
-                    before.mainTrackIndex,
-                    now,
-                    stopped = stopped,
-                )
-            }
-            verifyLease()
-            val readback = if (
-                now.mainTrackIndex <= before.mainTrackIndex ||
-                expectedCursor.waitingForAskIds != emptySet<AskId>() ||
-                expectedCursor.lastDispatchedCommitIndex == null
-            ) {
-                AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, emptyList())
-            } else {
-                val rows = AgentCommitsTable.select(
-                    AgentCommitsTable.commitIndex,
-                    AgentCommitsTable.partIndex,
-                    AgentCommitsTable.commitType,
-                    AgentCommitsTable.payload,
-                    AgentCommitsTable.createdAt,
-                ).where {
-                    (AgentCommitsTable.agentId eq sqlAgentId) and
-                        (AgentCommitsTable.commitIndex greater before.mainTrackIndex) and
-                        (AgentCommitsTable.commitIndex lessEq now.mainTrackIndex) and
-                        (AgentCommitsTable.commitType notInList NonMainTrackWireTypes)
-                }.orderBy(
-                    AgentCommitsTable.commitIndex to SortOrder.ASC,
-                    AgentCommitsTable.partIndex to SortOrder.ASC,
-                ).limit(2).toList()
-                val parts = try {
-                    rows.map { row ->
-                        val type = CommitType.fromWireName(row[AgentCommitsTable.commitType])
-                        IndexedAgentCommit(
-                            commitIndex = row[AgentCommitsTable.commitIndex],
-                            partIndex = row[AgentCommitsTable.partIndex],
-                            commit = type.decodePayloadJson(row[AgentCommitsTable.payload], OpenAiJsonCodec),
-                            createdAt = row[AgentCommitsTable.createdAt],
-                        )
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    return@writeTimeline WriteOutcome(
-                        head = null,
-                        result = AcpDispatchReadback.Unknown,
-                        publishHead = false,
-                    )
-                }
-                AcpDispatchReadback.fromLockedParts(before, now, expectedCursor, parts)
-            }
-            WriteOutcome(head = null, result = readback, publishHead = false)
-        }
     }
 
     public override suspend fun commitInitial(
@@ -1296,24 +2667,22 @@ public class PostgresAgentStorage private constructor(
                     }
                 })
             }
-            val effectiveBatch = if (batch.mayAffectAcpNativeAsks()) {
-                val effect = classifyAcpNativeAskBatchEffect(activeAcpContinuationInTx(sqlAgentId)?.cursor, batch)
-                if (effect == AcpNativeAskBatchEffect.None) batch
-                else applyAcpNativeAskBatchEffect(batch, effect, latestAskUserEntries(sqlAgentId))
-            } else {
-                batch
-            }
+            val legacyAcp = resolveLegacyPgAcpBatchInTx(agentId, batch, acpCursorSchema)
             val index = nextIndex(currentHead)
-            appendBatch(
+            val outcome = appendBatch(
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
-                commits = effectiveBatch,
+                commits = legacyAcp.commits,
                 timestamp = timestamp,
                 result = index,
                 explicitSourceEventIds = sourceEventIds,
                 publishCompletion = containsCompletion,
             )
+            if (legacyAcp.clearCursor) {
+                acpCursorSchema?.let { deleteAcpCursorUnconditionalInTx(agentId, it) }
+            }
+            outcome
         }
     }
 
@@ -1391,6 +2760,7 @@ public class PostgresAgentStorage private constructor(
         expectedLeaseId: String?,
         sourceEventIds: Map<Int, String>,
         pendingFence: ManualCompactionPendingFence?,
+        acp: AcpCursorChange?,
     ): ManualCompactionCommitResult {
         require(commandId.isNotBlank() && '\u0000' !in commandId) {
             "commandId must be non-blank without NUL."
@@ -1425,13 +2795,14 @@ public class PostgresAgentStorage private constructor(
             null -> Unit
         }
         validateReplayThroughAndPendingFence(mainTrackIndex, replayThrough, pendingFence?.expected)
+        val schema = if (acp != null) requireBoundAcpCursorSchema(acpCursorSchema) else null
         val containsCompletion = commits.hasEffectiveCompletion()
         val settlingSwitch = pendingFence is ManualCompactionPendingFence.Settle &&
             pendingFence.expected.isNotEmpty() &&
             commits.any { it is KodexAgentSettings }
         return writeTimeline(
             lockParentAscending = containsCompletion,
-            lockRecipient = settlingSwitch || commits.any { it is Snapshot.PendingTools },
+            lockRecipient = settlingSwitch || commits.any { it is Snapshot.PendingTools } || acp != null,
         ) { locked ->
             val existing = readManualCompactionReceiptInTx(sqlAgentId, commandId, forUpdate = true)
             if (existing != null) {
@@ -1457,7 +2828,24 @@ public class PostgresAgentStorage private constructor(
                 commits = commits,
             )
             val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
-            if (commits.isEmpty()) {
+            val actualBoundary = if (acp != null) readExecutionBoundaryInTx(agentId, locked = locked) else null
+            val effectiveCommits = if (acp != null && acp.questions != AcpNativeAskBatchEffect.None) {
+                applyAcpNativeAskBatchEffect(commits, acp.questions, latestAskUserEntries(sqlAgentId))
+            } else {
+                commits
+            }
+            if (effectiveCommits.isEmpty()) {
+                if (acp != null) {
+                    val boundary = checkNotNull(actualBoundary)
+                    applyAcpCursorChangeInTx(
+                        agentId = agentId,
+                        change = acp,
+                        maxHead = boundary.head ?: HistoryPosition(0L, 0),
+                        expected = boundary,
+                        actualFrontier = boundary.frontier,
+                        schema = checkNotNull(schema),
+                    )
+                }
                 val unchanged = outcome as ManualCompactionWriteOutcome.Unchanged
                 val receipt = ManualCompactionReceipt(
                     agentId = agentId,
@@ -1476,24 +2864,45 @@ public class PostgresAgentStorage private constructor(
                     publishHead = false,
                 )
             }
-            val effectiveBatch = if (commits.mayAffectAcpNativeAsks()) {
-                val effect = classifyAcpNativeAskBatchEffect(activeAcpContinuationInTx(sqlAgentId)?.cursor, commits)
-                if (effect == AcpNativeAskBatchEffect.None) commits
-                else applyAcpNativeAskBatchEffect(commits, effect, latestAskUserEntries(sqlAgentId))
-            } else {
-                commits
-            }
             val index = nextIndex(currentHead)
-            val writeOutcome = appendBatch(
-                sqlAgentId = sqlAgentId,
-                locked = locked,
-                commitIndex = index,
-                commits = effectiveBatch,
-                timestamp = normalizedTimestamp,
-                result = index,
-                explicitSourceEventIds = sourceEventIds,
-                publishCompletion = containsCompletion,
-            )
+            val writeOutcome = if (acp != null) {
+                val boundary = checkNotNull(actualBoundary)
+                val persistedPreview = validateCommitBatch(effectiveCommits) { boundary.pending.items }
+                applyAcpCursorChangeInTx(
+                    agentId = agentId,
+                    change = acp,
+                    maxHead = HistoryPosition(index, persistedPreview.lastIndex),
+                    expected = boundary,
+                    actualFrontier = boundary.frontier,
+                    schema = checkNotNull(schema),
+                )
+                appendBatch(
+                    sqlAgentId = sqlAgentId,
+                    locked = locked,
+                    commitIndex = index,
+                    commits = effectiveCommits,
+                    timestamp = normalizedTimestamp,
+                    result = index,
+                    explicitSourceEventIds = sourceEventIds,
+                    publishCompletion = containsCompletion,
+                )
+            } else {
+                val legacyAcp = resolveLegacyPgAcpBatchInTx(agentId, effectiveCommits, acpCursorSchema)
+                val outcome = appendBatch(
+                    sqlAgentId = sqlAgentId,
+                    locked = locked,
+                    commitIndex = index,
+                    commits = legacyAcp.commits,
+                    timestamp = normalizedTimestamp,
+                    result = index,
+                    explicitSourceEventIds = sourceEventIds,
+                    publishCompletion = containsCompletion,
+                )
+                if (legacyAcp.clearCursor) {
+                    acpCursorSchema?.let { deleteAcpCursorUnconditionalInTx(agentId, it) }
+                }
+                outcome
+            }
             val receiptOutcome = when (outcome) {
                 ManualCompactionWriteOutcome.Compacted -> ManualCompactionOutcome.Compacted(index)
                 is ManualCompactionWriteOutcome.Unchanged -> ManualCompactionOutcome.Unchanged(outcome.reason)
@@ -1515,6 +2924,7 @@ public class PostgresAgentStorage private constructor(
                 catalogChanged = writeOutcome.catalogChanged,
                 changedTypes = writeOutcome.changedTypes,
                 publishHead = writeOutcome.publishHead,
+                projectionWrite = writeOutcome.projectionWrite,
             )
         }
     }
@@ -1526,6 +2936,7 @@ public class PostgresAgentStorage private constructor(
         batch: FailureBatchInput,
         timestamp: Instant,
         expectedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): FailureBatchReceipt {
         val completion = batch.commits.selectEffectiveCompletion()
         val containsCompletion = completion != null
@@ -1536,6 +2947,9 @@ public class PostgresAgentStorage private constructor(
             lockRecipient = batch.commits.any { it is Snapshot.PendingTools && (it.items.isNotEmpty() || !stopping) },
         ) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
+            verifyLease?.invoke()
+            val clearsCancellingHandoff = turnClock.value > 0L &&
+                batch.primarySourceEventId == turnFailureReceiptSourceEventId(revertClock, turnClock)
             val actualMainTrackIndex = mainTrackIndex()
             val checkedSourceIds = batch.sourceEventIds.values.toSet()
             val committedSourceIds = queryCommittedSourceEventIds(sqlAgentId, checkedSourceIds)
@@ -1557,13 +2971,18 @@ public class PostgresAgentStorage private constructor(
                     if (decoded !is Completed.Failure) {
                         throw DuplicateSourceEventException(plan.primarySourceEventId)
                     }
+                    if (clearsCancellingHandoff) {
+                        clearCancellingHandoffPendingForTurnInTx(locked, turnClock)
+                    }
                     WriteOutcome(
                         head = null,
                         result = FailureBatchReceipt.AlreadyCommitted(
                             commitIndex = existing.index,
                             ackableSourceEventIds = plan.ackableSourceEventIds,
+                            cancellingHandoffCleared = clearsCancellingHandoff,
                         ),
                         publishHead = false,
+                        projectionWrite = false,
                     )
                 }
                 is FailureBatchPlan.Write -> {
@@ -1574,19 +2993,13 @@ public class PostgresAgentStorage private constructor(
                             MainTrackFrontier(locked.revertClock, locked.turnClock, actualMainTrackIndex),
                         )
                     }
-                    val effectiveBatch = if (plan.commits.mayAffectAcpNativeAsks()) {
-                        val effect = classifyAcpNativeAskBatchEffect(activeAcpContinuationInTx(sqlAgentId)?.cursor, plan.commits)
-                        if (effect == AcpNativeAskBatchEffect.None) plan.commits
-                        else applyAcpNativeAskBatchEffect(plan.commits, effect, latestAskUserEntries(sqlAgentId))
-                    } else {
-                        plan.commits
-                    }
+                    val legacyAcp = resolveLegacyPgAcpBatchInTx(agentId, plan.commits, acpCursorSchema)
                     val index = nextIndex(tailUnsafe(sqlAgentId))
-                    appendBatchWithResult<FailureBatchReceipt>(
+                    val outcome = appendBatchWithResult<FailureBatchReceipt>(
                         sqlAgentId = sqlAgentId,
                         locked = locked,
                         commitIndex = index,
-                        commits = effectiveBatch,
+                        commits = legacyAcp.commits,
                         timestamp = timestamp,
                         explicitSourceEventIds = plan.sourceEventIds,
                         publishCompletion = containsCompletion,
@@ -1597,9 +3010,112 @@ public class PostgresAgentStorage private constructor(
                             commitIndex = index,
                             commits = storedCommits,
                             ackableSourceEventIds = plan.ackableSourceEventIds,
+                            cancellingHandoffCleared = clearsCancellingHandoff,
                         )
                     }
+                    if (legacyAcp.clearCursor) {
+                        acpCursorSchema?.let { deleteAcpCursorUnconditionalInTx(agentId, it) }
+                    }
+                    if (clearsCancellingHandoff) {
+                        clearCancellingHandoffPendingForTurnInTx(locked, turnClock)
+                    }
+                    outcome
                 }
+            }
+        }
+    }
+
+    public override suspend fun settleCancellingHandoffByEvidence(
+        turnClock: TurnClock,
+        verifyLease: () -> Unit,
+        successLowerBoundFor: (RevertClock) -> MainTrackCommitIndex?,
+    ): CancellingHandoffSettlementReceipt.NonWrite {
+        require(turnClock.value > 0L) {
+            "settleCancellingHandoffByEvidence requires a positive turnClock, got ${turnClock.value}."
+        }
+        return writeTimeline(
+            lockParentAscending = false,
+            lockRecipient = false,
+            captureDurableProjection = false,
+        ) { locked ->
+            val committedTurn = readLockedCommittedPgTurn(locked)
+            if (locked.turnClock != turnClock) {
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = CancellingHandoffSettlementReceipt.Unconfirmed(
+                        actualRevertClock = locked.revertClock,
+                        actualTurnClock = locked.turnClock,
+                        cancellingHandoffPending = committedTurn.cancellingHandoffPending,
+                    ),
+                    publishHead = false,
+                    projectionWrite = false,
+                )
+            }
+            verifyLease()
+            val receiptCommitIndex = findMatchingFailureReceiptCommitIndexInTx(locked, turnClock)
+            if (receiptCommitIndex != null) {
+                clearCancellingHandoffPendingForTurnInTx(locked, turnClock)
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = CancellingHandoffSettlementReceipt.AlreadySettled(
+                        revertClock = locked.revertClock,
+                        turnClock = turnClock,
+                        commitIndex = receiptCommitIndex,
+                    ),
+                    publishHead = false,
+                    projectionWrite = false,
+                )
+            }
+            val lowerBound = successLowerBoundFor(locked.revertClock)
+            if (lowerBound != null && lowerBound >= 0L) {
+                val successCommitIndex = findLatestCompletedSuccessCommitIndexInTx(locked)
+                if (successCommitIndex != null && successCommitIndex > lowerBound) {
+                    clearCancellingHandoffPendingForTurnInTx(locked, turnClock)
+                    return@writeTimeline WriteOutcome(
+                        head = null,
+                        result = CancellingHandoffSettlementReceipt.SuccessWon(
+                            revertClock = locked.revertClock,
+                            turnClock = turnClock,
+                            successCommitIndex = successCommitIndex,
+                        ),
+                        publishHead = false,
+                        projectionWrite = false,
+                    )
+                }
+            }
+            WriteOutcome(
+                head = null,
+                result = CancellingHandoffSettlementReceipt.Unconfirmed(
+                    actualRevertClock = locked.revertClock,
+                    actualTurnClock = locked.turnClock,
+                    cancellingHandoffPending = committedTurn.cancellingHandoffPending,
+                ),
+                publishHead = false,
+                projectionWrite = false,
+            )
+        }
+    }
+
+    public override suspend fun currentTurnHandoffStatus(): TurnHandoffStatus = reads.read {
+        (connection.connection as Connection).prepareStatement(
+            "SELECT revert_clock, turn_clock, turn_status, cancelling_handoff_pending FROM agents WHERE agent_id = ?",
+        ).use { stmt ->
+            stmt.setInt(1, sqlAgentId)
+            stmt.executeQuery().use { rs ->
+                check(rs.next()) { "Missing Agent $agentId when reading turn handoff status." }
+                val revertClock = rs.getLong(1)
+                check(!rs.wasNull()) { "agents.revert_clock returned NULL for $agentId." }
+                val turnClock = rs.getLong(2)
+                check(!rs.wasNull()) { "agents.turn_clock returned NULL for $agentId." }
+                val turnStatus = parsePostgresTurnStatus(rs.getString(3), TurnClock(turnClock), agentId)
+                val cancellingHandoffPending = rs.getBoolean(4)
+                check(!rs.wasNull()) { "agents.cancelling_handoff_pending returned NULL for $agentId." }
+                TurnHandoffStatus(
+                    revertClock = RevertClock(revertClock),
+                    turnClock = TurnClock(turnClock),
+                    turnOpen = turnStatus != TurnStatus.Parked,
+                    cancellingHandoffPending = cancellingHandoffPending,
+                )
             }
         }
     }
@@ -1611,38 +3127,49 @@ public class PostgresAgentStorage private constructor(
         pending: PendingSpawnTerminal,
         dispatchTicket: String,
         timestamp: Instant,
-    ): BoundPendingSpawnTerminal = writeTimeline { locked ->
-        checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
-        val previous = latestPending()
-        val position = previous.indexOf(pending)
-        if (position < 0 || (pending.dispatchTicket != null && pending.dispatchTicket != dispatchTicket)) {
-            throw PendingRecordMismatchException()
-        }
-        val existing = previous[position] as PendingSpawnTerminal
-        if (existing.terminalId != null && existing.dispatchTicket != null) {
-            return@writeTimeline WriteOutcome(
-                head = null,
-                result = BoundPendingSpawnTerminal(
-                    updatedPending = existing,
-                    terminalId = checkNotNull(existing.terminalId),
-                    dispatchTicket = checkNotNull(existing.dispatchTicket),
-                    commitIndex = null,
-                ),
+    ): BoundPendingSpawnTerminal {
+        require(dispatchTicket.isNotBlank()) { "PendingSpawnTerminal dispatchTicket must not be blank." }
+        return writeTimeline { locked ->
+            checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
+            val previous = latestPending()
+            val position = previous.indexOf(pending)
+            if (position < 0 || (pending.dispatchTicket != null && pending.dispatchTicket != dispatchTicket)) {
+                throw PendingRecordMismatchException()
+            }
+            val existing = previous[position] as PendingSpawnTerminal
+            val existingRef = existing.terminalId
+            if (existingRef != null) {
+                val existingTicket = checkNotNull(existing.dispatchTicket)
+                val existingStartedAt = existing.startedAt
+                check(existingStartedAt != null && existingStartedAt.isValidTerminalBindingInstant()) {
+                    "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${existing.callId} terminal=${existingRef.value}."
+                }
+                return@writeTimeline WriteOutcome(
+                    head = null,
+                    result = BoundPendingSpawnTerminal(
+                        updatedPending = existing,
+                        terminalId = existingRef,
+                        dispatchTicket = existingTicket,
+                        commitIndex = null,
+                    ),
+                    publishHead = false,
+                )
+            }
+            val ref = allocateTerminalRef(PostgresAgentTransactions, database.schema, creator = agentId)
+            val boundAt = pgClockTimestamp()
+            val bound = existing.copy(terminalId = ref, dispatchTicket = dispatchTicket, startedAt = boundAt)
+            val updated = previous.toMutableList().apply { this[position] = bound }
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = listOf(Snapshot.PendingTools(updated)),
+                timestamp = boundAt,
+                result = BoundPendingSpawnTerminal(bound, ref, dispatchTicket, index),
+                knownPreviousPending = previous,
             )
         }
-        val ref = allocateTerminalRef(PostgresAgentTransactions, database.schema, creator = agentId)
-        val bound = existing.copy(terminalId = ref, dispatchTicket = dispatchTicket)
-        val updated = previous.toMutableList().apply { this[position] = bound }
-        val index = nextIndex(tailUnsafe(sqlAgentId))
-        val outcome = appendBatch(
-            sqlAgentId = sqlAgentId,
-            locked = locked,
-            commitIndex = index,
-            commits = listOf(Snapshot.PendingTools(updated)),
-            timestamp = timestamp,
-            result = BoundPendingSpawnTerminal(bound, ref, dispatchTicket, index),
-        )
-        outcome
     }
 
     public override suspend fun replacePendingWithTerminalAwaitIfAt(
@@ -1656,19 +3183,33 @@ public class PostgresAgentStorage private constructor(
     ): TerminalAwaitTransition {
         require(timeoutSeconds > 0L) { "timeoutSeconds must be positive: $timeoutSeconds" }
         val ref = requireNotNull(oldPending.terminalId) { "PendingSpawnTerminal must be bound to a terminalId before awaiting." }
+        val boundStartedAt = requireNotNull(oldPending.startedAt) {
+            "PendingSpawnTerminal must carry persisted startedAt before awaiting."
+        }
+        require(boundStartedAt.isValidTerminalBindingInstant()) {
+            "PendingSpawnTerminal has invalid startedAt for call=${oldPending.callId} terminal=${ref.value}."
+        }
+        require(startedAt == boundStartedAt) {
+            "Await transition must preserve persisted startedAt=$boundStartedAt, got $startedAt."
+        }
         return writeTimeline(lockRecipient = true) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
             val previous = latestPending()
             val position = previous.indexOf(oldPending)
             if (position < 0) throw PendingRecordMismatchException()
+            val existing = previous[position] as PendingSpawnTerminal
+            val persistedStartedAt = existing.startedAt
+            check(persistedStartedAt != null && persistedStartedAt.isValidTerminalBindingInstant()) {
+                "Persisted bound PendingSpawnTerminal missing valid startedAt for call=${existing.callId} terminal=${ref.value}."
+            }
             val pgNow = pgClockTimestamp()
             val timeoutAt = (pgNow + timeoutSeconds.seconds).normalizeToPostgresMicros()
             val newPending = PendingSpawnTerminalAwait(
-                callId = oldPending.callId,
-                itemId = oldPending.itemId,
-                arguments = oldPending.arguments,
+                callId = existing.callId,
+                itemId = existing.itemId,
+                arguments = existing.arguments,
                 terminalId = ref,
-                startedAt = startedAt.normalizeToPostgresMicros(),
+                startedAt = persistedStartedAt,
                 timeoutAt = timeoutAt,
             )
             val records = previous.toMutableList().apply { this[position] = newPending }
@@ -1678,8 +3219,9 @@ public class PostgresAgentStorage private constructor(
                 locked = locked,
                 commitIndex = index,
                 commits = listOf(Snapshot.PendingTools(records)),
-                timestamp = timestamp,
+                timestamp = pgNow,
                 result = TerminalAwaitTransition(index, newPending),
+                knownPreviousPending = previous,
             )
         }
     }
@@ -1904,7 +3446,7 @@ public class PostgresAgentStorage private constructor(
     ) {
         checkRevertClock(revertClock, locked.revertClock)
         val actualIndex = if (expectedMainTrackIndex != null) mainTrackIndex() else null
-        val stopped = expectedLeaseId != null && locked.turnClock == turnClock && turnClock.value > 0 && !locked.turnOpen
+        val stopped = expectedLeaseId != null && locked.turnClock == turnClock && turnClock.value > 0 && locked.turnStatus != TurnStatus.Open
         if (locked.turnClock != turnClock || expectedMainTrackIndex != actualIndex || stopped) {
             throw MainTrackFrontierMismatchException(
                 turnClock,
@@ -1977,9 +3519,18 @@ public class PostgresAgentStorage private constructor(
         val previous = latestPending()
         val position = previous.indexOf(oldPending.publicPendingRecord())
         if (position < 0) throw PendingRecordMismatchException()
+        validateTerminalPendingReplacement(previous[position], newPending, timestamp, compareTimestampMicros = true)
         val records = previous.toMutableList().apply { this[position] = newPending }
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        appendBatch(sqlAgentId, locked, index, listOf(Snapshot.PendingTools(records)), timestamp, index)
+        appendBatch(
+            sqlAgentId = sqlAgentId,
+            locked = locked,
+            commitIndex = index,
+            commits = listOf(Snapshot.PendingTools(records)),
+            timestamp = timestamp,
+            result = index,
+            knownPreviousPending = previous,
+        )
     }
 
     public override suspend fun settleParkedAwaitStopIfAt(
@@ -1991,7 +3542,10 @@ public class PostgresAgentStorage private constructor(
     ): Long? {
         if (pendingSnapshotIndex <= 0L) return null
         return writeTimeline(lockParentAscending = true, callerAction = AgentAction.Control) { locked ->
-            if (locked.turnOpen) return@writeTimeline WriteOutcome(head = null, result = null)
+            val committedTurn = readLockedCommittedPgTurn(locked)
+            if (!committedTurn.allowsClosedNonHandoffWrite) {
+                return@writeTimeline WriteOutcome(head = null, result = null)
+            }
             try {
                 checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock, expectedLeaseId = null)
             } catch (_: RevertClockMismatchException) {
@@ -2137,41 +3691,19 @@ public class PostgresAgentStorage private constructor(
         (connection.connection as Connection).isPendingSubagentAsk(agentId, event)
     }
 
-    // Both ask operations already have C's exact position. Resolve it under the
-    // same agent lock as the clock checks and the write; E alone is reusable.
-    private inline fun JdbcTransaction.requireOpenAcpDispatchOrigin(
+    private fun JdbcTransaction.requireOpenAcpTurnInTx(
         locked: LockedAgentMetadata,
         fence: AcpNativeAskDispatchFence,
-        onMismatch: (AcpNativeAskCleanupOutcome) -> Nothing,
-    ): IndexedContinuation<Continuation.Acp> {
+    ) {
         checkWriteFrontier(locked, fence.revertClock, fence.turnClock, expectedLeaseId = null)
-        if (locked.turnClock.value <= 0L || !locked.turnOpen) {
+        if (locked.turnClock.value <= 0L || locked.turnStatus != TurnStatus.Open) {
             throw MainTrackFrontierMismatchException(
                 fence.turnClock,
                 expectedMainTrackIndex = null,
                 actual = MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
-                stopped = locked.turnClock.value > 0L && !locked.turnOpen,
+                stopped = locked.turnClock.value > 0L && locked.turnStatus != TurnStatus.Open,
             )
         }
-        val active = activeAcpContinuationInTx(sqlAgentId)
-        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
-            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
-        }
-        // A handover must retain its asks. A legacy null wait set is not a dispatch.
-        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
-            onMismatch(AcpNativeAskCleanupOutcome.HandoverRetained)
-        }
-        if (active.cursor.waitingForAskIds == null) {
-            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
-        }
-        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
-            ?: onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
-        if (origin.commitIndex != fence.cursorCommitIndex || origin.partIndex != fence.cursorPartIndex ||
-            origin.cursor.externalSessionId != fence.externalSessionId || origin.cursor.waitingForAskIds != emptySet<AskId>()
-        ) {
-            onMismatch(AcpNativeAskCleanupOutcome.CursorInvalidated)
-        }
-        return origin
     }
 
     private fun JdbcTransaction.createAskUserInTx(
@@ -2195,14 +3727,28 @@ public class PostgresAgentStorage private constructor(
         }
         val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode, source = source)
         AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) { it[askClock] = entry.askId.value }
-        val outcome = appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
+        val outcome = appendBatch(
+            sqlAgentId = sqlAgentId,
+            locked = locked,
+            commitIndex = nextIndex(tailUnsafe(sqlAgentId)),
+            commits = listOf(AskUserSnapshot(entries + entry)),
+            timestamp = normalizedTimestamp,
+            result = entry,
+            skipAwaitSync = true,
+        )
         enqueueSubagentAskInTx(locked, entry.askId, locked.revertClock, normalizedTimestamp)
         val revertClock = locked.revertClock
         val id = entry.askId
         val withdraw: (suspend (Instant) -> Boolean)? = if (deliveryMode == AskUserDeliveryMode.SynchronousCli) {
             { at -> withdrawSynchronousAsk(id, revertClock, at, callerAction = null) }
         } else null
-        return WriteOutcome(outcome.head, AskUserCreation(entry, true, revertClock, withdraw), outcome.catalogChanged, outcome.changedTypes)
+        return WriteOutcome(
+            head = outcome.head,
+            result = AskUserCreation(entry, true, revertClock, withdraw),
+            catalogChanged = outcome.catalogChanged,
+            changedTypes = outcome.changedTypes,
+            projectionWrite = outcome.projectionWrite,
+        )
     }
 
     public override suspend fun createAskUser(
@@ -2230,38 +3776,46 @@ public class PostgresAgentStorage private constructor(
         require(source.externalSessionId == acpDispatchFence.externalSessionId) {
             "ACP native ask source externalSessionId '${source.externalSessionId}' does not match dispatch fence '${acpDispatchFence.externalSessionId}'."
         }
+        require(deliveryMode == AskUserDeliveryMode.SteerTurn) {
+            "ACP native ask requires SteerTurn delivery mode."
+        }
+        val schema = requireBoundAcpCursorSchema(acpCursorSchema)
         return writeTimeline(lockParentAscending = true) { locked ->
             expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
-            requireOpenAcpDispatchOrigin(locked, acpDispatchFence) {
+            requireOpenAcpTurnInTx(locked, acpDispatchFence)
+            if (readAcpCursorInTx(agentId, schema, forUpdate = true) != null) {
                 throw AcpNativeAskFenceMismatchException(
-                    "ACP dispatch cursor (${acpDispatchFence.cursorCommitIndex}, ${acpDispatchFence.cursorPartIndex}, '${acpDispatchFence.externalSessionId}') is no longer active.",
+                    "ACP native ask requires empty K for session '${acpDispatchFence.externalSessionId}'.",
                 )
             }
             createAskUserInTx(locked, questions, timestamp, deliveryMode, source)
         }
     }
 
-    public override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+    public override suspend fun withdrawPendingAcpNativeAsksIfOwned(
         fence: AcpNativeAskDispatchFence,
         timestamp: Instant,
-    ): AcpNativeAskCleanupOutcome = writeTimeline(lockParentAscending = false) { locked ->
-        val origin = requireOpenAcpDispatchOrigin(locked, fence) { outcome ->
-            return@writeTimeline WriteOutcome(head = null, result = outcome)
+    ): Boolean {
+        val schema = requireBoundAcpCursorSchema(acpCursorSchema)
+        return writeTimeline(lockParentAscending = false) { locked ->
+            requireOpenAcpTurnInTx(locked, fence)
+            if (readAcpCursorInTx(agentId, schema, forUpdate = true) != null) {
+                return@writeTimeline WriteOutcome(head = null, result = false, publishHead = false)
+            }
+            val latestEntries = latestAskUserEntries(sqlAgentId)
+            val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId)
+                ?: return@writeTimeline WriteOutcome(head = null, result = false, publishHead = false)
+            val index = nextIndex(tailUnsafe(sqlAgentId))
+            appendBatch(
+                sqlAgentId = sqlAgentId,
+                locked = locked,
+                commitIndex = index,
+                commits = listOf(AskUserSnapshot(filtered)),
+                timestamp = timestamp,
+                result = true,
+                skipAwaitSync = true,
+            )
         }
-        val baselineIds = latestAskUserEntriesAt(sqlAgentId, origin.commitIndex).mapTo(HashSet()) { it.askId }
-        val latestEntries = latestAskUserEntries(sqlAgentId)
-        val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
-            ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.NoDiff)
-        val index = nextIndex(tailUnsafe(sqlAgentId))
-        appendBatch(
-            sqlAgentId = sqlAgentId,
-            locked = locked,
-            commitIndex = index,
-            commits = listOf(AskUserSnapshot(filtered)),
-            timestamp = timestamp,
-            result = AcpNativeAskCleanupOutcome.Withdrawn,
-            skipAwaitSync = true,
-        )
     }
 
     /**
@@ -2297,6 +3851,7 @@ public class PostgresAgentStorage private constructor(
             commits = listOf(AskUserSnapshot(entries)),
             timestamp = pgNow,
             result = answered,
+            skipAwaitSync = true,
         )
         if (locked.isRoot) unarchiveAgentIfArchived(locked.agentId)
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, askId).encode()
@@ -2335,7 +3890,15 @@ public class PostgresAgentStorage private constructor(
             return@writeTimeline WriteOutcome(null, false)
         }
         val updated = AskUserSnapshot(entries.toMutableList().apply { removeAt(position) })
-        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(updated), timestamp, true)
+        appendBatch(
+            sqlAgentId = sqlAgentId,
+            locked = locked,
+            commitIndex = nextIndex(tailUnsafe(sqlAgentId)),
+            commits = listOf(updated),
+            timestamp = timestamp,
+            result = true,
+            skipAwaitSync = true,
+        )
     }
 
     public override suspend fun revertTo(
@@ -2450,8 +4013,6 @@ public class PostgresAgentStorage private constructor(
 
             val commits = buildList<AgentCommit> {
                 if (cursor is Continuation && cursor !is Continuation.Invalid) {
-                    add(Continuation.Invalid("revert", (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex?.coerceAtMost(commitIndex)))
-                } else if (cursor is CompactionPoint && cursor.windowState?.acp != null) {
                     add(Continuation.Invalid("revert"))
                 }
                 askSnapshot?.let(::add)
@@ -2484,9 +4045,15 @@ public class PostgresAgentStorage private constructor(
             val appendIndex = if (commits.isEmpty()) null else nextIndex(retainedHead)
 
             // Destructive changes begin only after retained-prefix source validation passes.
-            val deleted = AgentCommitsTable.deleteWhere {
-                (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater commitIndex)
+            val physicalCommitsTable = qualifiedPhysicalAgentCommits(database.schema)
+            val deleted = (connection.connection as Connection).prepareStatement(
+                "DELETE FROM $physicalCommitsTable WHERE agent_id = ? AND commit_index > ?",
+            ).use { stmt ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, commitIndex)
+                stmt.executeUpdate()
             }
+            acpCursorSchema?.let { deleteAcpCursorUnconditionalInTx(agentId, it) }
             AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) {
                 it[AgentsTable.revertClock] = nextClock.value
             }
@@ -2519,7 +4086,7 @@ public class PostgresAgentStorage private constructor(
             }
             if (deleted != 0) {
                 val previousCwd = queryAgentCwd(agentId)
-                recomputeAgentExecution(agentId, locked.isRoot)
+                recomputeAgentExecutionV34InTx(agentId, locked.isRoot)
                 if (queryAgentCwd(agentId) != previousCwd) {
                     hintCatalogAfterCommit(CatalogHintKeys.agentWorkspace(agentId))
                 }
@@ -2563,6 +4130,7 @@ public class PostgresAgentStorage private constructor(
                 changedTypes = if (deleted == 0) appended?.changedTypes else null,
                 // The runtime retires the ACP bridge before publishing the new generation.
                 publishHead = false,
+                projectionWrite = true,
             )
         }
     }
@@ -2714,14 +4282,17 @@ private abstract class AgentReads(
 
     override suspend fun currentTurnStop(): TurnStopSnapshot = read {
         (connection.connection as Connection).prepareStatement(
-            "SELECT turn_clock, turn_open FROM agents WHERE agent_id = ?",
+            "SELECT turn_clock, turn_status FROM agents WHERE agent_id = ?",
         ).use { stmt ->
             stmt.setInt(1, sqlAgentId)
             stmt.executeQuery().use { rs ->
                 check(rs.next())
                 val turn = rs.getLong(1)
-                val open = rs.getBoolean(2)
-                TurnStopSnapshot(TurnClock(turn), TurnClock(if (open) (turn - 1L).coerceAtLeast(0L) else turn))
+                val status = parsePostgresTurnStatus(rs.getString(2), TurnClock(turn), agentId)
+                TurnStopSnapshot(
+                    TurnClock(turn),
+                    TurnClock(if (status == TurnStatus.Open) (turn - 1L).coerceAtLeast(0L) else turn),
+                )
             }
         }
     }
@@ -3061,41 +4632,6 @@ private abstract class AgentReads(
         }
         val decoded = decodeIndexedRows(rows)
         return if (newest) decoded.asReversed() else decoded
-    }
-
-    override suspend fun readDispatchFactPage(
-        through: TimelineHead,
-        kinds: Set<DispatchFactKind>,
-        afterExclusive: HistoryPosition?,
-        throughPartIndex: Int,
-        limit: Int,
-        direction: CommitGroupPageDirection,
-    ): DispatchFactPage {
-        require(throughPartIndex >= 0) { "throughPartIndex must be non-negative: $throughPartIndex." }
-        require(limit >= 0) { "Limit $limit must be non-negative." }
-        val callerContext = currentCoroutineContext()
-        val raw = read(through.revertClock) {
-            callerContext.ensureActive()
-            val last = clampDispatchReadUpperBound(
-                through = through,
-                actualHeadIndex = upperBound(through.headIndex),
-                afterExclusive = afterExclusive,
-                throughPartIndex = throughPartIndex,
-            )
-            if (kinds.isEmpty() || last == null) {
-                return@read RawDispatchFactPage(ArrayDeque(), hasMore = false)
-            }
-            queryDispatchFactPage(
-                jdbc = connection.connection as Connection,
-                sqlAgentId = sqlAgentId,
-                kinds = kinds,
-                afterExclusive = afterExclusive,
-                last = last,
-                limit = limit,
-                direction = direction,
-            )
-        }
-        return decodeDispatchFactPage(raw, inSnapshot = snapshot != null)
     }
 
     private fun latestAskEntrySql(whereClause: String, orderByClause: String): String = """
@@ -4101,26 +5637,44 @@ private fun CommitGroupPageDirection.groupOrder(): SortOrder = when (this) {
 private fun historyDisplayPayloadSql(alias: String): String {
     val payload = "$alias.payload"
     val type = OpenAiJsonCodec.configuration.classDiscriminator
-    val native = CompactionCut.Native.serializer().descriptor.serialName
-    val pruned = CompactionCut.Pruned.serializer().descriptor.serialName
-    val repaired = CompactionCut.Repaired.serializer().descriptor.serialName
-    val summary = CompactionCut.Summary.serializer().descriptor
-    val handoff = CompactionCut.Handoff.serializer().descriptor
-    val text = summary.getElementName(0)
-    val throughCommit = handoff.getElementName(0)
-    val throughPart = handoff.getElementName(1)
+    val window = CompactionPoint.serializer().descriptor.serialName
+    val artifact = CompactionPoint.serializer().descriptor.getElementName(1)
+    val artExpr = "$payload->'$artifact'"
+    val artNative = CompactionPoint.Native.serializer().descriptor.serialName
+    val artSummary = CompactionPoint.Summary.serializer().descriptor
+    val artHandoff = CompactionPoint.Handoff.serializer().descriptor
+    val cutNone = CompactionCut.None.serializer().descriptor.serialName
+    val cutNative = CompactionCut.Native.serializer().descriptor.serialName
+    val cutSummary = CompactionCut.Summary.serializer().descriptor
+    val cutHandoff = CompactionCut.Handoff.serializer().descriptor
+    val artText = artSummary.getElementName(0)
+    val cutText = cutSummary.getElementName(0)
+    val artThroughCommit = artHandoff.getElementName(0)
+    val artThroughPart = artHandoff.getElementName(1)
+    val cutThroughCommit = cutHandoff.getElementName(0)
+    val cutThroughPart = cutHandoff.getElementName(1)
     return """
         CASE WHEN $alias.commit_type <> '${CommitType.CompactionPoint.wireName}' THEN $payload
-          WHEN $payload->>'$type' IN ('$native', '$pruned', '$repaired')
-            THEN jsonb_build_object('$type', $payload->'$type')
-          WHEN $payload->>'$type' = '${summary.serialName}' AND jsonb_typeof($payload->'$text') = 'string'
-            THEN jsonb_build_object('$type', $payload->'$type', '$text', $payload->'$text')
-          WHEN $payload->>'$type' = '${handoff.serialName}'
-            AND jsonb_typeof($payload->'$throughCommit') IN ('number', 'string')
-            AND jsonb_typeof($payload->'$throughPart') IN ('number', 'string')
-            THEN jsonb_build_object('$type', $payload->'$type',
-                                    '$throughCommit', $payload->'$throughCommit',
-                                    '$throughPart', $payload->'$throughPart')
+          WHEN $payload->>'$type' = '$window'
+            AND (jsonb_typeof($artExpr) IS NULL OR jsonb_typeof($artExpr) = 'null')
+            THEN jsonb_build_object('$type', '$cutNone')
+          WHEN $payload->>'$type' = '$window'
+            AND jsonb_typeof($artExpr) = 'object'
+            AND $artExpr->>'$type' = '$artNative'
+            THEN jsonb_build_object('$type', '$cutNative')
+          WHEN $payload->>'$type' = '$window'
+            AND jsonb_typeof($artExpr) = 'object'
+            AND $artExpr->>'$type' = '${artSummary.serialName}'
+            AND jsonb_typeof($artExpr->'$artText') = 'string'
+            THEN jsonb_build_object('$type', '${cutSummary.serialName}', '$cutText', $artExpr->'$artText')
+          WHEN $payload->>'$type' = '$window'
+            AND jsonb_typeof($artExpr) = 'object'
+            AND $artExpr->>'$type' = '${artHandoff.serialName}'
+            AND jsonb_typeof($artExpr->'$artThroughCommit') IN ('number', 'string')
+            AND jsonb_typeof($artExpr->'$artThroughPart') IN ('number', 'string')
+            THEN jsonb_build_object('$type', '${cutHandoff.serialName}',
+                                    '$cutThroughCommit', $artExpr->'$artThroughCommit',
+                                    '$cutThroughPart', $artExpr->'$artThroughPart')
           ELSE '{}'::jsonb END
     """.trimIndent()
 }

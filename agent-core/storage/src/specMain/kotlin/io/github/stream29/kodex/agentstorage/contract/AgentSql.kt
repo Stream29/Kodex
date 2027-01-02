@@ -11,7 +11,7 @@ import kotlinx.serialization.json.JsonElement
 public val AgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNulls = false }
 
 /** Result encoding version, independent of the database schema version. */
-public const val AgentSqlQueryModelVersion: Int = 4
+public const val AgentSqlQueryModelVersion: Int = 5
 public const val AgentSqlInputBytes: Int = 64 * 1024
 public const val AgentSqlResultBytes: Int = 1024 * 1024
 public const val AgentSqlResultRows: Int = 1000
@@ -85,8 +85,11 @@ public data class AgentSqlExample(
 
 /**
  * Discoverable relations and examples for the dedicated read-only role, not the full storage schema.
- * In v18, use `(commit_index, part_index)` as the per-Agent cursor in `agent_commits`.
- * `agents.turn_clock` counts turns; `agents.revert_clock` identifies the current history revision.
+ * In query model v5 (0.24.0), use `(commit_index, part_index)` as the per-Agent cursor in `agent_commits`,
+ * `agents.turn_status` (`'parked'`, `'open'`, `'interrupted'`) with `agents.turn_clock` and `agents.revert_clock`,
+ * R5 durable projection columns on `agents` (`durable_phase`, `durable_version`, `has_pending_ask`,
+ * `root_agent_id`, `head_commit_index`, `child_count`, `activity_at`, `cancelling_handoff_pending`),
+ * and transparent `CompactionPoint.Window` records. Private/internal control tables remain excluded.
  */
 @Serializable
 public data class AgentSqlSchemaResult(

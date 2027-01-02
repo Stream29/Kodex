@@ -8,8 +8,9 @@ import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.Instant
 
-/** Local command waiting to spawn a terminal, optionally pre-bound to a durable `(terminalId, dispatchTicket)` pair. */
+/** The terminal, dispatch ticket and original binding time are committed together before dispatch. */
 @Serializable
 @SerialName("spawn_terminal")
 public data class PendingSpawnTerminal(
@@ -26,10 +27,14 @@ public data class PendingSpawnTerminal(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("dispatch_ticket")
     public val dispatchTicket: String? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("started_at")
+    public val startedAt: Instant? = null,
 ) : PendingToolCall {
     init {
-        require((terminalId == null) == (dispatchTicket == null)) {
-            "PendingSpawnTerminal terminalId and dispatchTicket must be either both null or both present."
+        require((terminalId == null) == (dispatchTicket == null) && (terminalId == null) == (startedAt == null)) {
+            "A terminal binding requires terminalId, dispatchTicket and startedAt together."
         }
         require(dispatchTicket == null || dispatchTicket.isNotBlank()) {
             "PendingSpawnTerminal dispatchTicket must not be blank."

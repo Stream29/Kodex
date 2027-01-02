@@ -1,11 +1,23 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import kotlinx.coroutines.*
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+
+internal class TurnOwnershipLost private constructor(
+    message: String,
+    val lostLeaseId: TurnLeaseId?,
+) : CancellationException(message) {
+    constructor() : this(null)
+    constructor(lostLeaseId: TurnLeaseId?) : this("Turn no longer owns its lease.", lostLeaseId)
+    constructor(lateMs: Long, callMs: Long) : this("Turn no longer owns its lease. (lateMs=$lateMs callMs=$callMs)", null)
+}
+
+internal class TurnStopRequested : CancellationException("Turn is cancelling.")
 
 private class RecoveryProgress(val source: TimeSource) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RecoveryProgress>
