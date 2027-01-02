@@ -3,14 +3,21 @@ package io.github.stream29.kodex.app.adminbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.admin.contract.AdminErrorCode
 import io.github.stream29.kodex.admin.contract.AdminErrorResponse
+import io.github.stream29.kodex.admin.contract.AdminRoutes
 import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
+import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
 import io.github.stream29.kodex.auth.loadPemKeyStore
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.connector
@@ -37,6 +44,9 @@ import io.ktor.server.plugins.forwardedheaders.XForwardedHeaders
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
+import io.ktor.server.response.respond
+import io.ktor.util.AttributeKey
+import io.ktor.util.pipeline.PipelinePhase
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -52,6 +62,9 @@ internal val AdminWireJson: Json = Json {
 }
 
 internal fun Application.configureAdminApplication(deps: AdminBackendDependencies) {
+    // Install outer pre-seal HTTP lifecycle BEFORE StatusPages so the lease stays held across
+    // CallFailed exception mapping and final response flush (P2-4).
+    installAdminPresealAdmissionGate(deps.preseal, deps.isDraining)
     install(DefaultHeaders) {
         header("X-Content-Type-Options", "nosniff")
         header("X-Frame-Options", "DENY")
@@ -106,6 +119,14 @@ internal fun Application.configureAdminApplication(deps: AdminBackendDependencie
                 )
             }
         }
+        exception<AdmissionPresealedException> { call, _ ->
+            if (!call.response.isCommitted) {
+                call.respondNoStore(
+                    HttpStatusCode.UpgradeRequired,
+                    AdminErrorResponse(AdminErrorCode.InternalError, "Upgrade required", call.callId),
+                )
+            }
+        }
         exception<AdminOperationException> { call, cause ->
             call.respondNoStore(
                 cause.httpStatus(),
@@ -148,6 +169,78 @@ internal fun Application.configureAdminApplication(deps: AdminBackendDependencie
         }
     }
     installAdminRoutes(deps)
+}
+
+internal fun isRetainedAdminPresealPath(method: HttpMethod, path: String): Boolean =
+    (method == HttpMethod.Get || method == HttpMethod.Head) &&
+        (path == AdminRoutes.Healthz || path == AdminRoutes.Readyz)
+
+private val AdminPresealLifecyclePhase = PipelinePhase("AdminPresealHttpLifecycle")
+private val AdminPresealRejectedKey = AttributeKey<Unit>("kodex-admin-preseal-rejected")
+
+/**
+ * Installs the Admin entry-owner pre-seal gate in two coordinated phases:
+ * 1. Outermost [AdminPresealLifecyclePhase] (strictly before Ktor `StatusPages`/`BeforeSetup`)
+ *    acquires and holds [PresealInFlightKind.HttpBusiness] across the entire request lifecycle,
+ *    including exception mapping and response completion.
+ * 2. [ApplicationCallPipeline.Plugins] (after `CallId`, before body parsing/routing) emits the
+ *    exact R4 HTTP 426 `no-store` envelope for rejected requests (or 503 during drain) with the
+ *    canonical `X-Request-Id`.
+ */
+internal fun Application.installAdminPresealAdmissionGate(
+    preseal: AdmissionPresealController,
+    isDraining: () -> Boolean,
+) {
+    val firstPhase = items.firstOrNull() ?: ApplicationCallPipeline.Setup
+    insertPhaseBefore(firstPhase, AdminPresealLifecyclePhase)
+    intercept(AdminPresealLifecyclePhase) {
+        val path = call.request.path()
+        val method = call.request.httpMethod
+        if (isRetainedAdminPresealPath(method, path)) {
+            return@intercept proceed()
+        }
+        val lease = preseal.tryEnter(PresealInFlightKind.HttpBusiness)
+        if (lease == null) {
+            call.attributes.put(AdminPresealRejectedKey, Unit)
+            return@intercept proceed()
+        }
+        try {
+            proceed()
+        } finally {
+            lease.close()
+        }
+    }
+    intercept(ApplicationCallPipeline.Plugins) {
+        val path = call.request.path()
+        val method = call.request.httpMethod
+        if (isRetainedAdminPresealPath(method, path)) {
+            return@intercept proceed()
+        }
+        if (call.attributes.getOrNull(AdminPresealRejectedKey) != null) {
+            if (call.response.headers[HttpHeaders.CacheControl] == null) {
+                call.response.headers.append(HttpHeaders.CacheControl, "no-store", safeOnly = false)
+            }
+            if (method == HttpMethod.Head) {
+                call.respond(HttpStatusCode.UpgradeRequired)
+            } else {
+                call.respondNoStore(
+                    HttpStatusCode.UpgradeRequired,
+                    AdminErrorResponse(AdminErrorCode.InternalError, "Upgrade required", call.callId),
+                )
+            }
+            finish()
+            return@intercept
+        }
+        if (isDraining()) {
+            call.respondNoStore(
+                HttpStatusCode.ServiceUnavailable,
+                AdminErrorResponse(AdminErrorCode.InternalError, "Admin backend is draining.", call.callId),
+            )
+            finish()
+            return@intercept
+        }
+        proceed()
+    }
 }
 
 internal fun createAdminEngine(

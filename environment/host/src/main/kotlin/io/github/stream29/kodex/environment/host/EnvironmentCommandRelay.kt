@@ -15,6 +15,8 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -227,6 +229,16 @@ public sealed interface CommandClaim {
     public data object LostOwner : CommandClaim
 }
 
+/** Authoritative outcome of writing a terminal reply for one relayed command key (`P2-3`). */
+public enum class CommandFinishResult {
+    /** Owner matched and reply was written/published from `claimed`/`running`. */
+    Written,
+    /** Key already carried a definite JSON terminal reply. */
+    AlreadySettled,
+    /** Owner mismatch, missing/expired key, or unexpected state: settlement not confirmed. */
+    Unconfirmed,
+}
+
 /** A single-use claim per attempt. Enqueue, admission and reply must fence on the exact lease. */
 public interface CommandRoute {
     public val stream: String
@@ -241,7 +253,7 @@ public interface CommandRoute {
     public suspend fun admit(key: String): Boolean
     /** Identifies an ACP preparation entry whose payload and admission belong to the ACP relay. */
     public fun isAcpPreparationKey(key: String): Boolean = false
-    public suspend fun finish(key: String, reply: String)
+    public suspend fun finish(key: String, reply: String): CommandFinishResult
 }
 
 internal val EnvironmentChannel.recheck: Long get() = minOf(1_000L, (config.deadTimeoutMillis / 3).coerceAtLeast(1L))
@@ -311,27 +323,62 @@ internal fun disconnectFlushTimeout(recheck: Long): Long = minOf(SessionCleanupT
 
 internal suspend fun EnvironmentChannel.flushRelayedCallFailures(
     live: LiveAgentSession, replies: List<Pair<String, RemoteCallState>>,
-) = coroutineScope {
+): Boolean {
     val route = commands.route(live.environmentId, live.owner(replicaId), config.deadTimeoutMillis)
-    flushRelayFailures(replies, route::finish) { key, failure ->
+    val allConfirmed = flushRelayFailuresChecked(replies, route::finish) { key, failure ->
         relayLogger.warn(diagnostics.forLog(failure)) { "Failed to flush disconnect for $key." }
     }
+    if (!allConfirmed) {
+        onEnvironmentUnsettled("environment_detach_unconfirmed_flush_relayed_call_failures")
+    }
+    return allConfirmed
 }
 
 internal suspend fun flushRelayFailures(
     replies: List<Pair<String, RemoteCallState>>, finish: suspend (String, String) -> Unit,
     report: (String, Exception) -> Unit,
-) = coroutineScope {
-    for ((key, state) in replies) launch {
-        disconnectFlushPermits.withPermit {
+): Boolean = flushRelayFailuresChecked(
+    replies = replies,
+    finish = { key, payload ->
+        finish(key, payload)
+        CommandFinishResult.Written
+    },
+    report = report,
+)
+
+internal suspend fun flushRelayFailuresChecked(
+    replies: List<Pair<String, RemoteCallState>>,
+    finish: suspend (String, String) -> CommandFinishResult,
+    report: (String, Exception) -> Unit,
+): Boolean {
+    val hadUnconfirmed = AtomicBoolean(false)
+    val confirmedCount = AtomicInteger(0)
+    coroutineScope {
+        for ((key, state) in replies) launch {
             try {
-                finish(key, Json.encodeToString(state.reply()))
+                disconnectFlushPermits.withPermit {
+                    when (finish(key, Json.encodeToString(state.reply()))) {
+                        CommandFinishResult.Written,
+                        CommandFinishResult.AlreadySettled,
+                        -> confirmedCount.incrementAndGet()
+                        CommandFinishResult.Unconfirmed -> {
+                            hadUnconfirmed.set(true)
+                            relayLogger.warn { "Disconnect relay flush unconfirmed for $key." }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                // Mark unconfirmed BEFORE rethrowing so independent child cancellation is never
+                // mistaken for settled writeback (P2-3).
+                hadUnconfirmed.set(true)
+                throw cancelled
             } catch (failure: Exception) {
-                failure.rethrowRelayCancellation()
+                hadUnconfirmed.set(true)
                 report(key, failure)
             }
         }
     }
+    return !hadUnconfirmed.get() && confirmedCount.get() == replies.size
 }
 
 internal suspend fun CommandEnqueueResult.relayState(

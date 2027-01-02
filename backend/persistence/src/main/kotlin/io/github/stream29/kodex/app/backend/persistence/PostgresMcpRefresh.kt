@@ -53,6 +53,10 @@ internal class RefreshClaim(
 }
 
 public class PostgresMcpRefresh internal constructor(private val settings: PostgresMcpServerStore) : McpRefreshCoordinator {
+    /** Optional observer notified whenever the coordinator transitions or observes an UNKNOWN refresh outcome. */
+    @Volatile
+    public var onUnknownOutcome: ((String) -> Unit)? = null
+
     private sealed interface ReconciledOutcome {
         data class Reuse(val credentials: Initialized) : ReconciledOutcome
         data object LoggedOutOrDeleted : ReconciledOutcome
@@ -282,10 +286,18 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
             }
             current to updated
         }
+        if (persisted != old) {
+            if (transitioned) {
+                withContext(NonCancellable) { settings.signal(channel, "changed") }
+            }
+            return persisted
+        }
+        // Record unknown outcome unconditionally for BOTH the CAS winner and losing waiters
+        // before signaling or throwing so no observer reports zero unknown responsibility (P1-4).
+        onUnknownOutcome?.invoke("mcp_oauth_refresh_lease_expired_unknown")
         if (transitioned) {
             withContext(NonCancellable) { settings.signal(channel, "changed") }
         }
-        if (persisted != old) return persisted
         error("MCP refresh lease expired with unknown outcome; automatic replay is disabled until credentials change or you reauthorize.")
     }
 
@@ -319,7 +331,10 @@ public class PostgresMcpRefresh internal constructor(private val settings: Postg
                 }
                 "COMMITTED" -> error("MCP refresh was marked committed, but persisted credentials did not change.")
                 "FAILED" -> error("MCP refresh failed before token exchange; retry the operation.")
-                "UNKNOWN" -> error("MCP refresh outcome is unknown; automatic replay is disabled until credentials change or you reauthorize.")
+                "UNKNOWN" -> {
+                    onUnknownOutcome?.invoke("mcp_oauth_refresh_coordinator_unknown")
+                    error("MCP refresh outcome is unknown; automatic replay is disabled until credentials change or you reauthorize.")
+                }
                 else -> error("MCP refresh entered unexpected state '${row.status}'.")
             }
         }

@@ -83,6 +83,7 @@ public class SessionTitleGenerationConfig(
     public val generator: SessionTitleGenerator,
     public val resolveTarget: suspend () -> PreparedSessionTitleTarget?,
     public val sanitizeFailure: (Throwable) -> Throwable = { it },
+    public val acquireBackgroundLease: (() -> AutoCloseable?)? = null,
 )
 
 /** Snapshot captured before interactive submit so title generation launches only on first admission. */
@@ -389,26 +390,42 @@ public class SessionOperations(
     internal fun launchPreparedTitle(prepared: PreparedSessionTitle?) {
         val config = titleGeneration ?: return
         if (prepared == null) return
+        val lease = config.acquireBackgroundLease?.let { acquire ->
+            acquire() ?: return
+        }
         val key = prepared.agentId to prepared.revertClock
-        val job = synchronized(inFlightTitles) {
-            if (key in inFlightTitles) return
-            val created = config.backgroundScope.launch(userContextElement(currentUser()), start = CoroutineStart.LAZY) {
-                runPreparedTitle(config, prepared)
-            }
-            inFlightTitles[key] = created
-            created.invokeOnCompletion {
-                synchronized(inFlightTitles) {
-                    if (inFlightTitles[key] === created) {
-                        inFlightTitles.remove(key)
+        val job = try {
+            synchronized(inFlightTitles) {
+                if (key in inFlightTitles) {
+                    lease?.close()
+                    return
+                }
+                val created = config.backgroundScope.launch(userContextElement(currentUser()), start = CoroutineStart.LAZY) {
+                    runPreparedTitle(config, prepared)
+                }
+                inFlightTitles[key] = created
+                created.invokeOnCompletion {
+                    try {
+                        synchronized(inFlightTitles) {
+                            if (inFlightTitles[key] === created) {
+                                inFlightTitles.remove(key)
+                            }
+                        }
+                    } finally {
+                        lease?.close()
                     }
                 }
+                created
             }
-            created
+        } catch (failure: Throwable) {
+            lease?.close()
+            throw failure
         }
         try {
             job.start()
         } catch (failure: Throwable) {
             job.cancel()
+            lease?.close()
             throw failure
         }
     }

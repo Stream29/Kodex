@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.app.backend.persistence.CommandAdmissionRedisRoot
+import io.github.stream29.kodex.app.backend.persistence.validatePresealConfiguration
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
@@ -50,6 +51,16 @@ public data class CloudBackendServerConfig(
     public val workerProbePort: Int = DefaultWorkerProbePort,
     public val turnDrainTimeoutMs: Long = DefaultTurnDrainTimeoutMs,
     public val smtpConfigPath: String? = null,
+    /** Persistent read-only H3/maintenance pre-seal directive file path (API/All only; HU39 L50). */
+    public val presealFilePath: String? = null,
+    /** Writable disk emptyDir path persisting highest pre-seal generation across restarts (API/All only). */
+    public val presealStateFilePath: String? = null,
+    /** Optional local JSON status file path written atomically with pre-seal and in-flight join state (API/All only). */
+    public val presealStatusFilePath: String? = null,
+    /** Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when pre-seal is set). */
+    public val presealImageDigest: String? = null,
+    /** Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization (API/All only). */
+    public val presealBootstrapFilePath: String? = null,
 ) {
     init {
         if (role != CloudBackendRole.All) {
@@ -83,6 +94,25 @@ public data class CloudBackendServerConfig(
                     smtpConfigPath.none { it <= '\u001F' || it == '\u007F' || it in '\u0080'..'\u009F' },
             ) {
                 "--smtp-config / KODEX_SMTP_CONFIG must not be blank or contain control characters."
+            }
+        }
+        if (role.runsApi) {
+            validatePresealConfiguration(
+                directivePath = presealFilePath,
+                statePath = presealStateFilePath,
+                statusPath = presealStatusFilePath,
+                imageDigest = presealImageDigest,
+                bootstrapAnchorPath = presealBootstrapFilePath,
+            )
+        } else {
+            require(
+                presealFilePath == null &&
+                    presealStateFilePath == null &&
+                    presealStatusFilePath == null &&
+                    presealImageDigest == null &&
+                    presealBootstrapFilePath == null,
+            ) {
+                "Pre-seal options apply only to API/All roles, not worker."
             }
         }
         require(sseMaxPerCredential > 0 && sseMaxPerCredential <= sseMaxPerInstance) {

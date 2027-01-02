@@ -76,12 +76,39 @@ public expect fun CoroutineScope.createMcpManager(
 ): McpBackendManager
 
 /**
+ * Optional admission and in-flight join hook for background MCP connects, OAuth token refreshes,
+ * and tool-catalog refreshes (e.g. cloud pre-seal withdrawal and drain verification).
+ */
+public interface McpBackgroundAdmission {
+    /** Returns true when new background MCP connects or refreshes may be dispatched. */
+    public fun isDispatchAllowed(): Boolean = true
+
+    /**
+     * Atomically acquires an in-flight lease before starting an external connect, OAuth token
+     * refresh, or tool-catalog refresh. Returns `null` when background admission is closed.
+     */
+    public fun tryEnterBackground(): AutoCloseable?
+
+    /**
+     * Records an external MCP/OAuth side effect whose remote or persistence outcome could not be
+     * confirmed (blocking clean drain completion).
+     */
+    public fun recordUnknownOutcome(code: String) {}
+}
+
+/**
  * Application-wide [McpService] backed by the MCP client.
  *
  * Complete settings snapshots retain unchanged client owners and replace only configurations
  * whose connection identity changed. Connecting and failed clients remain published.
  */
 public interface ManagedMcpService : McpService, CoroutineScope {
+    /** Withdraws new background MCP connect/refresh admission without retiring existing channels. */
+    public fun preseal() {}
+
+    /** Re-opens background MCP connect/refresh admission after an authorized reversible revoke. */
+    public fun reopenPreseal() {}
+
     /**
      * Seals this service, stops settings reconciliation, retires all active and pending
      * owners in parallel, closes any service-owned shell client after retirements settle,
@@ -114,6 +141,7 @@ public expect fun CoroutineScope.createMcpService(
     httpClientFactory: (() -> HttpClient)? = null,
     shellClientFactory: (() -> HostShellClient)? = null,
     coordinateRefresh: McpRefreshCoordinator? = null,
+    backgroundAdmission: McpBackgroundAdmission? = null,
 ): ManagedMcpService
 
 /** Shared OAuth browser-login preparation and token-refresh implementation for Streamable HTTP servers. */

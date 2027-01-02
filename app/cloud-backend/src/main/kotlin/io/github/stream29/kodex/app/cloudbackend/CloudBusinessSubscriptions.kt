@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentsession.AgentControlOperations
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
+import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
 import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
 import io.github.stream29.kodex.auth.AuthRevocationScope
 import io.github.stream29.kodex.auth.BusinessCredential
@@ -68,6 +70,7 @@ internal class CloudBusinessSubscriptions(
     config: CloudBackendServerConfig,
     private val clock: Clock = Clock.System,
     private val frameBudget: Int = BusinessSseInFlightBytes,
+    private val preseal: AdmissionPresealController? = null,
 ) {
     private val perCredential = config.sseMaxPerCredential
     private val perInstance = config.sseMaxPerInstance
@@ -83,6 +86,7 @@ internal class CloudBusinessSubscriptions(
     private var peakOpen = 0
     private var peakTotal = 0
     private var peakInFlightBytes = 0
+    private var presealed = false
     private var draining = false
     private var stopping = false
     private val drainStarted = CompletableDeferred<Unit>()
@@ -102,6 +106,15 @@ internal class CloudBusinessSubscriptions(
         var expiry: Job? = null
     }
 
+    private fun <T> withPresealGate(block: (externalSealed: Boolean) -> T): T {
+        val controller = preseal
+        return if (controller != null) {
+            controller.withAdmissionGate { externalSealed -> synchronized(lock) { block(externalSealed) } }
+        } else {
+            synchronized(lock) { block(false) }
+        }
+    }
+
     internal inner class Lease(
         private val credential: BusinessCredential,
         val isWriteWait: Boolean = false,
@@ -109,7 +122,54 @@ internal class CloudBusinessSubscriptions(
         val ended = CompletableDeferred<BusinessSubscriptionStopped>()
         val draining: Deferred<Unit> get() = drainStarted
         val isDraining: Boolean get() = drainStarted.isCompleted
+        val presealWaitCancel = CompletableDeferred<Unit>()
+        internal var writeWaitPhase: WriteWaitPhase = WriteWaitPhase.Pending
         private var opened = false
+
+        /**
+         * Gates command-nonce admission BEFORE HTTP 200 keepalive (`Pending -> NonceAdmitted`).
+         * Does NOT promote to [WriteWaitPhase.Executing]; if pre-seal fires before the cold-flow
+         * reader actually enters business execution, [tryBeginWriteWaitExecution] still rejects it.
+         */
+        fun tryBeginWriteWaitNonceAdmission(): WriteWaitAdmission = withPresealGate { externalSealed ->
+            when {
+                ended.isCompleted -> WriteWaitAdmission.Stopped
+                stopping || isDraining -> WriteWaitAdmission.Draining
+                presealed || externalSealed -> WriteWaitAdmission.Presealed
+                writeWaitPhase != WriteWaitPhase.Pending -> WriteWaitAdmission.Stopped
+                else -> {
+                    writeWaitPhase = WriteWaitPhase.NonceAdmitted
+                    WriteWaitAdmission.Admitted
+                }
+            }
+        }
+
+        /**
+         * Atomic first-execution linearization point called inside the cold-flow reader immediately
+         * before invoking `execute()` (`NonceAdmitted -> Executing`, `P1-6`).
+         * Holds [AdmissionPresealController.withAdmissionGate] and the subscription lock together so
+         * first dispatch and pre-seal are strictly mutually exclusive.
+         */
+        fun tryBeginWriteWaitExecution(): WriteWaitAdmission = withPresealGate { externalSealed ->
+            when {
+                ended.isCompleted -> WriteWaitAdmission.Stopped
+                stopping || isDraining -> WriteWaitAdmission.Draining
+                presealed || externalSealed -> WriteWaitAdmission.Presealed
+                writeWaitPhase != WriteWaitPhase.NonceAdmitted -> WriteWaitAdmission.Stopped
+                else -> {
+                    writeWaitPhase = WriteWaitPhase.Executing
+                    WriteWaitAdmission.Admitted
+                }
+            }
+        }
+
+        fun markWriteWaitTerminalReady() {
+            synchronized(lock) {
+                if (writeWaitPhase == WriteWaitPhase.Executing) {
+                    writeWaitPhase = WriteWaitPhase.TerminalReady
+                }
+            }
+        }
 
         fun firstFrameWritten() = synchronized(lock) {
             check(!opened)
@@ -158,36 +218,47 @@ internal class CloudBusinessSubscriptions(
     ): T {
         val key = ReaderKey(user, credential.key)
         val lease = Lease(credential, isWriteWait = writeWait)
+        val presealEffect = if (writeWait) BusinessEffect.NotApplied else null
+        val presealLease = preseal?.let { controller ->
+            controller.tryEnter(PresealInFlightKind.HttpSseStream)
+                ?: throw BusinessRejected(BusinessErrorCode.UPGRADE_REQUIRED, presealEffect)
+        }
         val writeWaitDone = if (writeWait) CompletableDeferred<Unit>() else null
         val registration: Long
-        val group = synchronized(lock) {
-            if (stopping || draining) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-            // Role changes split verification groups, not the credential's capacity allowance.
-            val limit = when {
-                pending + open >= perInstance -> BusinessSseLimitReason.InstanceFull
-                pending + open >= perCredential && groups.values.sumOf {
-                    if (it.credential.key == credential.key) it.leases.size else 0
-                } >= perCredential -> BusinessSseLimitReason.CredentialFull
-                else -> null
-            }
-            if (limit != null) throw BusinessRejected(BusinessErrorCode.BUSY, BusinessEffect.NotApplied, limit)
-            val existing = groups[key]
-            val group = existing ?: Group(credential).also { groups[key] = it }
-            group.leases.add(lease)
-            if (writeWaitDone != null) activeWriteWaits.add(writeWaitDone)
-            registration = ++group.registeredThrough
-            pending++
-            peakPending = maxOf(peakPending, pending)
-            peakTotal = maxOf(peakTotal, pending + open)
-            if (existing == null) {
-                credential.expiresAt?.let { expiry ->
-                    group.expiry = owner.launch {
-                        while (clock.now() < expiry) delay(expiry - clock.now())
-                        endGroup(group, BusinessSubscriptionEnd.Expired)
+        val group = try {
+            synchronized(lock) {
+                if (presealed) throw BusinessRejected(BusinessErrorCode.UPGRADE_REQUIRED, presealEffect)
+                if (stopping || draining) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                // Role changes split verification groups, not the credential's capacity allowance.
+                val limit = when {
+                    pending + open >= perInstance -> BusinessSseLimitReason.InstanceFull
+                    pending + open >= perCredential && groups.values.sumOf {
+                        if (it.credential.key == credential.key) it.leases.size else 0
+                    } >= perCredential -> BusinessSseLimitReason.CredentialFull
+                    else -> null
+                }
+                if (limit != null) throw BusinessRejected(BusinessErrorCode.BUSY, BusinessEffect.NotApplied, limit)
+                val existing = groups[key]
+                val group = existing ?: Group(credential).also { groups[key] = it }
+                group.leases.add(lease)
+                if (writeWaitDone != null) activeWriteWaits.add(writeWaitDone)
+                registration = ++group.registeredThrough
+                pending++
+                peakPending = maxOf(peakPending, pending)
+                peakTotal = maxOf(peakTotal, pending + open)
+                if (existing == null) {
+                    credential.expiresAt?.let { expiry ->
+                        group.expiry = owner.launch {
+                            while (clock.now() < expiry) delay(expiry - clock.now())
+                            endGroup(group, BusinessSubscriptionEnd.Expired)
+                        }
                     }
                 }
+                group
             }
-            group
+        } catch (failure: Throwable) {
+            presealLease?.close()
+            throw failure
         }
         try {
             // Crucially, the revocation target exists *before* this authoritative read. Even a
@@ -207,6 +278,7 @@ internal class CloudBusinessSubscriptions(
                 }
             }
             writeWaitDone?.complete(Unit)
+            presealLease?.close()
         }
     }
 
@@ -229,6 +301,53 @@ internal class CloudBusinessSubscriptions(
 
     private fun endGroup(group: Group, reason: BusinessSubscriptionEnd, cause: Throwable? = null) {
         synchronized(lock) { group.leases.forEach { it.ended.complete(BusinessSubscriptionStopped(reason, cause)) } }
+    }
+
+    /**
+     * Pre-seal subscriptions (`P1-6`):
+     * - Rejects all new SSE admissions immediately.
+     * - Ends all read-only SSE streams with non-retryable [BusinessSubscriptionEnd.UpgradeRequired].
+     * - For write-waits (`isWriteWait == true`):
+     *   - [WriteWaitPhase.Pending] (not yet admitted/executed): stops immediately with
+     *     `operationNotStarted = true` so post-seal first dispatch cannot occur.
+     *   - [WriteWaitPhase.Executing]: signals [Lease.presealWaitCancel] independently of normal drain
+     *     so active waits (such as A79 synchronous Ask) cancel, complete withdrawal cleanup, and emit
+     *     their true terminal outcome before releasing the pre-seal lease.
+     *   - [WriteWaitPhase.TerminalReady]: lets the already-ready terminal frame finish writing.
+     */
+    fun preseal() {
+        synchronized(lock) {
+            presealed = true
+            groups.values.forEach { group ->
+                group.leases.forEach { lease ->
+                    if (!lease.isWriteWait) {
+                        lease.ended.complete(BusinessSubscriptionStopped(BusinessSubscriptionEnd.UpgradeRequired))
+                    } else {
+                        when (lease.writeWaitPhase) {
+                            WriteWaitPhase.Pending,
+                            WriteWaitPhase.NonceAdmitted,
+                            -> lease.ended.complete(
+                                BusinessSubscriptionStopped(
+                                    BusinessSubscriptionEnd.UpgradeRequired,
+                                    operationNotStarted = true,
+                                ),
+                            )
+                            WriteWaitPhase.Executing -> lease.presealWaitCancel.complete(Unit)
+                            WriteWaitPhase.TerminalReady -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Re-opens SSE subscription admission after an authorized reversible pre-seal revoke. */
+    fun reopenPreseal() {
+        synchronized(lock) {
+            if (!draining && !stopping) {
+                presealed = false
+            }
+        }
     }
 
     /**
@@ -329,15 +448,32 @@ internal class CloudBusinessSubscriptions(
     }
 }
 
-internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, cause: Throwable? = null) :
-    Exception(when (reason) {
-        BusinessSubscriptionEnd.Revoked -> "Subscription credential was revoked."
-        BusinessSubscriptionEnd.Expired -> "Subscription credential expired."
-        BusinessSubscriptionEnd.UpgradeRequired -> "Upgrade required."
-        BusinessSubscriptionEnd.RecheckUnavailable,
-        BusinessSubscriptionEnd.RecheckTimeout -> "Subscription credential could not be reverified."
-        BusinessSubscriptionEnd.Stopping -> "Backend is shutting down."
-    }, cause)
+internal enum class WriteWaitPhase {
+    Pending,
+    NonceAdmitted,
+    Executing,
+    TerminalReady,
+}
+
+internal enum class WriteWaitAdmission {
+    Admitted,
+    Presealed,
+    Draining,
+    Stopped,
+}
+
+internal class BusinessSubscriptionStopped(
+    val reason: BusinessSubscriptionEnd,
+    cause: Throwable? = null,
+    val operationNotStarted: Boolean = false,
+) : Exception(when (reason) {
+    BusinessSubscriptionEnd.Revoked -> "Subscription credential was revoked."
+    BusinessSubscriptionEnd.Expired -> "Subscription credential expired."
+    BusinessSubscriptionEnd.UpgradeRequired -> "Upgrade required."
+    BusinessSubscriptionEnd.RecheckUnavailable,
+    BusinessSubscriptionEnd.RecheckTimeout -> "Subscription credential could not be reverified."
+    BusinessSubscriptionEnd.Stopping -> "Backend is shutting down."
+}, cause)
 
 /**
  * Install the session-kernel streams through the same typed registry as the independent streams.

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
@@ -215,6 +216,8 @@ internal suspend fun RoutingCall.admitFirstCommand(
         admission.ensureAdmission()
     } catch (failure: BackendStopping) {
         throw failure.beforeOperation()
+    } catch (_: AdmissionPresealedException) {
+        throw AdmissionPresealedException(operationNotStarted = true)
     }
     commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
 }
@@ -263,6 +266,16 @@ internal fun <C, B, R> Route.authEndpoint(
                     spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
                 )
                 return@handle
+            } catch (presealed: AdmissionPresealedException) {
+                val effect = when {
+                    spec.recovery == BusinessRecovery.RetrySameQuery -> null
+                    presealed.operationNotStarted -> BusinessEffect.NotApplied
+                    else -> unknownOnUnexpected
+                }
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
+                )
+                return@handle
             } catch (failure: BusinessRejected) {
                 call.respondAuthRejection(spec.id, requestId, failure)
                 return@handle
@@ -296,6 +309,16 @@ internal fun <C, B, R> Route.authEndpoint(
                 throw cancelled
             } catch (_: StorageHandoff) {
                 val effect = if (spec.recovery == BusinessRecovery.RetrySameQuery) null else BusinessEffect.Unknown
+                call.respondAuthErrorSafe(
+                    spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
+                )
+                return@handle
+            } catch (presealed: AdmissionPresealedException) {
+                val effect = when {
+                    spec.recovery == BusinessRecovery.RetrySameQuery -> null
+                    presealed.operationNotStarted -> BusinessEffect.NotApplied
+                    else -> unknownOnUnexpected
+                }
                 call.respondAuthErrorSafe(
                     spec.id, requestId, BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect),
                 )

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.mcp.impl
 
 import io.github.stream29.kodex.mcp.backend.BoundMcpSettings
+import io.github.stream29.kodex.mcp.backend.McpBackgroundAdmission
 import io.github.stream29.kodex.mcp.backend.McpHttpBinding
 import io.github.stream29.kodex.mcp.backend.httpBinding
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
@@ -75,6 +76,7 @@ internal class McpServiceImpl(
     private val ownsShellClient: Boolean = true,
     private val stdioWorkingDirectoryOverride: Path? = null,
     private val coordinateRefresh: McpRefreshCoordinator? = null,
+    private val backgroundAdmission: McpBackgroundAdmission? = null,
 ) : ManagedMcpService, CoroutineScope by scope {
     override val coroutineContext: CoroutineContext
         get() = scope.coroutineContext
@@ -82,6 +84,7 @@ internal class McpServiceImpl(
     private val transitionMutex: Mutex = Mutex()
     private var serviceState: McpServiceState = McpServiceState()
     private var closing: Boolean = false
+    private val presealed = AtomicBoolean(false)
     private var nextIntentId: Long = 0L
     private var lazyHttpClient: HttpClient? = null
     private var lazyShellClient: HostShellClient? = null
@@ -115,6 +118,19 @@ internal class McpServiceImpl(
                 // Errors are delivered to closeAndJoin(); avoid leaking them onto SupervisorJob.
                 this@McpServiceImpl.cancel()
             }
+        }
+    }
+
+    private fun isBackgroundAllowed(): Boolean =
+        !presealed.load() && (backgroundAdmission?.isDispatchAllowed() != false)
+
+    override fun preseal() {
+        presealed.store(true)
+    }
+
+    override fun reopenPreseal() {
+        if (presealed.exchange(false) && !closeInitiated.load()) {
+            launch { reconcileSettings() }
         }
     }
 
@@ -200,6 +216,7 @@ internal class McpServiceImpl(
             nextOwners.putAll(retainedOwners)
             val currentClients = clients.value
             val nextClients = mutableMapOf<String, McpClient>()
+            val nextIdentities = identities.toMutableMap()
 
             for ((name, configuration) in configurations) {
                 val binding = bindings?.get(name)
@@ -264,6 +281,17 @@ internal class McpServiceImpl(
                     }
                     pendingStdioStarts[name] = PendingStdioStart(intentId, identity, waiterJob)
                     toLaunchStdioWaiters += StdioWaiterPlan(waiterJob)
+                } else if (!isBackgroundAllowed()) {
+                    // Cold-boot or live pre-seal: never launch new HTTP connects or token refreshes.
+                    nextIdentities.remove(name)
+                    nextClients[name] = McpStaticStateClient(
+                        serverName = name,
+                        initialState = McpClientState.Failed(
+                            McpClientFailureReason.Transport,
+                            "MCP server $name is pre-sealed for upgrade.",
+                        ),
+                        unavailableMessage = "MCP server $name is pre-sealed for upgrade.",
+                    )
                 } else {
                     val owner = createOwner(name, configuration, isStdio = false, binding = binding)
                     owner.startInitialConnect()
@@ -274,7 +302,7 @@ internal class McpServiceImpl(
 
             serviceState = McpServiceState(
                 allConfigurations = allConfigurations,
-                identities = identities,
+                identities = nextIdentities,
                 owners = nextOwners,
             )
             clients.value = nextClients
@@ -405,6 +433,8 @@ internal class McpServiceImpl(
             release = { serverHttpClient?.close() },
             // Real-time read on this service's own clients flow; never acquire transitionMutex here.
             isPublished = { self -> (clients.value[name] as? McpClientImpl)?.owner === self },
+            isBackgroundDispatchAllowed = ::isBackgroundAllowed,
+            backgroundAdmission = backgroundAdmission,
         )
     }
 
@@ -462,11 +492,32 @@ internal class McpServiceImpl(
             return initialized.accessToken.value
         }
 
+        if (!isBackgroundAllowed()) {
+            throw IllegalStateException("MCP OAuth token refresh is pre-sealed for upgrade.")
+        }
+        val refreshLease = backgroundAdmission?.let { admission ->
+            admission.tryEnterBackground()
+                ?: throw IllegalStateException("MCP OAuth token refresh is pre-sealed for upgrade.")
+        }
         updateAuthentication(serverName, McpAuthenticationState.Refreshing)
+        var remoteRefreshStarted = false
         var refreshedCredentials: McpOAuthConfiguration.Initialized? = null
+        var persistedAfterRefresh = false
+        var unknownOutcomeRecorded = false
+        fun recordRefreshUnknownIfNeeded() {
+            if (unknownOutcomeRecorded || !remoteRefreshStarted || persistedAfterRefresh) return
+            unknownOutcomeRecorded = true
+            val code = if (refreshedCredentials != null) {
+                "mcp_oauth_refresh_persist_unknown"
+            } else {
+                "mcp_oauth_refresh_remote_unknown"
+            }
+            backgroundAdmission?.recordUnknownOutcome(code)
+        }
         val refreshHandoff = currentCoroutineContext()[StorageHandoffObserver] ?: StorageHandoffObserver()
         return try {
             suspend fun exchangeAndSave(): McpOAuthConfiguration.Initialized? {
+                remoteRefreshStarted = true
                 val refreshed = refresher.refresh(initialized)
                 refreshedCredentials = refreshed
                 val persisted = store.update { configurations ->
@@ -483,8 +534,14 @@ internal class McpServiceImpl(
                 else coordinateRefresh.coordinate(serverName, initialized, ::exchangeAndSave)
             }
             if (refreshHandoff.observed) {
+                recordRefreshUnknownIfNeeded()
                 updateAuthentication(serverName, McpAuthenticationState.Authorized)
                 throw StorageHandoff()
+            }
+            if (remoteRefreshStarted && refreshedCredentials != null && credentials != refreshedCredentials && credentials == initialized) {
+                recordRefreshUnknownIfNeeded()
+            } else {
+                persistedAfterRefresh = true
             }
             val token = credentials?.accessToken?.value
             updateAuthentication(
@@ -497,12 +554,15 @@ internal class McpServiceImpl(
             )
             token
         } catch (cancellation: CancellationException) {
+            recordRefreshUnknownIfNeeded()
             updateAuthentication(serverName, McpAuthenticationState.Authorized)
             throw cancellation
         } catch (handoff: StorageHandoff) {
+            recordRefreshUnknownIfNeeded()
             updateAuthentication(serverName, McpAuthenticationState.Authorized)
             throw handoff
         } catch (failure: Throwable) {
+            recordRefreshUnknownIfNeeded()
             if (refreshHandoff.observed) {
                 updateAuthentication(serverName, McpAuthenticationState.Authorized)
                 throw StorageHandoff()
@@ -517,6 +577,8 @@ internal class McpServiceImpl(
                 McpAuthenticationState.Failed(checkNotNull(diagnostic.message)),
             )
             throw diagnostic
+        } finally {
+            refreshLease?.close()
         }
     }
 
@@ -603,6 +665,7 @@ internal fun CoroutineScope.McpServiceImpl(
     httpClientFactory: (() -> HttpClient)?,
     shellClientFactory: (() -> HostShellClient)?,
     coordinateRefresh: McpRefreshCoordinator?,
+    backgroundAdmission: McpBackgroundAdmission? = null,
 ): McpServiceImpl {
     val trimmedNames = settings.value.mcpServers.keys.map(String::trim)
     require(trimmedNames.none(String::isEmpty)) { "An MCP server name must not be blank." }
@@ -619,6 +682,7 @@ internal fun CoroutineScope.McpServiceImpl(
             ownsShellClient = shellClientFactory == null,
             stdioWorkingDirectoryOverride = stdioWorkingDirectoryOverride,
             coordinateRefresh = coordinateRefresh,
+            backgroundAdmission = backgroundAdmission,
         )
     }
 }

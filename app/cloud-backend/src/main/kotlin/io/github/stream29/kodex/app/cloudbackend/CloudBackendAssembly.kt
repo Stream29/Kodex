@@ -31,7 +31,9 @@ import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
+import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
 import io.github.stream29.kodex.app.backend.persistence.CloudCommitHints
@@ -87,13 +89,17 @@ import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.environment.host.ExternalPresealGate
+import io.github.stream29.kodex.environment.host.NoOpPresealGate
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
+import io.github.stream29.kodex.environment.host.abortReservedHandshakeLocksAndAwaitGrace
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.eventing.router.TurnFact
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.cloud.remoteMcpService
+import io.github.stream29.kodex.mcp.backend.McpBackgroundAdmission
 import io.github.stream29.kodex.mcp.backend.McpLogin
 import io.github.stream29.kodex.mcp.backend.McpBackendManager
 import io.github.stream29.kodex.mcp.backend.createMcpManager
@@ -143,6 +149,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -167,6 +174,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -252,6 +260,19 @@ internal class CloudBackendAssembly(
     private var cliAssetService: CloudCliAssetService? = null
     private var smtpDelivery: SmtpDelivery? = null
     private val subscriptionsRef = AtomicReference<CloudBusinessSubscriptions?>(null)
+    private val activeHubRef = AtomicReference<EnvironmentConnectionHub?>(null)
+    internal val preseal: AdmissionPresealController = AdmissionPresealController(
+        role = role.wireValue,
+        appVersion = protocolVersion,
+        markerFilePath = if (role.runsApi) config.presealFilePath else null,
+        stateFilePath = if (role.runsApi) config.presealStateFilePath else null,
+        statusFilePath = if (role.runsApi) config.presealStatusFilePath else null,
+        expectedImageDigest = if (role.runsApi) config.presealImageDigest else null,
+        bootstrapAnchorFilePath = if (role.runsApi) config.presealBootstrapFilePath else null,
+        liveEnvironmentSessionsProvider = { activeHubRef.get()?.channel?.liveSessionCount() },
+        pendingEnvironmentCallsProvider = { activeHubRef.get()?.channel?.pendingCallCount() },
+        detachingEnvironmentSessionsProvider = { activeHubRef.get()?.channel?.detachingSessionCount() },
+    )
 
     private val rootTurnLauncher = CloudTurnLauncher { turnScope, context, block ->
         synchronized(drainLock) {
@@ -341,6 +362,9 @@ internal class CloudBackendAssembly(
             }
         }
         if (finished == null) {
+            if (role.runsApi && preseal.isSealed && !preseal.snapshot().businessAdmissionDrained) {
+                preseal.recordJoinTimeout()
+            }
             serverLogger.warn {
                 "Graceful drain timed out after ${drainTimeoutMs}ms; cancelling remaining background tasks and turns for recovery."
             }
@@ -354,6 +378,7 @@ internal class CloudBackendAssembly(
         closeBackendResources(failure,
             { detachStorageHandoff?.close() },
             { drainBeforeShutdown() },
+            { preseal.close() },
             { executions?.cancel() }, { executions?.join() },
             { storage?.shutdownSessions() },
             { providerManager?.cancelOAuthRefreshLoop() },
@@ -370,6 +395,11 @@ internal class CloudBackendAssembly(
 
     suspend fun <R> assemble(block: suspend CoroutineScope.(CloudBackendHandle) -> R): R {
         ensureAdmission()
+        if (role.runsApi) {
+            // Synchronously evaluate persistent H3 pre-seal marker before any admission or bind so
+            // pod restarts while sealed never re-admit business requests.
+            preseal.evaluateInitialMarker()
+        }
         if (role.runsWorker) {
             detachStorageHandoff = database.registerStorageHandoffListener(::closeWorkerAdmission)
         }
@@ -413,6 +443,17 @@ internal class CloudBackendAssembly(
         )
         val environmentAuth = CloudEnvironmentAuth(sharedRedis, tokenStore, namespace)
         val previousBridgeDatabase = environmentBridge.currentDatabase()
+        val presealGate: ExternalPresealGate = if (role.runsApi) {
+            object : ExternalPresealGate {
+                override val isSealed: Boolean get() = preseal.isSealed
+                override fun <T> withGateLock(block: (sealed: Boolean) -> T): T = preseal.withAdmissionGate(block)
+                override fun <T> withCommitWindowLock(block: (sealed: Boolean) -> T): T = preseal.withSealedStateLock(block)
+                override fun tryEnterCommitWindow(): Boolean = preseal.tryEnterCommitWindow()
+                override fun exitCommitWindow() = preseal.exitCommitWindow()
+            }
+        } else {
+            NoOpPresealGate
+        }
         val activeHub = EnvironmentConnectionHub(
             auth = environmentAuth,
             injector = CloudEnvironmentInjector(effectiveRegistry, config.environmentHub, resolvedBackendUrl::get, environmentAuth),
@@ -426,8 +467,12 @@ internal class CloudBackendAssembly(
             agentCliRegistry = effectiveRegistry,
             redis = sharedRedis, bus = bus, namespace = namespace, replicaId = effectiveRegistry.replicaId,
             enableTerminalOutputPull = true,
+            presealGate = presealGate,
+            onEnvironmentStateChanged = if (role.runsApi) preseal::notifyEnvironmentStateChanged else ({}),
+            onEnvironmentUnsettled = if (role.runsApi) preseal::recordUnknownEnvironmentEffect else ({ _ -> }),
         )
         closeHub = {
+            activeHubRef.set(null)
             activeHub.channel.closeAdmission()
             effectiveRegistry.setRevocationListener(null)
             runCatching { effectiveRegistry.revokeOwnedEphemeral(effectiveRegistry.replicaId) }
@@ -439,6 +484,17 @@ internal class CloudBackendAssembly(
             } finally {
                 activeHub.channel.onAcpEnvironmentDisconnected = null
                 environmentBridge.detachHub(activeHub)
+            }
+        }
+        activeHubRef.set(activeHub)
+        if (role.runsApi) {
+            preseal.registerOnSealed { activeHub.channel.presealAdmission() }
+            preseal.registerOnReopened { activeHub.channel.reopenPresealAdmission() }
+            preseal.registerHasUnconfirmedFencesCheck { activeHub.channel.hasUnconfirmedHandshakeFences() }
+            preseal.registerOnCommitWindowDrainTimeout {
+                runBlocking {
+                    activeHub.channel.abortReservedHandshakeLocksAndAwaitGrace()
+                }
             }
         }
         activeHub.acp.bind(config.turnKeyPrefix)
@@ -651,8 +707,16 @@ internal class CloudBackendAssembly(
             hooks = hookStore,
             ownerOf = database::activeAgentOwner,
             agents = repository,
+            preseal = if (role.runsApi) preseal else null,
             executeHook = activeHub::executeBackendHook,
-        ).also { notifications = it; it.start() }
+        ).also {
+            notifications = it
+            if (role.runsApi) {
+                preseal.registerOnSealed { it.preseal() }
+                preseal.registerOnReopened { it.reopenPreseal() }
+            }
+            it.start()
+        }
         val pushStore = PostgresWebPushSubscriptionStore(database)
         val pushService = webPushConfig?.let { pushConfig ->
             CloudWebPushService(
@@ -660,7 +724,15 @@ internal class CloudBackendAssembly(
                 store = pushStore,
                 ownerOf = database::activeAgentOwner,
                 sessions = repository,
-            ).also { webPush = it; it.start() }
+                preseal = if (role.runsApi) preseal else null,
+            ).also {
+                webPush = it
+                if (role.runsApi) {
+                    preseal.registerOnSealed { it.preseal() }
+                    preseal.registerOnReopened { it.reopenPreseal() }
+                }
+                it.start()
+            }
         }
         notificationSource.onFact = { fact ->
             submitNotification("hook", fact) { hooks.submit(fact) }
@@ -734,9 +806,27 @@ internal class CloudBackendAssembly(
         val oauth = ProviderOAuth(providers, login)
         val mcpOAuth = owner.createMcpOAuthClient()
         val configurations = PostgresMcpServerStore.open(database, sharedRedis, namespace, mcpAuthorizing::notifyChanged)
+        configurations.mcpRefresh.onUnknownOutcome = preseal::recordUnknownExternalEffect
         backgroundScope.launch(CoroutineName("cloud-mcp-configurations")) { configurations.observe() }
-        val remote = owner.remoteMcpService(configurations.settings, configurations, mcpOAuth, environmentBridge.stdio, configurations.mcpRefresh)
-            .also { remoteService = it }
+        val mcpBackgroundAdmission = object : McpBackgroundAdmission {
+            override fun isDispatchAllowed(): Boolean = !preseal.isSealed
+            override fun tryEnterBackground(): AutoCloseable? =
+                preseal.tryEnter(PresealInFlightKind.BackgroundDispatch)
+            override fun recordUnknownOutcome(code: String) =
+                preseal.recordUnknownExternalEffect(code)
+        }
+        val remote = owner.remoteMcpService(
+            settings = configurations.settings,
+            store = configurations,
+            refresher = mcpOAuth,
+            bridge = environmentBridge.stdio,
+            coordinator = configurations.mcpRefresh,
+            backgroundAdmission = mcpBackgroundAdmission,
+        ).also { service ->
+            remoteService = service
+            preseal.registerOnSealed { service.preseal() }
+            preseal.registerOnReopened { service.reopenPreseal() }
+        }
         val mcp = owner.createMcpManager(
             store = configurations,
             service = remote,
@@ -752,8 +842,8 @@ internal class CloudBackendAssembly(
             )
             hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness)
         }
-        val admission = CloudAdmission(owner, persistence::ensureAdmission)
-        val catalogAdmission = CloudAdmission(catalogScope, persistence::ensureAdmission)
+        val admission = CloudAdmission(owner, persistence::ensureAdmission, preseal = preseal)
+        val catalogAdmission = CloudAdmission(catalogScope, persistence::ensureAdmission, preseal = preseal)
         // Session repository implements AgentControlTargetPort; PostgresDatabase supplies agentLocks.
         val controls = AgentControlSubmission(agents = repository, store = turnStore, checkAdmission = persistence::ensureAdmission)
         val caller = CallerContextPort {
@@ -830,9 +920,11 @@ internal class CloudBackendAssembly(
                     }
                 },
                 resolveTarget = {
-                    providers.execution(currentUser()).resolveSessionTitleTarget()?.let(::CloudPreparedSessionTitleTarget)
+                    if (preseal.isSealed) null
+                    else providers.execution(currentUser()).resolveSessionTitleTarget()?.let(::CloudPreparedSessionTitleTarget)
                 },
                 sanitizeFailure = Throwable::forDiagnosticLog,
+                acquireBackgroundLease = { preseal.tryEnter(PresealInFlightKind.BackgroundDispatch) },
             ),
         )
         val heads = turnStore.asTimelineHeadBus()
@@ -853,7 +945,11 @@ internal class CloudBackendAssembly(
                 val emailVerificationMode = config.smtpConfigPath?.let { path ->
                     val smtpConfig = withContext(Dispatchers.IO) { loadSmtpConfig(path) }
                     try {
-                        val delivery = SmtpDelivery(smtpConfig).also { smtpDelivery = it }
+                        val delivery = SmtpDelivery(smtpConfig, preseal = preseal).also {
+                            smtpDelivery = it
+                            preseal.registerOnSealed { it.preseal() }
+                            preseal.registerOnReopened { it.reopenPreseal() }
+                        }
                         EmailVerificationMode.Enabled(smtpConfig.macKey, delivery)
                     } finally {
                         smtpConfig.macKey.fill(0)
@@ -897,8 +993,10 @@ internal class CloudBackendAssembly(
                     HubTerminalEnvironment(activeHub), TerminalShellPort(shellCatalog.resolver::lowerLaunch),
                     environmentTerminalStore, terminalEvents,
                 )
-                val businessSubscriptions = CloudBusinessSubscriptions(owner, config).also {
+                val businessSubscriptions = CloudBusinessSubscriptions(owner, config, preseal = preseal).also {
                     subscriptionsRef.set(it)
+                    preseal.registerOnSealed { it.preseal() }
+                    preseal.registerOnReopened { it.reopenPreseal() }
                 }
                 val businessAuthentication = CloudBusinessAuthentication(
                     protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry,
@@ -928,12 +1026,20 @@ internal class CloudBackendAssembly(
                 val frontendErrorHookDispatcher = CloudFrontendErrorHookDispatcher(
                     parentScope = owner,
                     hooks = hookStore,
+                    preseal = preseal,
                     executeHook = activeHub::executeFrontendErrorHook,
-                ).also { frontendHooks = it }
+                ).also {
+                    frontendHooks = it
+                    preseal.registerOnSealed { it.preseal() }
+                    preseal.registerOnReopened { it.reopenPreseal() }
+                }
                 val contextSourcesSnapshotStore = ContextSourcesSnapshotStore(
                     parentScope = owner,
                     clock = clock,
-                )
+                ).also { store ->
+                    preseal.registerOnSealed { store.preseal() }
+                    preseal.registerOnReopened { store.reopenPreseal() }
+                }
                 val contextSources = ContextSourcesService(
                     database = database,
                     repository = repository,
@@ -947,6 +1053,9 @@ internal class CloudBackendAssembly(
                     factory = Jetty,
                     configure = configureConnector,
                 ) {
+                    // Install outer pre-seal HTTP lifecycle strictly BEFORE StatusPages so leases
+                    // cover CallFailed exception mapping and final response flush (P2-4).
+                    installCloudPresealAdmissionGate(preseal)
                     installCloudHttpCompletionTracking()
                     installTrustedForwardedHeaders(trustedProxies)
                     installCloudJsonAndStatusPages()
@@ -1100,6 +1209,7 @@ internal class CloudBackendAssembly(
                                         tokenContext = agentPrincipal.tokenContext,
                                         expectedProtocolVersion = protocolVersion,
                                         refreshStdioForHandshake = configurations::refreshStdioForHandshake,
+                                        onHandshakeFinished = call::releasePresealHttpLease,
                                     )
                                 }
                                 get {
@@ -1122,6 +1232,33 @@ internal class CloudBackendAssembly(
                     coroutineScope {
                         launch { businessSubscriptions.drain() }
                         smtpDelivery?.let { delivery -> launch { delivery.drain() } }
+                        if (preseal.isSealed) {
+                            launch {
+                                // Reserve headroom inside outer turnDrainTimeoutMs so inner join records
+                                // timeout cleanly before outer cancellation, while outer timeout also
+                                // records join timeout as a backstop (P2-3).
+                                val innerJoinMs = if (config.turnDrainTimeoutMs > 2_000L) {
+                                    config.turnDrainTimeoutMs - 1_000L
+                                } else {
+                                    config.turnDrainTimeoutMs
+                                }
+                                val drained = try {
+                                    preseal.awaitInFlightZero(innerJoinMs.milliseconds)
+                                } catch (cancelled: CancellationException) {
+                                    if (preseal.isSealed && !preseal.snapshot().businessAdmissionDrained) {
+                                        preseal.recordJoinTimeout()
+                                    }
+                                    throw cancelled
+                                }
+                                if (!drained) {
+                                    preseal.recordJoinTimeout()
+                                    serverLogger.error {
+                                        "Cloud pre-seal in-flight join timed out; businessAdmissionDrained=false " +
+                                            "snapshot=${preseal.snapshot()}"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 closeApi = {
@@ -1143,6 +1280,10 @@ internal class CloudBackendAssembly(
                     }
                 }
                 ensureAdmission()
+                // Initial cold-boot evaluation already ran once at assemble() start; refresh without
+                // re-entering initial bootstrap semantics (P1-1).
+                preseal.refreshMarkerSync()
+                preseal.startWatcher(backgroundScope)
                 engine.startSuspend(wait = false)
                 val boundPort = engine.engine.resolvedConnectors().single().port
                 if (role == CloudBackendRole.All && resolvedBackendUrl.get().isEmpty()) {

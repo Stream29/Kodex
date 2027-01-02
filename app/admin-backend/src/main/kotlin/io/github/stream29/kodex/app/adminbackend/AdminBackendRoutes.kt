@@ -41,6 +41,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.AdminAuditContext
 import io.github.stream29.kodex.app.backend.persistence.AdminOperationException
 import io.github.stream29.kodex.app.backend.persistence.AdminSystemCounts
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
@@ -115,6 +116,8 @@ internal class AdminBackendDependencies(
     val revokeRemoval: (UserId) -> Unit,
     val checkPostgresReady: suspend () -> Boolean,
     val checkRedisReady: suspend () -> Boolean,
+    val preseal: AdmissionPresealController = AdmissionPresealController.disabled("admin", AdminBackendBuildInfo.version),
+    val isDraining: () -> Boolean = { false },
 ) {
     val hashPermits = Semaphore(4)
 }
@@ -125,6 +128,13 @@ internal fun Application.installAdminRoutes(deps: AdminBackendDependencies) {
             call.respondNoStore(HttpStatusCode.OK, AdminHealthResponse("ok", AdminBackendBuildInfo.version))
         }
         get(AdminRoutes.Readyz) {
+            if (deps.isDraining()) {
+                call.respondNoStore(
+                    HttpStatusCode.ServiceUnavailable,
+                    AdminReadyResponse("not_ready", AdminBackendBuildInfo.version, postgres = false, redis = false),
+                )
+                return@get
+            }
             val pg = runCatching { deps.checkPostgresReady() }.getOrDefault(false)
             val rd = runCatching { deps.checkRedisReady() }.getOrDefault(false)
             val status = if (pg && rd) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable

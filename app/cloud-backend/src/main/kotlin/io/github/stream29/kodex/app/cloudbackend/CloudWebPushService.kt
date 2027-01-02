@@ -5,7 +5,10 @@ import io.github.stream29.kodex.agentsession.notification.Notification
 import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.PostgresWebPushSubscriptionStore
+import io.github.stream29.kodex.app.backend.persistence.PresealInFlightKind
+import io.github.stream29.kodex.app.backend.persistence.PresealLease
 import io.github.stream29.kodex.app.backend.persistence.PushMaterial
 import io.github.stream29.kodex.app.backend.persistence.PushSubscription
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -76,71 +79,180 @@ internal class CloudWebPushService(
     private val store: PostgresWebPushSubscriptionStore,
     private val ownerOf: suspend (AgentId) -> UserContext?,
     private val sessions: SessionApplicationService,
+    private val preseal: AdmissionPresealController? = null,
 ) {
-    private val queue = Channel<TurnFact.AskCreated>(capacity = 64)
+    private data class QueuedWebPush(
+        val fact: TurnFact.AskCreated,
+        val presealLease: PresealLease?,
+    )
+
+    private val queueLock = Any()
+    private val pending = ArrayDeque<QueuedWebPush>(64)
+    private val signal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val started = AtomicBoolean()
+    @Volatile
+    private var presealed = false
+    @Volatile
+    private var closed = false
     private val owner = SupervisorJob()
     private val scope = CoroutineScope(owner + Dispatchers.IO)
 
+    /**
+     * Stops new Web Push admissions atomically without discarding already-accepted notifications.
+     * Accepted items retain their [PresealLease] until delivery finishes.
+     */
+    fun preseal() {
+        synchronized(queueLock) {
+            presealed = true
+        }
+    }
+
+    /** Re-opens admissions after an authorized reversible pre-seal revoke. */
+    fun reopenPreseal() {
+        synchronized(queueLock) {
+            if (!closed) presealed = false
+        }
+    }
+
     fun enqueueAskCreated(fact: TurnFact.AskCreated) {
-        if (!started.get()) return
-        val result = queue.trySend(fact)
-        if (result.isFailure && !result.isClosed) recordPush(WebPushOutcome.QUEUE_FULL)
+        var queueFull = false
+        var accepted = false
+        synchronized(queueLock) {
+            if (!started.get() || closed || presealed || preseal?.isSealed == true) return
+            if (pending.size >= 64) {
+                queueFull = true
+            } else {
+                val lease = preseal?.let { it.tryEnter(PresealInFlightKind.BackgroundDispatch) ?: return }
+                pending.addLast(QueuedWebPush(fact, lease))
+                accepted = true
+            }
+        }
+        if (queueFull) recordPush(WebPushOutcome.QUEUE_FULL)
+        if (accepted) signal.trySend(Unit)
     }
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
         repeat(2) {
             scope.launch {
-                for (fact in queue) bestEffort(WebPushOutcome.PREPARE_ERROR) {
-                    val agentId = fact.agentId
-                    val targets = store.candidates(agentId)
-                    if (targets.isEmpty()) return@bestEffort
-                    val user = ownerOf(agentId) ?: return@bestEffort
-                    val content = withContext(userContextElement(user)) {
-                        val question = resolveNotification(sessions, fact) as? Notification.QuestionAsked
-                            ?: return@withContext null
-                        val rootName = readPushSessionName(sessions, question.rootAgentId)
-                        PushQuestionContent(rootName, question.pendingQuestion)
-                    } ?: return@bestEffort
-                    for (binding in targets) bestEffort(WebPushOutcome.PREPARE_ERROR) send@{
-                        val target = store.eligible(agentId, binding) ?: return@send
-                        val outcome = withTimeoutOrNull(10_000) {
-                            val result = runInterruptible { sendPush(config, target, agentId, content) }
-                            currentCoroutineContext().ensureActive()
-                            result
-                        } ?: WebPushOutcome.TIMEOUT
-                        currentCoroutineContext().ensureActive()
-                        recordPush(outcome)
-                        if (outcome == WebPushOutcome.HTTP_404 || outcome == WebPushOutcome.HTTP_410) {
-                            bestEffort(WebPushOutcome.EXPIRE_ERROR) { store.expire(target.binding) }
+                while (true) {
+                    val queued = synchronized(queueLock) {
+                        if (pending.isNotEmpty()) pending.removeFirst() else null
+                    }
+                    if (queued == null) {
+                        if (closed) break
+                        val wakeup = signal.receiveCatching()
+                        if (wakeup.isClosed) break
+                        continue
+                    }
+                    val fact = queued.fact
+                    try {
+                        bestEffort(
+                            failure = WebPushOutcome.PREPARE_ERROR,
+                            unknownCode = "web_push_prepare_unsettled",
+                        ) {
+                            val agentId = fact.agentId
+                            val targets = store.candidates(agentId)
+                            if (targets.isEmpty()) return@bestEffort
+                            val user = ownerOf(agentId) ?: return@bestEffort
+                            val content = withContext(userContextElement(user)) {
+                                val question = resolveNotification(sessions, fact) as? Notification.QuestionAsked
+                                    ?: return@withContext null
+                                val rootName = readPushSessionName(sessions, question.rootAgentId)
+                                PushQuestionContent(rootName, question.pendingQuestion)
+                            } ?: return@bestEffort
+                            for (binding in targets) bestEffort(
+                                failure = WebPushOutcome.PREPARE_ERROR,
+                                unknownCode = "web_push_target_unsettled",
+                            ) send@{
+                                val target = store.eligible(agentId, binding) ?: return@send
+                                val requestWriteStarted = AtomicBoolean(false)
+                                val completedBeforeWrite = AtomicBoolean(false)
+                                val delivery = withTimeoutOrNull(10_000) {
+                                    val result = runInterruptible {
+                                        sendPush(config, target, agentId, content, requestWriteStarted, completedBeforeWrite)
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    result
+                                }
+                                val outcome: WebPushOutcome
+                                val outcomeUnknown: Boolean
+                                if (delivery == null) {
+                                    outcome = WebPushOutcome.TIMEOUT
+                                    // Outer timeout can race with or interrupt after request bytes are written;
+                                    // unless the worker proved exit before writing, classify as unknown (P1-7).
+                                    outcomeUnknown = !completedBeforeWrite.get() || requestWriteStarted.get()
+                                } else {
+                                    outcome = delivery.outcome
+                                    outcomeUnknown = delivery.outcomeUnknown
+                                }
+                                currentCoroutineContext().ensureActive()
+                                if (outcomeUnknown) {
+                                    preseal?.recordUnknownExternalEffect("web_push_delivery_unknown")
+                                }
+                                recordPush(outcome)
+                                if (outcome == WebPushOutcome.HTTP_404 || outcome == WebPushOutcome.HTTP_410) {
+                                    bestEffort(WebPushOutcome.EXPIRE_ERROR, unknownCode = null) { store.expire(target.binding) }
+                                }
+                            }
                         }
+                    } catch (cancelled: CancellationException) {
+                        preseal?.recordUnknownExternalEffect("web_push_cancelled_unknown")
+                        throw cancelled
+                    } finally {
+                        queued.presealLease?.close()
                     }
                 }
             }
         }
     }
 
-    private suspend inline fun bestEffort(failure: WebPushOutcome, block: () -> Unit) {
+    private suspend inline fun bestEffort(
+        failure: WebPushOutcome,
+        unknownCode: String?,
+        block: () -> Unit,
+    ) {
         try {
             block()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: StorageHandoff) {
-            // Primary storage version fence: exit this item cleanly without recording a push error.
+            // Primary storage version fence: accepted push item could not be settled cleanly.
+            if (unknownCode != null) {
+                preseal?.recordUnknownExternalEffect(unknownCode)
+            }
         } catch (_: InterruptedException) {
+            if (unknownCode != null) {
+                preseal?.recordUnknownExternalEffect(unknownCode)
+            }
             Thread.currentThread().interrupt()
             currentCoroutineContext().ensureActive()
         } catch (_: Exception) {
             // Failures may carry subscription material. Never log, retry or poison the next delivery.
             currentCoroutineContext().ensureActive()
+            if (unknownCode != null) {
+                preseal?.recordUnknownExternalEffect(unknownCode)
+            }
             recordPush(failure)
         }
     }
 
     suspend fun closeAndJoin() {
-        queue.cancel()
-        owner.cancelAndJoin()
+        synchronized(queueLock) { closed = true }
+        signal.close()
+        try {
+            owner.cancelAndJoin()
+        } finally {
+            val leftover = synchronized(queueLock) {
+                if (pending.isEmpty()) emptyList() else pending.toList().also { pending.clear() }
+            }
+            if (leftover.isNotEmpty()) {
+                preseal?.recordUnknownExternalEffect("web_push_unsettled")
+            }
+            for (item in leftover) {
+                item.presealLease?.close()
+            }
+        }
     }
 }
 
@@ -222,6 +334,11 @@ private fun publicAddress(address: InetAddress): Boolean {
 
 private val headerName = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
+private data class ParsedPushResponse(
+    val outcome: WebPushOutcome,
+    val finalHttpStatusReceived: Boolean,
+)
+
 // One byte budget for the status line and all CONNECT headers. Never buffer into the tunnel.
 private class PushResponse(private val input: InputStream) {
     private var remaining = 8192
@@ -265,13 +382,16 @@ private class PushResponse(private val input: InputStream) {
         }
     }
 
-    fun outcome(): WebPushOutcome = when (status()) {
-        in 200..299 -> WebPushOutcome.OK
-        404 -> WebPushOutcome.HTTP_404
-        410 -> WebPushOutcome.HTTP_410
-        in 400..499 -> WebPushOutcome.HTTP_4XX
-        in 500..599 -> WebPushOutcome.HTTP_5XX
-        else -> WebPushOutcome.OTHER_RESPONSE
+    fun parseOutcome(): ParsedPushResponse = when (status()) {
+        in 200..299 -> ParsedPushResponse(WebPushOutcome.OK, finalHttpStatusReceived = true)
+        404 -> ParsedPushResponse(WebPushOutcome.HTTP_404, finalHttpStatusReceived = true)
+        410 -> ParsedPushResponse(WebPushOutcome.HTTP_410, finalHttpStatusReceived = true)
+        in 400..499 -> ParsedPushResponse(WebPushOutcome.HTTP_4XX, finalHttpStatusReceived = true)
+        in 500..599 -> ParsedPushResponse(WebPushOutcome.HTTP_5XX, finalHttpStatusReceived = true)
+        in 300..399 -> ParsedPushResponse(WebPushOutcome.OTHER_RESPONSE, finalHttpStatusReceived = true)
+        // Null (malformed/truncated status line), 1xx interim, or out-of-range status codes do NOT
+        // prove a final remote delivery outcome once request bytes have been written (P1-7).
+        else -> ParsedPushResponse(WebPushOutcome.OTHER_RESPONSE, finalHttpStatusReceived = false)
     }
 }
 
@@ -552,23 +672,40 @@ private fun encodePushPayload(
     )
 }
 
+private data class WebPushDeliveryResult(
+    val outcome: WebPushOutcome,
+    val outcomeUnknown: Boolean,
+)
+
 private fun sendPush(
     config: CloudWebPushConfig,
     subscription: PushSubscription,
     root: AgentId,
     content: PushQuestionContent,
-): WebPushOutcome {
+    requestWriteStarted: AtomicBoolean,
+    completedBeforeWrite: AtomicBoolean,
+): WebPushDeliveryResult {
     var failure = WebPushOutcome.LOCAL_ERROR
     return try {
-        sendOnce(config, subscription, root, content) { failure = it }
+        val parsed = sendOnce(config, subscription, root, content, requestWriteStarted) { failure = it }
+        val writeStarted = requestWriteStarted.get()
+        if (!writeStarted) completedBeforeWrite.set(true)
+        // Non-final / malformed / 1xx responses after request write started must be recorded as
+        // unknown external delivery outcome rather than treated as settled (P1-7).
+        val unknown = !parsed.finalHttpStatusReceived && writeStarted
+        WebPushDeliveryResult(outcome = parsed.outcome, outcomeUnknown = unknown)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (interrupted: InterruptedException) {
         throw interrupted
     } catch (_: SocketTimeoutException) {
-        WebPushOutcome.TIMEOUT
+        val unknown = requestWriteStarted.get()
+        if (!unknown) completedBeforeWrite.set(true)
+        WebPushDeliveryResult(outcome = WebPushOutcome.TIMEOUT, outcomeUnknown = unknown)
     } catch (_: Exception) {
-        failure
+        val unknown = requestWriteStarted.get()
+        if (!unknown) completedBeforeWrite.set(true)
+        WebPushDeliveryResult(outcome = failure, outcomeUnknown = unknown)
     }
 }
 
@@ -577,8 +714,9 @@ private inline fun sendOnce(
     subscription: PushSubscription,
     root: AgentId,
     content: PushQuestionContent,
+    requestWriteStarted: AtomicBoolean,
     classifyFailureAs: (WebPushOutcome) -> Unit,
-): WebPushOutcome {
+): ParsedPushResponse {
     val material = requireNotNull(subscription.material)
     val uri = pushEndpoint(material.endpoint)
     val payload = encodePushPayload(root, subscription, content)
@@ -593,7 +731,9 @@ private inline fun sendOnce(
         socket.soTimeout = 5000
         if (proxy != null) {
             socket.outputStream.connectPush(uri.host)
-            if (!PushResponse(socket.inputStream).connected()) return WebPushOutcome.PROXY_ERROR
+            if (!PushResponse(socket.inputStream).connected()) {
+                return ParsedPushResponse(WebPushOutcome.PROXY_ERROR, finalHttpStatusReceived = false)
+            }
         }
         classifyFailureAs(WebPushOutcome.TLS_ERROR)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -605,8 +745,12 @@ private inline fun sendOnce(
             }
             tls.startHandshake()
             classifyFailureAs(WebPushOutcome.NETWORK_ERROR)
+            // Once HTTP request bytes begin writing to the push service, any subsequent timeout,
+            // disconnect, interruption, or non-final/malformed HTTP response leaves remote delivery
+            // outcome unknown (P1-7).
+            requestWriteStarted.set(true)
             tls.outputStream.postPush(uri, authorization, body)
-            PushResponse(tls.inputStream).outcome()
+            PushResponse(tls.inputStream).parseOutcome()
         }
     }
 }

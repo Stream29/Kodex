@@ -29,7 +29,9 @@ import io.github.stream29.kodex.environment.host.EnvironmentDiagnostics
 import io.github.stream29.kodex.environment.host.EnvironmentEnvInjector
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
+import io.github.stream29.kodex.environment.host.ExternalPresealGate
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
+import io.github.stream29.kodex.environment.host.NoOpPresealGate
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.environment.host.TerminalOutputPullResult
@@ -72,6 +74,9 @@ public class EnvironmentConnectionHub internal constructor(
     internal val namespace: String,
     internal val replicaId: String,
     internal val enableTerminalOutputPull: Boolean = true,
+    presealGate: ExternalPresealGate = NoOpPresealGate,
+    onEnvironmentStateChanged: () -> Unit = {},
+    onEnvironmentUnsettled: (String) -> Unit = {},
 ) {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + job)
@@ -116,6 +121,9 @@ public class EnvironmentConnectionHub internal constructor(
             override fun forLog(failure: Throwable) = failure.forDiagnosticLog()
             override fun describe(failure: Throwable) = failure.businessDiagnostic()
         },
+        presealGate = presealGate,
+        onEnvironmentStateChanged = onEnvironmentStateChanged,
+        onEnvironmentUnsettled = onEnvironmentUnsettled,
     )
 
     private val pullRelay: RedisTerminalOutputPullRelay? = if (enableTerminalOutputPull) {

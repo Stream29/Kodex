@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -1116,19 +1117,27 @@ internal fun classifyBusinessException(
         val effect = if (unconfirmedCommand || commandRoute || writeWait) BusinessEffect.Unknown else null
         return BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect)
     }
+    if (failure is AdmissionPresealedException) {
+        val effect = when {
+            !unconfirmedCommand && !commandRoute && !writeWait -> null
+            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
+            else -> BusinessEffect.Unknown
+        }
+        return BusinessError(BusinessErrorCode.UPGRADE_REQUIRED, requestId, effect)
+    }
     val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
     val (code, domainEffect) = when (failure) {
-        is BackendStopping -> BusinessErrorCode.UNAVAILABLE to
-            if (failure.operationNotStarted) BusinessEffect.NotApplied else BusinessEffect.Unknown
+        is BackendStopping -> BusinessErrorCode.UNAVAILABLE to when {
+            !unconfirmedCommand && !commandRoute && !writeWait -> null
+            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
+            else -> BusinessEffect.Unknown
+        }
         is BusinessRejected -> failure.code to failure.effect
-        is BusinessSubscriptionStopped -> failure.reason.code to
-            if (failure.reason == BusinessSubscriptionEnd.UpgradeRequired && (commandRoute || writeWait)) {
-                BusinessEffect.Unknown
-            } else if (writeWait) {
-                BusinessEffect.Unknown
-            } else {
-                null
-            }
+        is BusinessSubscriptionStopped -> failure.reason.code to when {
+            !commandRoute && !writeWait -> null
+            failure.operationNotStarted && !unconfirmedCommand -> BusinessEffect.NotApplied
+            else -> BusinessEffect.Unknown
+        }
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to if (writeWait) BusinessEffect.Unknown else null
         is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to
             if (writeWait) BusinessEffect.Unknown else BusinessEffect.NotApplied

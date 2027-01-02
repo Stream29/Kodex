@@ -64,6 +64,7 @@ public actual fun CoroutineScope.createMcpService(
     httpClientFactory: (() -> HttpClient)?,
     shellClientFactory: (() -> HostShellClient)?,
     coordinateRefresh: McpRefreshCoordinator?,
+    backgroundAdmission: McpBackgroundAdmission?,
 ): ManagedMcpService = McpServiceImpl(
     settings = settings,
     configurationStore = configurationStore,
@@ -72,6 +73,7 @@ public actual fun CoroutineScope.createMcpService(
     httpClientFactory = httpClientFactory,
     shellClientFactory = shellClientFactory,
     coordinateRefresh = coordinateRefresh,
+    backgroundAdmission = backgroundAdmission,
 )
 
 public actual class McpLogin actual constructor(

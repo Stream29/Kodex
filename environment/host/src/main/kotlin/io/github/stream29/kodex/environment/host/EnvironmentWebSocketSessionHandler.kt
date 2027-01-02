@@ -31,6 +31,7 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.utils.coroutines.StorageHandoff
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -44,7 +45,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,6 +55,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -508,7 +512,7 @@ internal class LocalAcpCallHandle(
     val configWaiters: MutableMap<String, CompletableDeferred<AcpLocalConfigOutcome>> = mutableMapOf()
 }
 
-internal enum class SessionPhase { Staging, Live, Closed }
+internal enum class SessionPhase { Staging, Publishing, Live, Closed }
 
 public class LiveAgentSession internal constructor(
     public val environmentId: EnvironmentId,
@@ -554,6 +558,13 @@ public class LiveAgentSession internal constructor(
 }
 
 private const val DrainingMessage = "Backend is draining."
+private const val PresealMessage = "Upgrade required."
+
+private val EnvironmentChannel.isHandshakeOpen: Boolean
+    get() = isAcceptingConnections && !isPresealed
+
+private fun EnvironmentChannel.handshakeClosedMessage(): String =
+    if (isPresealed && isAcceptingConnections) PresealMessage else DrainingMessage
 
 private suspend fun EnvironmentChannel.readAgentHello(
     session: EnvironmentFrameSession,
@@ -563,7 +574,7 @@ private suspend fun EnvironmentChannel.readAgentHello(
     val firstRead = withTimeoutOrNull(HandshakeTimeoutMillis) {
         runCatching { session.receive() }.also { currentCoroutineContext().ensureActive() }
     }
-    if (!isAcceptingConnections) return null
+    if (!isHandshakeOpen) return null
     val firstFrame = firstRead?.getOrNull()
     if (firstFrame !is EnvironmentFrame.Text) {
         val reason = when {
@@ -610,30 +621,853 @@ internal suspend fun LiveAgentSession.claimOwner(
     if (closed) withContext(NonCancellable) { release(this@claimOwner) }
 }
 
+private const val HandshakeWelcomeSendTimeoutMillis = 2_000L
+private const val HandshakeOwnerClaimTimeoutMillis = 2_000L
+private const val HandshakeRemoteCommitGraceMillis = 4_500L
+internal const val HandshakeDistributedLockTtlMillis = 10_000L
+internal const val HandshakeDistributedLockRenewTtlMillis = 15_000L
+internal const val HandshakeLockRevokeGraceMillis = 2_000L
+internal const val HandshakePgMaxCommitWindowMillis = 5_000L
+internal const val HandshakePgLockWaitTimeoutMillis = 2_000L
+internal const val HandshakeDoubleUnknownPollIntervalMillis = 100L
+internal const val HandshakeDoubleUnknownMaxReconcileMillis = 15_000L
+internal const val HandshakeBackgroundFenceReconcilePollMillis = 1_000L
+
+private enum class TriBoolResult {
+    True,
+    False,
+    Unavailable,
+}
+
+private sealed interface RedisOwnerReadResult {
+    data class Found(val owner: EnvironmentOwner) : RedisOwnerReadResult
+    data object Absent : RedisOwnerReadResult
+    data object Unavailable : RedisOwnerReadResult
+}
+
+private suspend fun EnvironmentChannel.readRedisOwnerAuthoritatively(
+    environmentId: EnvironmentId,
+): RedisOwnerReadResult = try {
+    withContext(NonCancellable) {
+        var readOwner: EnvironmentOwner? = null
+        val finished = withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            readOwner = owners.current(environmentId)
+            true
+        }
+        when {
+            finished == null -> RedisOwnerReadResult.Unavailable
+            readOwner != null -> RedisOwnerReadResult.Found(checkNotNull(readOwner))
+            else -> RedisOwnerReadResult.Absent
+        }
+    }
+} catch (_: Exception) {
+    RedisOwnerReadResult.Unavailable
+}
+
+private suspend fun EnvironmentChannel.checkHandshakeLockHeldAuthoritatively(
+    environmentId: EnvironmentId,
+    lockToken: String,
+): TriBoolResult = try {
+    withContext(NonCancellable) {
+        when (withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            owners.isHandshakeLockHeld(environmentId, lockToken)
+        }) {
+            true -> TriBoolResult.True
+            false -> TriBoolResult.False
+            null -> TriBoolResult.Unavailable
+        }
+    }
+} catch (_: Exception) {
+    TriBoolResult.Unavailable
+}
+
+private suspend fun EnvironmentChannel.isHandshakeLockStillHeld(
+    environmentId: EnvironmentId,
+    lockToken: String,
+): Boolean = checkHandshakeLockHeldAuthoritatively(environmentId, lockToken) == TriBoolResult.True
+
+private suspend fun EnvironmentChannel.renewHandshakeLockBounded(
+    environmentId: EnvironmentId,
+    lockToken: String,
+    ttlMillis: Long,
+): Boolean = try {
+    withContext(NonCancellable) {
+        withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            owners.renewHandshakeLock(environmentId, lockToken, ttlMillis)
+        } == true
+    }
+} catch (_: Exception) {
+    false
+}
+
+private suspend fun EnvironmentChannel.abortHandshakeLockAuthoritatively(
+    environmentId: EnvironmentId,
+    lockToken: String,
+    ttlMillis: Long,
+): TriBoolResult = try {
+    withContext(NonCancellable) {
+        when (withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            owners.abortHandshakeLock(environmentId, lockToken, ttlMillis)
+        }) {
+            true -> TriBoolResult.True
+            false -> TriBoolResult.False
+            null -> TriBoolResult.Unavailable
+        }
+    }
+} catch (failure: Exception) {
+    wsSessionLogger.warn(diagnostics.forLog(failure)) {
+        "Failed to abort handshake lock for '$environmentId'."
+    }
+    TriBoolResult.Unavailable
+}
+
+private suspend fun EnvironmentChannel.abortHandshakeLockBounded(
+    environmentId: EnvironmentId,
+    lockToken: String,
+    ttlMillis: Long,
+): Boolean = abortHandshakeLockAuthoritatively(environmentId, lockToken, ttlMillis) == TriBoolResult.True
+
+private suspend fun EnvironmentChannel.releaseHandshakeLockAuthoritatively(
+    environmentId: EnvironmentId,
+    lockToken: String,
+): TriBoolResult = try {
+    withContext(NonCancellable) {
+        when (withTimeoutOrNull(SessionCleanupTimeoutMillis) {
+            owners.releaseHandshakeLock(environmentId, lockToken)
+        }) {
+            true -> TriBoolResult.True
+            false -> TriBoolResult.False
+            null -> TriBoolResult.Unavailable
+        }
+    }
+} catch (failure: Exception) {
+    wsSessionLogger.warn(diagnostics.forLog(failure)) {
+        "Failed to release distributed handshake lock for '$environmentId'."
+    }
+    TriBoolResult.Unavailable
+}
+
+private suspend fun EnvironmentChannel.hasAnyHandshakeLockBounded(
+    environmentId: EnvironmentId,
+): Boolean = try {
+    withContext(NonCancellable) {
+        withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            owners.hasAnyHandshakeLock(environmentId)
+        } == true
+    }
+} catch (_: Exception) {
+    false
+}
+
+private suspend fun EnvironmentChannel.renewHandshakeLockForRollbackBounded(
+    environmentId: EnvironmentId,
+    lockToken: String,
+    ttlMillis: Long,
+): Boolean = try {
+    withContext(NonCancellable) {
+        withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+            owners.renewHandshakeLockForRollback(environmentId, lockToken, ttlMillis)
+        } == true
+    }
+} catch (_: Exception) {
+    false
+}
+
+private fun EnvironmentChannel.renewHandshakeLockSync(
+    environmentId: EnvironmentId,
+    lockToken: String,
+    ttlMillis: Long,
+): Boolean = try {
+    runBlocking { renewHandshakeLockBounded(environmentId, lockToken, ttlMillis) }
+} catch (_: Exception) {
+    false
+}
+
+private suspend fun EnvironmentChannel.settleFencePgState(
+    fence: EnvironmentChannel.UnconfirmedHandshakeFence,
+    targetGen: ConnectionGeneration,
+    expectedEnvOwner: ResourceOwner,
+    lockHeldByUs: Boolean,
+): Boolean {
+    val envId = fence.environmentId
+    val token = fence.lockToken
+    val prevGen = fence.previousGeneration
+
+    suspend fun inspectPgLockedSafe(): Boolean = try {
+        val current = withContext(NonCancellable + store.ioDispatcher) {
+            store.inspectHandshakeEnvironmentLocked(envId)
+        }
+        when {
+            current == null -> true
+            current.owner != expectedEnvOwner -> true
+            current.currentGeneration == prevGen -> {
+                if (lockHeldByUs && checkHandshakeLockHeldAuthoritatively(envId, token) != TriBoolResult.True) {
+                    false
+                } else {
+                    val postRead = readRedisOwnerAuthoritatively(envId)
+                    when (prevGen) {
+                        null -> postRead === RedisOwnerReadResult.Absent
+                        else -> postRead is RedisOwnerReadResult.Found && postRead.owner.generation == prevGen
+                    }
+                }
+            }
+            current.currentGeneration != null &&
+                current.currentGeneration.value > targetGen.value -> {
+                when (val redisOwner = readRedisOwnerAuthoritatively(envId)) {
+                    is RedisOwnerReadResult.Found ->
+                        redisOwner.owner.generation.value >= current.currentGeneration.value
+                    RedisOwnerReadResult.Absent,
+                    RedisOwnerReadResult.Unavailable -> false
+                }
+            }
+            else -> false
+        }
+    } catch (failure: Exception) {
+        wsSessionLogger.warn(diagnostics.forLog(failure)) {
+            "Failed locked PG inspection during unconfirmed fence reconciliation for '$envId'."
+        }
+        false
+    }
+
+    if (!lockHeldByUs) {
+        // NEVER mutate PG after losing exclusive distributed lock (`P1-5 C`);
+        // only confirm if locked PG state is already restored, revoked, transferred, or superseded.
+        if (inspectPgLockedSafe()) {
+            fence.pgRollbackDone.set(true)
+            return true
+        }
+        onEnvironmentUnsettled("environment_handshake_fence_lock_lost_pg_stranded")
+        return false
+    }
+
+    // Re-refresh `aborted:<token>` lock immediately before mutating PG (`P1-5 C`).
+    if (!renewHandshakeLockForRollbackBounded(envId, token, HandshakeDistributedLockTtlMillis)) {
+        onEnvironmentUnsettled("environment_handshake_lock_lost_before_rollback")
+        return false
+    }
+    val rolledBack = try {
+        withContext(NonCancellable + store.ioDispatcher) {
+            store.rollbackUnpublishedGeneration(
+                environmentId = envId,
+                expectedNewGeneration = targetGen,
+                previousGeneration = prevGen,
+            )
+        }
+    } catch (failure: Exception) {
+        wsSessionLogger.warn(diagnostics.forLog(failure)) {
+            "Failed PG rollback during unconfirmed fence reconciliation for '$envId'."
+        }
+        false
+    }
+    if (!rolledBack) {
+        if (inspectPgLockedSafe()) {
+            fence.pgRollbackDone.set(true)
+            return true
+        }
+        onEnvironmentUnsettled("environment_handshake_fence_pg_rollback_unconfirmed")
+        return false
+    }
+
+    // CAS hit: PG restored to `prevGen`. Verify lock STILL held AND Redis matches `prevGen`!
+    if (checkHandshakeLockHeldAuthoritatively(envId, token) != TriBoolResult.True) {
+        onEnvironmentUnsettled("environment_handshake_fence_pg_rollback_lock_lost")
+        return false
+    }
+    val postRead = readRedisOwnerAuthoritatively(envId)
+    val prevConfirmed = when (prevGen) {
+        null -> postRead === RedisOwnerReadResult.Absent
+        else -> postRead is RedisOwnerReadResult.Found && postRead.owner.generation == prevGen
+    }
+    if (!prevConfirmed) {
+        onEnvironmentUnsettled("environment_handshake_fence_pg_rollback_prev_gen_unconfirmed")
+        return false
+    }
+    fence.pgRollbackDone.set(true)
+    return true
+}
+
+/**
+ * Deterministically reconciles one persisted [EnvironmentChannel.UnconfirmedHandshakeFence]
+ * completely independent of local `Publishing` slot lifetime (`P1-5 B/D2`).
+ *
+ * Removes [fence] ONLY after proving all three required facts for this exact `lockToken`:
+ * 1. `token` can no longer commit a new Redis claim (`aborted:<token>` or authoritative `NotHeld`).
+ * 2. Authoritative post-abort Redis owner & PG state settlement are complete.
+ * 3. `releaseHandshakeLock` succeeded or `token` is authoritatively no longer held.
+ */
+internal suspend fun EnvironmentChannel.reconcileUnconfirmedFenceToken(
+    fence: EnvironmentChannel.UnconfirmedHandshakeFence,
+): Boolean = withContext(NonCancellable) {
+    fence.reconcileMutex.withLock {
+        if (!hasUnconfirmedFenceToken(fence.lockToken)) return@withLock true
+
+        val envId = fence.environmentId
+        val token = fence.lockToken
+
+        // While the original handshake coroutine still actively owns this lock token, only attempt
+        // to transition `active:<token>` -> `aborted:<token>` without racing PG rollback or release.
+        if (isHandshakeLockActive(token)) {
+            if (!fence.abortConfirmed.get()) {
+                when (abortHandshakeLockAuthoritatively(envId, token, HandshakeDistributedLockRenewTtlMillis)) {
+                    TriBoolResult.True -> {
+                        fence.abortConfirmed.set(true)
+                        sessions.markReservedLockAborted(token)
+                    }
+                    TriBoolResult.False -> {
+                        if (checkHandshakeLockHeldAuthoritatively(envId, token) == TriBoolResult.False) {
+                            fence.abortConfirmed.set(true)
+                            fence.lockReleasedConfirmed.set(true)
+                        }
+                    }
+                    TriBoolResult.Unavailable -> Unit
+                }
+            }
+            return@withLock false
+        }
+
+        // Step 1: Confirm `token` cannot commit any new claim (`aborted:<token>` or authoritative NotHeld).
+        val lockHeldByUs: Boolean
+        if (!fence.abortConfirmed.get()) {
+            when (abortHandshakeLockAuthoritatively(envId, token, HandshakeDistributedLockRenewTtlMillis)) {
+                TriBoolResult.True -> {
+                    fence.abortConfirmed.set(true)
+                    lockHeldByUs = true
+                }
+                TriBoolResult.False -> {
+                    when (checkHandshakeLockHeldAuthoritatively(envId, token)) {
+                        TriBoolResult.False -> {
+                            fence.abortConfirmed.set(true)
+                            fence.lockReleasedConfirmed.set(true)
+                            lockHeldByUs = false
+                        }
+                        TriBoolResult.True,
+                        TriBoolResult.Unavailable -> return@withLock false
+                    }
+                }
+                TriBoolResult.Unavailable -> return@withLock false
+            }
+        } else if (fence.lockReleasedConfirmed.get()) {
+            lockHeldByUs = false
+        } else if (fence.targetClaimConfirmedWithoutLive.get()) {
+            // Monotonic Scheme B (`P1-5 B`): target claim was already authoritatively confirmed
+            // without a live session; NEVER renew our aborted handshake lock or mutate PG.
+            lockHeldByUs = false
+        } else {
+            if (renewHandshakeLockForRollbackBounded(envId, token, HandshakeDistributedLockRenewTtlMillis)) {
+                lockHeldByUs = true
+            } else {
+                when (checkHandshakeLockHeldAuthoritatively(envId, token)) {
+                    TriBoolResult.False -> {
+                        fence.lockReleasedConfirmed.set(true)
+                        lockHeldByUs = false
+                    }
+                    TriBoolResult.True -> lockHeldByUs = true
+                    TriBoolResult.Unavailable -> return@withLock false
+                }
+            }
+        }
+
+        // Step 2 & 3: Authoritative post-abort Redis owner inspection + safe PG rollback/verification.
+        val targetGen = fence.targetGeneration
+        val targetOwner = fence.targetOwner
+        val expectedEnvOwner = fence.expectedEnvOwner
+        if (!fence.ownerCheckedPostAbort.get() || (fence.needsPgRollback && !fence.pgRollbackDone.get())) {
+            suspend fun settleOrphanedCommittedTarget(
+                confirmedTargetGen: ConnectionGeneration,
+                confirmedExpectedOwner: ResourceOwner,
+            ): Boolean {
+                // Monotonic Scheme B (`P1-5 B`): once B was authoritatively confirmed in Redis without
+                // a live session, NEVER delete `targetOwner` from Redis and NEVER roll back PG even if
+                // B's Redis owner later expires to `Absent` or becomes temporarily unreadable.
+                // Release our own aborted handshake lock (so fresh reconnect `n+2` is not deadlocked)
+                // and keep this concrete token in `unconfirmedFenceTokens` until locked PG + Redis
+                // prove revoked, owner changed, or a higher published generation.
+                onEnvironmentUnsettled("environment_handshake_unconfirmed_fence_claimed_by_target_without_live")
+                if (!fence.lockReleasedConfirmed.get()) {
+                    when (releaseHandshakeLockAuthoritatively(envId, token)) {
+                        TriBoolResult.True -> fence.lockReleasedConfirmed.set(true)
+                        TriBoolResult.False -> {
+                            if (checkHandshakeLockHeldAuthoritatively(envId, token) == TriBoolResult.False) {
+                                fence.lockReleasedConfirmed.set(true)
+                            }
+                        }
+                        TriBoolResult.Unavailable -> Unit
+                    }
+                }
+                val supersededOrRetired = try {
+                    val current = withContext(NonCancellable + store.ioDispatcher) {
+                        store.inspectHandshakeEnvironmentLocked(envId)
+                    }
+                    when {
+                        current == null -> true
+                        current.owner != confirmedExpectedOwner -> true
+                        current.currentGeneration != null &&
+                            current.currentGeneration.value > confirmedTargetGen.value -> {
+                            when (val freshRedis = readRedisOwnerAuthoritatively(envId)) {
+                                is RedisOwnerReadResult.Found ->
+                                    freshRedis.owner.generation.value >= current.currentGeneration.value
+                                RedisOwnerReadResult.Absent,
+                                RedisOwnerReadResult.Unavailable -> false
+                            }
+                        }
+                        else -> false
+                    }
+                } catch (failure: Exception) {
+                    wsSessionLogger.warn(diagnostics.forLog(failure)) {
+                        "Failed locked PG check for orphaned committed target '$envId' generation=${confirmedTargetGen.value}."
+                    }
+                    false
+                }
+                if (!supersededOrRetired) {
+                    return false
+                }
+                fence.ownerCheckedPostAbort.set(true)
+                fence.pgRollbackDone.set(true)
+                return true
+            }
+
+            if (targetGen == null || targetOwner == null || expectedEnvOwner == null) {
+                fence.ownerCheckedPostAbort.set(true)
+                if (!fence.needsPgRollback) {
+                    fence.pgRollbackDone.set(true)
+                }
+            } else if (fence.targetClaimConfirmedWithoutLive.get()) {
+                if (!settleOrphanedCommittedTarget(targetGen, expectedEnvOwner)) {
+                    return@withLock false
+                }
+            } else {
+                when (val redisOwner = readRedisOwnerAuthoritatively(envId)) {
+                    RedisOwnerReadResult.Unavailable -> return@withLock false
+                    is RedisOwnerReadResult.Found -> {
+                        when {
+                            redisOwner.owner == targetOwner -> {
+                                // Target B actually won Redis; NEVER roll back PG and NEVER delete
+                                // the unique Redis owner to clear the fence ledger (`P1-5 B`).
+                                if (currentLiveSession(envId)?.generation == targetGen) {
+                                    fence.ownerCheckedPostAbort.set(true)
+                                    fence.pgRollbackDone.set(true)
+                                } else {
+                                    val promotion = fence.pendingPromotion
+                                    val publishResult = if (promotion != null) {
+                                        sessions.tryPromotePendingFenceLive(
+                                            promotion = promotion,
+                                            authoritativeRedisClaimConfirmed = true,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                    if (publishResult != null) {
+                                        val livePromotion = checkNotNull(promotion)
+                                        if (publishResult.detachedPrevious != null) {
+                                            settleDetachedSession(
+                                                live = checkNotNull(publishResult.previous),
+                                                detached = publishResult.detachedPrevious,
+                                                reason = DisconnectReason.GenerationSuperseded,
+                                                revokeAllEnvironmentCredentials = false,
+                                            )
+                                        }
+                                        if (publishResult.fencedBeforeCommit || isPresealed) {
+                                            onEnvironmentUnsettled("environment_handshake_late_claim_committed_after_fence")
+                                        }
+                                        onEnvironmentStateChanged()
+                                        livePromotion.outcome.complete(livePromotion.session)
+                                        fence.ownerCheckedPostAbort.set(true)
+                                        fence.pgRollbackDone.set(true)
+                                    } else {
+                                        fence.targetClaimConfirmedWithoutLive.set(true)
+                                        closePendingPromotion(promotion)
+                                        if (!settleOrphanedCommittedTarget(targetGen, expectedEnvOwner)) {
+                                            return@withLock false
+                                        }
+                                    }
+                                }
+                            }
+                            redisOwner.owner.generation.value > targetGen.value -> {
+                                closePendingPromotion(fence.pendingPromotion)
+                                val supersededConfirmed = try {
+                                    val current = withContext(NonCancellable + store.ioDispatcher) {
+                                        store.inspectHandshakeEnvironmentLocked(envId)
+                                    }
+                                    when {
+                                        current == null -> true
+                                        current.owner != expectedEnvOwner -> true
+                                        current.currentGeneration != null &&
+                                            current.currentGeneration.value > targetGen.value ->
+                                            redisOwner.owner.generation.value >= current.currentGeneration.value
+                                        else -> false
+                                    }
+                                } catch (failure: Exception) {
+                                    wsSessionLogger.warn(diagnostics.forLog(failure)) {
+                                        "Failed locked PG supersession verification for '$envId' generation=${targetGen.value}."
+                                    }
+                                    false
+                                }
+                                if (!supersededConfirmed) return@withLock false
+                                fence.ownerCheckedPostAbort.set(true)
+                                fence.pgRollbackDone.set(true)
+                            }
+                            else -> {
+                                closePendingPromotion(fence.pendingPromotion)
+                                fence.ownerCheckedPostAbort.set(true)
+                                if (fence.needsPgRollback && !fence.pgRollbackDone.get()) {
+                                    val pgSettled = settleFencePgState(
+                                        fence = fence,
+                                        targetGen = targetGen,
+                                        expectedEnvOwner = expectedEnvOwner,
+                                        lockHeldByUs = lockHeldByUs,
+                                    )
+                                    if (!pgSettled) return@withLock false
+                                }
+                            }
+                        }
+                    }
+                    RedisOwnerReadResult.Absent -> {
+                        closePendingPromotion(fence.pendingPromotion)
+                        fence.ownerCheckedPostAbort.set(true)
+                        if (fence.needsPgRollback && !fence.pgRollbackDone.get()) {
+                            val pgSettled = settleFencePgState(
+                                fence = fence,
+                                targetGen = targetGen,
+                                expectedEnvOwner = expectedEnvOwner,
+                                lockHeldByUs = lockHeldByUs,
+                            )
+                            if (!pgSettled) return@withLock false
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 4: Confirm lock release ONLY AFTER Steps 1 + 2 + 3 are all authoritatively complete.
+        if (!fence.lockReleasedConfirmed.get()) {
+            when (releaseHandshakeLockAuthoritatively(envId, token)) {
+                TriBoolResult.True -> fence.lockReleasedConfirmed.set(true)
+                TriBoolResult.False -> {
+                    when (checkHandshakeLockHeldAuthoritatively(envId, token)) {
+                        TriBoolResult.False -> fence.lockReleasedConfirmed.set(true)
+                        TriBoolResult.True,
+                        TriBoolResult.Unavailable -> {
+                            onEnvironmentUnsettled("environment_handshake_lock_release_unconfirmed")
+                            return@withLock false
+                        }
+                    }
+                }
+                TriBoolResult.Unavailable -> {
+                    onEnvironmentUnsettled("environment_handshake_lock_release_unconfirmed")
+                    return@withLock false
+                }
+            }
+        }
+
+        val allConfirmed = fence.abortConfirmed.get() &&
+            fence.ownerCheckedPostAbort.get() &&
+            (!fence.needsPgRollback || fence.pgRollbackDone.get()) &&
+            fence.lockReleasedConfirmed.get()
+        if (allConfirmed) {
+            if (targetGen != null) {
+                clearUnresolvedPublishReconciliation(envId, targetGen)
+            }
+            removeConfirmedFenceToken(token)
+        }
+        allConfirmed
+    }
+}
+
+/**
+ * Ensures one channel-scoped single-flight background reconciler runs for [fence] until all
+ * authoritative fence steps complete or `closeAll()` cancels the channel scope (`P1-5 B/D2`).
+ * Continuously renews the shared Redis handshake lock while unresolved so live cross-replica `A`
+ * observes `hasAnyHandshakeLock == true` and never passively detaches past the 15s inline budget.
+ */
+internal fun EnvironmentChannel.ensureBackgroundFenceReconciler(
+    fence: EnvironmentChannel.UnconfirmedHandshakeFence,
+) {
+    launchBackgroundFenceReconciler(fence.lockToken) {
+        while (isActive && hasUnconfirmedFenceToken(fence.lockToken)) {
+            try {
+                if (!fence.lockReleasedConfirmed.get() && !fence.targetClaimConfirmedWithoutLive.get()) {
+                    renewHandshakeLockForRollbackBounded(
+                        fence.environmentId,
+                        fence.lockToken,
+                        HandshakeDistributedLockRenewTtlMillis,
+                    )
+                }
+                if (reconcileUnconfirmedFenceToken(fence)) {
+                    break
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                wsSessionLogger.warn(diagnostics.forLog(failure)) {
+                    "Unexpected error in background handshake fence reconciler for '${fence.environmentId}'."
+                }
+            }
+            if (!hasUnconfirmedFenceToken(fence.lockToken)) break
+            delay(backgroundFenceReconcilePollMillis)
+        }
+    }
+}
+
+/**
+ * Invoked by pre-seal when draining active commit windows times out (`commit_window_drain_timeout`)
+ * or while retrying `FailClosedPendingFence`, strictly BEFORE finalizing `PresealAdmissionPhase.Sealed`
+ * (`P1-5 D2`).
+ *
+ * 1. Locally fences every currently reserved `Publishing` slot (`claimFencedBeforeSend = true`) and
+ *    atomically aborts its Redis lock (`active:<token>` -> `aborted:<token>`), persisting any
+ *    unconfirmed abort or unsettled reservation into process-level `unconfirmedFenceTokens`.
+ * 2. ALWAYS traverses ALL persisted `unconfirmedFenceTokens` (even when `reservedPublishers` is
+ *    empty and `activeCommitWindows == 0`) and removes a concrete token ONLY after proving:
+ *    (a) no new claim possible, (b) authoritative post-abort owner + PG settlement, and
+ *    (c) lock release confirmed / no longer held.
+ * 3. Returns `true` ONLY when BOTH `reservedPublishers` and `unconfirmedFenceTokens` are empty and
+ *    all entries were authoritatively confirmed.
+ */
+public suspend fun EnvironmentChannel.abortReservedHandshakeLocksAndAwaitGrace(
+    graceMillis: Long = HandshakeLockRevokeGraceMillis,
+): Boolean {
+    val snapshot = sessions.snapshotReservedPublishers()
+    var allAbortsConfirmed = true
+    withContext(NonCancellable) {
+        for (reserved in snapshot) {
+            reserved.claimFencedBeforeSend.set(true)
+        }
+        for (reserved in snapshot) {
+            val envId = reserved.session.environmentId
+            val token = reserved.lockToken
+            val abortResult = abortHandshakeLockAuthoritatively(
+                envId,
+                token,
+                HandshakeDistributedLockRenewTtlMillis,
+            )
+            if (abortResult == TriBoolResult.True) {
+                reserved.lockAbortedConfirmed.set(true)
+            } else {
+                allAbortsConfirmed = false
+                onEnvironmentUnsettled("preseal_handshake_lock_abort_unconfirmed")
+                registerUnconfirmedFenceToken(
+                    environmentId = envId,
+                    lockToken = token,
+                    targetGeneration = reserved.session.generation,
+                    previousGeneration = reserved.previousGeneration,
+                    targetOwner = reserved.session.owner(replicaId),
+                    expectedEnvOwner = reserved.session.envOwner,
+                    needsPgRollback = true,
+                    abortConfirmed = false,
+                )
+            }
+        }
+        if (snapshot.isNotEmpty() && graceMillis > 0L) {
+            withTimeoutOrNull(graceMillis) {
+                for (reserved in snapshot) {
+                    reserved.settled.await()
+                }
+            }
+        }
+        for (reserved in snapshot) {
+            if (!reserved.settled.isCompleted) {
+                registerUnconfirmedFenceToken(
+                    environmentId = reserved.session.environmentId,
+                    lockToken = reserved.lockToken,
+                    targetGeneration = reserved.session.generation,
+                    previousGeneration = reserved.previousGeneration,
+                    targetOwner = reserved.session.owner(replicaId),
+                    expectedEnvOwner = reserved.session.envOwner,
+                    needsPgRollback = true,
+                    abortConfirmed = reserved.lockAbortedConfirmed.get(),
+                )
+            }
+        }
+
+        val unconfirmedSnapshot = snapshotUnconfirmedFenceTokens()
+        for (fence in unconfirmedSnapshot) {
+            val confirmed = reconcileUnconfirmedFenceToken(fence)
+            if (!confirmed && !isHandshakeLockActive(fence.lockToken)) {
+                ensureBackgroundFenceReconciler(fence)
+            }
+        }
+    }
+    val allSettled = snapshot.all { it.settled.isCompleted }
+    if (!allSettled) {
+        onEnvironmentUnsettled("preseal_reserved_publish_unsettled")
+    }
+    val remainingReserved = sessions.snapshotReservedPublishers()
+    val remainingUnconfirmed = snapshotUnconfirmedFenceTokens()
+    return allAbortsConfirmed &&
+        allSettled &&
+        remainingReserved.isEmpty() &&
+        remainingUnconfirmed.isEmpty()
+}
+
+/** Compatibility alias delegating to two-state [abortReservedHandshakeLocksAndAwaitGrace]. */
+public suspend fun EnvironmentChannel.revokeReservedHandshakeLocksAndAwaitGrace(
+    graceMillis: Long = HandshakeLockRevokeGraceMillis,
+): Boolean = abortReservedHandshakeLocksAndAwaitGrace(graceMillis = graceMillis)
+
+/**
+ * Keeps a parked live WebSocket open after foreground reconcile timeout until either:
+ * 1. The background fence reconciler authoritatively reads `Found(targetOwner)` and promotes
+ *    [promotion.session] to `Live` (returning the promoted [LiveAgentSession]), OR
+ * 2. The background fence reconciler confirms non-owner / channel closes (`null`), OR
+ * 3. [wsSession] physically disconnects (atomically marking [promotion] closed so Scheme B
+ *    retains unresolved handoff responsibility without deleting the Redis owner) (`P1-5 B`).
+ */
+private suspend fun EnvironmentChannel.awaitPendingFencePromotion(
+    wsSession: EnvironmentFrameSession,
+    promotion: EnvironmentChannel.PendingLivePromotion,
+): LiveAgentSession? = coroutineScope {
+    val closeWatcher = launch {
+        try {
+            wsSession.awaitClose()
+        } catch (_: Exception) {
+            // Treat transport errors while parked as socket closure.
+        } finally {
+            closePendingPromotion(promotion)
+        }
+    }
+    try {
+        promotion.outcome.await()
+    } catch (cancelled: CancellationException) {
+        // Linearized with `tryPromotePendingFenceLive` under `stateLock`:
+        // - If `Waiting`, atomically transitions to `Closed` and NEVER detaches or releases Redis B
+        //   (forcing Scheme B retention).
+        // - Returns `Promoted` ONLY after `promotion.session` is already genuinely published `Live`.
+        if (closePendingPromotion(promotion) == EnvironmentChannel.PromotionState.Promoted) {
+            withContext(NonCancellable) {
+                detachSession(
+                    promotion.session,
+                    DisconnectReason.SocketClosed,
+                    "Handshake cancelled after background fence promotion.",
+                    requireCurrent = true,
+                )
+            }
+        }
+        throw cancelled
+    } finally {
+        closeWatcher.cancel()
+    }
+}
+
 public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     session: EnvironmentFrameSession,
     tokenContext: AuthenticatedTokenContext,
     expectedProtocolVersion: String,
     refreshStdioForHandshake: suspend (EnvironmentId, ResourceOwner) -> Unit,
+    onHandshakeFinished: () -> Unit = {},
 ) {
     val parent = currentCoroutineContext()[Job]
     val handshake = sessions.beginHandshakeAdmission(parent) ?: return withContext(NonCancellable) {
-        closeSocket(session, EnvironmentClose(1001, DrainingMessage))
+        closeSocket(session, EnvironmentClose(1001, handshakeClosedMessage()))
     }
     val loopJob = Job(parent)
     var publishedSession: LiveAgentSession? = null
+    var pendingDetachedPrevious: Pair<LiveAgentSession, EnvironmentChannel.DetachedSession>? = null
     var transportFailure: Throwable? = null
     var rejected = false
+    var commitWindowHeld = false
+    var acquiredHandshakeLockEnv: EnvironmentId? = null
+    var acquiredHandshakeLockToken: String? = null
+    var activeReservedPublisher: EnvironmentChannel.ReservedPublisher? = null
+    var latestHandshakeRegistration: EnvironmentHandshakeRegistration? = null
+    var latestTargetOwner: EnvironmentOwner? = null
+    var handedOffFence: EnvironmentChannel.UnconfirmedHandshakeFence? = null
+    var parkedPromotion: EnvironmentChannel.PendingLivePromotion? = null
+
+    fun releaseCommitWindowIfHeld() {
+        if (commitWindowHeld) {
+            commitWindowHeld = false
+            sessions.endCommitWindow()
+        }
+    }
+
+    fun completeActiveReservedSettled() {
+        val reservedEntry = activeReservedPublisher ?: return
+        activeReservedPublisher = null
+        reservedEntry.settled.complete(Unit)
+    }
+
+    fun handOffLockToFenceReconciler(
+        envId: EnvironmentId,
+        token: String,
+        registration: EnvironmentHandshakeRegistration,
+        targetOwner: EnvironmentOwner,
+        abortConfirmed: Boolean = false,
+        ownerCheckedPostAbort: Boolean = false,
+        pendingPromotion: EnvironmentChannel.PendingLivePromotion? = null,
+    ) {
+        val fence = registerUnconfirmedFenceToken(
+            environmentId = envId,
+            lockToken = token,
+            targetGeneration = registration.generation,
+            previousGeneration = registration.previousGeneration,
+            targetOwner = targetOwner,
+            expectedEnvOwner = registration.owner,
+            needsPgRollback = true,
+            abortConfirmed = abortConfirmed,
+            ownerCheckedPostAbort = ownerCheckedPostAbort,
+            pendingPromotion = pendingPromotion,
+        )
+        handedOffFence = fence
+        acquiredHandshakeLockEnv = null
+        acquiredHandshakeLockToken = null
+    }
+
+    suspend fun releaseHandshakeLockIfHeld() {
+        val envId = acquiredHandshakeLockEnv ?: return
+        val token = acquiredHandshakeLockToken ?: return
+        acquiredHandshakeLockEnv = null
+        acquiredHandshakeLockToken = null
+        withContext(NonCancellable) {
+            val released = releaseHandshakeLockAuthoritatively(envId, token)
+            val confirmedGone = when (released) {
+                TriBoolResult.True -> true
+                TriBoolResult.False -> checkHandshakeLockHeldAuthoritatively(envId, token) == TriBoolResult.False
+                TriBoolResult.Unavailable -> false
+            }
+            if (!confirmedGone) {
+                wsSessionLogger.warn {
+                    "Could not confirm release of distributed handshake lock for '$envId'; retaining concrete fence token."
+                }
+                onEnvironmentUnsettled("environment_handshake_lock_release_unconfirmed")
+                val reg = latestHandshakeRegistration
+                val isPublished = publishedSession != null
+                val fence = registerUnconfirmedFenceToken(
+                    environmentId = envId,
+                    lockToken = token,
+                    targetGeneration = reg?.generation,
+                    previousGeneration = reg?.previousGeneration,
+                    targetOwner = latestTargetOwner,
+                    expectedEnvOwner = reg?.owner,
+                    needsPgRollback = !isPublished && reg != null,
+                )
+                markHandshakeLockInactive(token)
+                ensureBackgroundFenceReconciler(fence)
+            } else {
+                markHandshakeLockInactive(token)
+            }
+        }
+    }
 
     suspend fun reject(code: HandshakeErrorCode, message: String) {
-        if (!isAcceptingConnections) return
+        if (!isHandshakeOpen) return
         rejected = true
         sendHandshakeRejection(session, code, message)
     }
 
+    suspend fun settlePendingDetachedPrevious() {
+        val pending = pendingDetachedPrevious ?: return
+        pendingDetachedPrevious = null
+        settleDetachedSession(
+            live = pending.first,
+            detached = pending.second,
+            reason = DisconnectReason.GenerationSuperseded,
+            revokeAllEnvironmentCredentials = false,
+        )
+    }
+
     suspend fun admit(hello: EnvironmentControlFrame.AgentHello): LiveAgentSession? =
         admissionLockFor(hello.environmentId).withLock {
-            if (!isAcceptingConnections) return@withLock null
+            if (!sessions.canProceedUnpublished(handshake)) return@withLock null
             val rejection = validateAgentHandshake(
                 hello = hello,
                 token = tokenContext,
@@ -646,92 +1480,829 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 return@withLock null
             }
 
-            if (!isAcceptingConnections) return@withLock null
-            val registration = try {
-                withContext(store.ioDispatcher) {
-                    store.registerHandshake(
-                        environmentId = hello.environmentId,
-                        displayName = hello.displayName,
-                        osPlatform = hello.osPlatform,
-                        hostname = hello.hostname,
-                        discoveredShells = hello.discoveredShells,
-                        hostDefaultShell = hello.hostDefaultShell,
-                    )
-                }
+            // 1. Read-only PG preflight BEFORE acquiring the distributed handshake lock or touching
+            // PG `next_connection_generation` / Redis owners (`P1-5 A`).
+            val preflight = try {
+                withContext(store.ioDispatcher) { store.inspectHandshakeEnvironment(hello.environmentId) }
             } catch (_: StorageHandoff) {
                 reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
                 return@withLock null
             }
-            if (!isAcceptingConnections) return@withLock null
-            if (registration == null) {
+            if (preflight == null) {
                 reject(HandshakeErrorCode.ENVIRONMENT_REVOKED, "Environment '${hello.environmentId}' has been revoked.")
                 return@withLock null
             }
 
-            val previous = liveSession(hello.environmentId)
-            if (previous != null) detachSession(previous, DisconnectReason.GenerationSuperseded)
-            val authorized = try {
-                refreshStdioForHandshake(hello.environmentId, registration.owner)
-                withContext(store.ioDispatcher) {
-                    store.isCurrentGeneration(hello.environmentId, registration.generation) && auth.isTokenActive(tokenContext.tokenId)
+            suspend fun rollbackOrMarkUnsettled(
+                code: String,
+                registration: EnvironmentHandshakeRegistration,
+                lockToken: String,
+            ): Boolean {
+                // Fence BEFORE mutating PG (`P1-5 C/D2`): refresh distributed lock in either
+                // `active:<token>` or `aborted:<token>` state so a stale executor whose lock
+                // expired or was stolen NEVER alters PG, while a pre-seal aborted attempt retains
+                // exclusive authority to restore PG cleanly back to `previousGeneration`.
+                if (!renewHandshakeLockForRollbackBounded(hello.environmentId, lockToken, HandshakeDistributedLockTtlMillis)) {
+                    onEnvironmentUnsettled("environment_handshake_lock_lost_before_rollback")
+                    return false
                 }
-            } catch (_: StorageHandoff) {
-                reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
-                return@withLock null
-            }
-            if (!authorized || !isAcceptingConnections) return@withLock null
-            val welcome = EnvironmentControlFrame.BackendWelcome(
-                protocolVersion = expectedProtocolVersion,
-                backendInstanceId = backendInstanceId,
-                environmentId = hello.environmentId,
-                connectionGeneration = registration.generation,
-                heartbeatIntervalMillis = config.heartbeatIntervalMillis,
-                deadTimeoutMillis = config.deadTimeoutMillis,
-            )
-            // Send BackendWelcome BEFORE publishing LiveAgentSession so no dispatch can race ahead
-            // of Welcome and failed welcomes never publish a live session.
-            try {
-                session.sendControl(welcome)
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                wsSessionLogger.warn(diagnostics.forLog(error)) {
-                    "Could not send BackendWelcome to '${hello.environmentId}' generation=${registration.generation.value}."
+                val rolledBack = try {
+                    withContext(NonCancellable + store.ioDispatcher) {
+                        store.rollbackUnpublishedGeneration(
+                            environmentId = hello.environmentId,
+                            expectedNewGeneration = registration.generation,
+                            previousGeneration = registration.previousGeneration,
+                        )
+                    }
+                } catch (rollbackFailure: Exception) {
+                    wsSessionLogger.warn(diagnostics.forLog(rollbackFailure)) {
+                        "Failed to roll back unpublished generation for '${hello.environmentId}' ($code)."
+                    }
+                    false
                 }
-                return@withLock null
+                if (!rolledBack) {
+                    // CAS missed or threw (`P1-5 B/C`): inspect row-lock-serialized PG state (`FOR UPDATE`)
+                    // and NEVER infer safety from `currentPgGen > registration.generation` alone.
+                    val safe = try {
+                        val current = withContext(NonCancellable + store.ioDispatcher) {
+                            store.inspectHandshakeEnvironmentLocked(hello.environmentId)
+                        }
+                        when {
+                            current == null -> true
+                            current.owner != registration.owner -> true
+                            current.currentGeneration == registration.previousGeneration -> {
+                                if (!isHandshakeLockStillHeld(hello.environmentId, lockToken)) {
+                                    false
+                                } else {
+                                    val prevGen = registration.previousGeneration
+                                    val redisOwner = readRedisOwnerAuthoritatively(hello.environmentId)
+                                    when (prevGen) {
+                                        null -> redisOwner === RedisOwnerReadResult.Absent
+                                        else -> redisOwner is RedisOwnerReadResult.Found && redisOwner.owner.generation == prevGen
+                                    }
+                                }
+                            }
+                            current.currentGeneration != null &&
+                                current.currentGeneration.value > registration.generation.value -> {
+                                when (val redisOwner = readRedisOwnerAuthoritatively(hello.environmentId)) {
+                                    is RedisOwnerReadResult.Found ->
+                                        redisOwner.owner.generation.value >= current.currentGeneration.value
+                                    RedisOwnerReadResult.Absent,
+                                    RedisOwnerReadResult.Unavailable -> false
+                                }
+                            }
+                            else -> false
+                        }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!safe) {
+                        onEnvironmentUnsettled(code)
+                    }
+                    return safe
+                }
+                // CAS hit (PG restored to `previousGeneration`, `P1-5 C/D2`):
+                // Safe ONLY if we still exclusively own the lock (`active:` or `aborted:`) AND
+                // Redis authoritatively confirms the restored generation.
+                if (!isHandshakeLockStillHeld(hello.environmentId, lockToken)) {
+                    onEnvironmentUnsettled("${code}_lock_lost")
+                    return false
+                }
+                val prevGen = registration.previousGeneration
+                val redisOwner = readRedisOwnerAuthoritatively(hello.environmentId)
+                val restoredGenConfirmed = when (prevGen) {
+                    null -> redisOwner === RedisOwnerReadResult.Absent
+                    else -> redisOwner is RedisOwnerReadResult.Found && redisOwner.owner.generation == prevGen
+                }
+                if (!restoredGenConfirmed) {
+                    onEnvironmentUnsettled("${code}_prev_gen_unconfirmed")
+                    return false
+                }
+                return true
             }
 
-            val connectedAt = timeSource.markNow()
-            val created = LiveAgentSession(
-                environmentId = hello.environmentId,
-                tokenId = tokenContext.tokenId,
-                generation = registration.generation,
-                kodexHome = hello.kodexHome,
-                wsSession = session,
-                envOwner = registration.owner,
-                lastActivityMark = connectedAt,
-                sessionJob = loopJob,
-                phase = SessionPhase.Staging,
-            )
-            if (!sessions.stageSession(created)) return@withLock null
-            publishedSession = created
-            if (!isAcceptingConnections || created.closed) return@withLock null
-            val claimed = created.claimOwner(
-                claim = { owners.claim(hello.environmentId, created.owner(replicaId)) },
-                release = { releaseOwner(it) },
-            )
-            if (!claimed || !isCurrent(created)) {
-                if (isAcceptingConnections) detachSession(created, DisconnectReason.GenerationSuperseded)
+            /**
+             * Executes [rollbackOrMarkUnsettled] and, whenever PG recovery is NOT authoritatively
+             * confirmed (`false`), immediately transfers the concrete [lockToken] to the background
+             * fence reconciler (`unconfirmedFenceTokens`) so `finally` NEVER releases the shared
+             * distributed lock prematurely (`P1-5 B/D2`).
+             */
+            suspend fun rollbackOrHandOffFence(
+                code: String,
+                registration: EnvironmentHandshakeRegistration,
+                lockToken: String,
+                abortConfirmed: Boolean = false,
+                ownerCheckedPostAbort: Boolean = false,
+            ): Boolean {
+                val pgSettled = rollbackOrMarkUnsettled(code, registration, lockToken)
+                if (!pgSettled) {
+                    val target = latestTargetOwner ?: EnvironmentOwner(
+                        generation = registration.generation,
+                        replicaId = replicaId,
+                        kodexHome = hello.kodexHome,
+                        envOwner = registration.owner,
+                    )
+                    handOffLockToFenceReconciler(
+                        envId = hello.environmentId,
+                        token = lockToken,
+                        registration = registration,
+                        targetOwner = target,
+                        abortConfirmed = abortConfirmed,
+                        ownerCheckedPostAbort = ownerCheckedPostAbort,
+                        pendingPromotion = null,
+                    )
+                }
+                return pgSettled
+            }
+
+            suspend fun verifyPgUnchangedOrMarkUnsettled(
+                code: String,
+                expectedOwner: ResourceOwner,
+                expectedPrevious: ConnectionGeneration?,
+                lockToken: String,
+                pgAttemptDone: CompletableDeferred<Unit>,
+            ) {
+                // Row-lock serialized verification + safe compensation (`P1-5 C`):
+                // 1. Wait bounded for the original JDBC attempt coroutine/thread to exit.
+                // 2. Acquire a PG row lock (`SELECT ... FOR UPDATE` with `lock_timeout = 2000ms`) so
+                //    any still-finishing server transaction MUST commit/roll back before we read.
+                // 3. If PG did NOT advance (`current == expectedPrevious`), declare safe ONLY while
+                //    we still exclusively hold the lock.
+                // 4. If PG committed this exact attempt's unpublished generation (`expectedPrevious + 1`)
+                //    with unchanged owner (before any Welcome or Redis claim ever ran), atomically
+                //    transition our lock to `aborted:<token>`, confirm Redis still holds `expectedPrevious`,
+                //    and safely roll back PG back to `expectedPrevious` so live `A` keeps full PG+Redis
+                //    settlement eligibility instead of leaving an orphaned `n+1`.
+                val expectedCommittedGen = ConnectionGeneration((expectedPrevious?.value ?: 0L) + 1L)
+                val safe = try {
+                    withContext(NonCancellable) {
+                        val attemptExited = withTimeoutOrNull(HandshakePgLockWaitTimeoutMillis) {
+                            pgAttemptDone.await()
+                            true
+                        } == true
+                        if (!attemptExited) return@withContext false
+                        val current = withContext(store.ioDispatcher) {
+                            store.inspectHandshakeEnvironmentLocked(hello.environmentId)
+                        }
+                        when {
+                            current == null -> true
+                            current.owner != expectedOwner -> true
+                            current.currentGeneration == expectedPrevious ->
+                                isHandshakeLockStillHeld(hello.environmentId, lockToken)
+                            current.currentGeneration == expectedCommittedGen -> {
+                                val aborted = abortHandshakeLockBounded(
+                                    hello.environmentId,
+                                    lockToken,
+                                    HandshakeDistributedLockRenewTtlMillis,
+                                )
+                                if (!aborted) {
+                                    onEnvironmentUnsettled("environment_handshake_lock_lost_before_rollback")
+                                    return@withContext false
+                                }
+                                val redisOwner = readRedisOwnerAuthoritatively(hello.environmentId)
+                                val redisMatchesExpectedPrev = when (expectedPrevious) {
+                                    null -> redisOwner === RedisOwnerReadResult.Absent
+                                    else -> redisOwner is RedisOwnerReadResult.Found &&
+                                        redisOwner.owner.generation == expectedPrevious
+                                }
+                                if (!redisMatchesExpectedPrev) {
+                                    return@withContext false
+                                }
+                                wsSessionLogger.warn {
+                                    "Row-lock verification confirmed PG committed unpublished generation=" +
+                                        "${expectedCommittedGen.value} for '${hello.environmentId}' ($code); " +
+                                        "rolling back under aborted handshake lock to previousGeneration=${expectedPrevious?.value}."
+                                }
+                                rollbackOrHandOffFence(
+                                    code = code,
+                                    registration = EnvironmentHandshakeRegistration(
+                                        generation = expectedCommittedGen,
+                                        owner = expectedOwner,
+                                        previousGeneration = expectedPrevious,
+                                    ),
+                                    lockToken = lockToken,
+                                    abortConfirmed = true,
+                                    ownerCheckedPostAbort = true,
+                                )
+                                // rollbackOrHandOffFence already recorded unsettled and retained lock on any failure.
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+                if (!safe) {
+                    onEnvironmentUnsettled(code)
+                }
+            }
+
+            // Acquire short-TTL distributed per-environment handshake lock BEFORE any PG generation
+            // bump so concurrent cross-replica handshakes cannot interleave `n -> n+1 -> n+2` (`P1-5 C`).
+            val lockToken = "$replicaId:${UUID.randomUUID()}"
+            val lockAcquired = try {
+                withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+                    owners.tryAcquireHandshakeLock(hello.environmentId, lockToken, HandshakeDistributedLockTtlMillis)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (lockFailure: Exception) {
+                wsSessionLogger.warn(diagnostics.forLog(lockFailure)) {
+                    "Failed to acquire distributed handshake lock for '${hello.environmentId}'."
+                }
+                null
+            }
+            if (lockAcquired != true) {
+                rejected = true
+                withContext(NonCancellable) {
+                    closeSocket(session, EnvironmentClose(1001, "Environment handshake already in progress."))
+                }
                 return@withLock null
             }
-            created.takeIf { sessions.tryPublishAdmittedSession(handshake, it) }
+            acquiredHandshakeLockEnv = hello.environmentId
+            acquiredHandshakeLockToken = lockToken
+            markHandshakeLockActive(lockToken)
+
+            var expectedOwner = preflight.owner
+            var expectedPriorGeneration = preflight.currentGeneration
+
+            for (attempt in 0 until 2) {
+                val preAuthorized = try {
+                    refreshStdioForHandshake(hello.environmentId, expectedOwner)
+                    withContext(store.ioDispatcher) { auth.isTokenActive(tokenContext.tokenId) }
+                } catch (_: StorageHandoff) {
+                    reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
+                    return@withLock null
+                }
+                if (!preAuthorized || !sessions.canProceedUnpublished(handshake)) return@withLock null
+
+                // 2. Enter bounded pre-seal commit window BEFORE mutating PG or Redis (`P1-5 B/C`).
+                // While this window is held, pre-seal cannot flip `sealedFlag = true` mid-commit,
+                // preventing PG generation bumps from being stranded by a racing pre-seal.
+                if (!sessions.tryBeginCommitWindow(handshake)) return@withLock null
+                commitWindowHeld = true
+                var ownerChangedTo: ResourceOwner? = null
+                var beforeCommitPassedMark: ComparableTimeMark? = null
+                val pgAttemptDone = CompletableDeferred<Unit>()
+                val pgAttemptScope = CoroutineScope(SupervisorJob() + store.ioDispatcher)
+                val pgAttemptJob = pgAttemptScope.async {
+                    try {
+                        store.registerHandshakeAttempt(
+                            environmentId = hello.environmentId,
+                            displayName = hello.displayName,
+                            osPlatform = hello.osPlatform,
+                            hostname = hello.hostname,
+                            discoveredShells = hello.discoveredShells,
+                            hostDefaultShell = hello.hostDefaultShell,
+                            expectedOwner = expectedOwner,
+                            expectedPreviousGeneration = expectedPriorGeneration,
+                            checkExpectedPreviousGeneration = true,
+                            beforeCommit = {
+                                val ok = sessions.canCommitInWindow(handshake) &&
+                                    renewHandshakeLockSync(
+                                        hello.environmentId,
+                                        lockToken,
+                                        HandshakeDistributedLockRenewTtlMillis,
+                                    ) &&
+                                    sessions.canCommitInWindow(handshake)
+                                if (ok) {
+                                    beforeCommitPassedMark = timeSource.markNow()
+                                }
+                                ok
+                            },
+                        )
+                    } finally {
+                        pgAttemptDone.complete(Unit)
+                    }
+                }
+                val registerResult = try {
+                    pgAttemptJob.await()
+                } catch (cancelled: CancellationException) {
+                    pgAttemptJob.cancel()
+                    verifyPgUnchangedOrMarkUnsettled(
+                        code = "environment_handshake_pg_commit_cancelled_unknown",
+                        expectedOwner = expectedOwner,
+                        expectedPrevious = expectedPriorGeneration,
+                        lockToken = lockToken,
+                        pgAttemptDone = pgAttemptDone,
+                    )
+                    throw cancelled
+                } catch (_: StorageHandoff) {
+                    pgAttemptJob.cancel()
+                    reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
+                    return@withLock null
+                } catch (failure: Exception) {
+                    pgAttemptJob.cancel()
+                    verifyPgUnchangedOrMarkUnsettled(
+                        code = "environment_handshake_pg_commit_error_unknown",
+                        expectedOwner = expectedOwner,
+                        expectedPrevious = expectedPriorGeneration,
+                        lockToken = lockToken,
+                        pgAttemptDone = pgAttemptDone,
+                    )
+                    throw failure
+                } finally {
+                    pgAttemptScope.cancel()
+                }
+
+                val registration = when (registerResult) {
+                    is EnvironmentHandshakeRegisterResult.Committed -> registerResult.registration
+                    EnvironmentHandshakeRegisterResult.Revoked -> {
+                        reject(HandshakeErrorCode.ENVIRONMENT_REVOKED, "Environment '${hello.environmentId}' has been revoked.")
+                        return@withLock null
+                    }
+                    EnvironmentHandshakeRegisterResult.AbortedBeforeCommit -> return@withLock null
+                    is EnvironmentHandshakeRegisterResult.OwnerChanged -> {
+                        ownerChangedTo = registerResult.actualOwner
+                        null
+                    }
+                }
+                if (registration == null) {
+                    // PG rolled back with zero write; exit commit window and re-authorize against updated owner once.
+                    releaseCommitWindowIfHeld()
+                    val refreshed = try {
+                        withContext(store.ioDispatcher) { store.inspectHandshakeEnvironment(hello.environmentId) }
+                    } catch (_: StorageHandoff) {
+                        reject(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, "Upgrade required.")
+                        return@withLock null
+                    } ?: run {
+                        reject(HandshakeErrorCode.ENVIRONMENT_REVOKED, "Environment '${hello.environmentId}' has been revoked.")
+                        return@withLock null
+                    }
+                    expectedOwner = ownerChangedTo ?: refreshed.owner
+                    expectedPriorGeneration = refreshed.currentGeneration
+                    continue
+                }
+
+                latestHandshakeRegistration = registration
+                latestTargetOwner = EnvironmentOwner(registration.generation, replicaId, hello.kodexHome, registration.owner)
+
+                // Post-COMMIT duration & active-lock fence (`P1-5 C`): if JDBC COMMIT stalled past
+                // the safe window or active lock renewal fails, NEVER send BackendWelcome or claim
+                // Redis; transition lock to `aborted:<token>` and safely roll back PG or mark unsettled.
+                val commitElapsedMs = beforeCommitPassedMark?.elapsedNow()?.inWholeMilliseconds ?: Long.MAX_VALUE
+                val postCommitLockHealthy = commitElapsedMs < HandshakePgMaxCommitWindowMillis &&
+                    renewHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                if (!postCommitLockHealthy) {
+                    val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                    rollbackOrHandOffFence(
+                        code = "environment_handshake_pg_late_commit_rollback_unconfirmed",
+                        registration = registration,
+                        lockToken = lockToken,
+                        abortConfirmed = aborted,
+                    )
+                    return@withLock null
+                }
+
+                var published = false
+                var reserved = false
+                var claimStarted = false
+                val created = LiveAgentSession(
+                    environmentId = hello.environmentId,
+                    tokenId = tokenContext.tokenId,
+                    generation = registration.generation,
+                    kodexHome = hello.kodexHome,
+                    wsSession = session,
+                    envOwner = registration.owner,
+                    lastActivityMark = timeSource.markNow(),
+                    sessionJob = loopJob,
+                    phase = SessionPhase.Staging,
+                )
+                try {
+                    // 3. Send BackendWelcome BEFORE Redis claim and BEFORE Live publication so a
+                    // broken socket never detaches local `previous` or overwrites Redis (`P1-5 B`).
+                    val welcome = EnvironmentControlFrame.BackendWelcome(
+                        protocolVersion = expectedProtocolVersion,
+                        backendInstanceId = backendInstanceId,
+                        environmentId = hello.environmentId,
+                        connectionGeneration = registration.generation,
+                        heartbeatIntervalMillis = config.heartbeatIntervalMillis,
+                        deadTimeoutMillis = config.deadTimeoutMillis,
+                    )
+                    val welcomeSent = try {
+                        withTimeoutOrNull(HandshakeWelcomeSendTimeoutMillis) {
+                            session.sendControl(welcome)
+                            true
+                        } == true
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        wsSessionLogger.warn(diagnostics.forLog(error)) {
+                            "Could not send BackendWelcome to '${hello.environmentId}' generation=${registration.generation.value}."
+                        }
+                        false
+                    }
+                    if (!welcomeSent) {
+                        val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                        rollbackOrHandOffFence(
+                            code = "environment_handshake_welcome_rollback_unconfirmed",
+                            registration = registration,
+                            lockToken = lockToken,
+                            abortConfirmed = aborted,
+                        )
+                        return@withLock null
+                    }
+
+                    // 4. Verify PG currency and refresh active distributed lock BEFORE reserving or
+                    // claiming Redis so any abort here leaves old owner A completely untouched (`P1-5 B/C`).
+                    if (!isCurrent(created) ||
+                        !renewHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                    ) {
+                        val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                        rollbackOrHandOffFence(
+                            code = "environment_handshake_pre_claim_aborted_rollback_unconfirmed",
+                            registration = registration,
+                            lockToken = lockToken,
+                            abortConfirmed = aborted,
+                        )
+                        return@withLock null
+                    }
+
+                    // 5. Atomically reserve the local publish slot (`Publishing`) together with
+                    // [lockToken] strictly while `phase == Open` BEFORE Redis `claimWithHandshakeLock`
+                    // so commit-window timeout can fence & abort [lockToken] before `Sealed` (`P1-5 B/D2`).
+                    val reservedEntry = sessions.tryReservePublishInCommitWindow(
+                        handshake = handshake,
+                        created = created,
+                        lockToken = lockToken,
+                        previousGeneration = registration.previousGeneration,
+                    )
+                    if (reservedEntry == null) {
+                        val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                        rollbackOrHandOffFence(
+                            code = "environment_handshake_reserve_rejected_rollback_unconfirmed",
+                            registration = registration,
+                            lockToken = lockToken,
+                            abortConfirmed = aborted,
+                        )
+                        return@withLock null
+                    }
+                    activeReservedPublisher = reservedEntry
+                    reserved = true
+                    onAfterReserveBeforeClaimForTest?.invoke(hello.environmentId)
+
+                    // 6. Local pre-send fence check (`P1-5 D2`): if pre-seal timeout already fenced
+                    // this reservation before sending `claimWithHandshakeLock`, abort immediately
+                    // without ever emitting a late Redis claim and safely roll back PG.
+                    if (reservedEntry.claimFencedBeforeSend.get()) {
+                        sessions.abortReservedPublish(created, completeSettled = false)
+                        reserved = false
+                        val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                        rollbackOrHandOffFence(
+                            code = "environment_handshake_fenced_before_claim_rollback_unconfirmed",
+                            registration = registration,
+                            lockToken = lockToken,
+                            abortConfirmed = aborted,
+                        )
+                        return@withLock null
+                    }
+
+                    // 7. Execute atomic Lua `claimWithHandshakeLock`, authoritative read-back
+                    // reconciliation (retaining `newWs` on double-unknown `Unavailable`), and pure
+                    // in-memory `commitReservedLive` inside `NonCancellable` (`P1-5 B/C/D2`).
+                    claimStarted = true
+                    val targetOwner = created.owner(replicaId)
+                    fun promoteReservedToLive(authoritativeRedisClaimConfirmed: Boolean): LiveAgentSession {
+                        val publishResult = sessions.commitReservedLive(
+                            created = created,
+                            authoritativeRedisClaimConfirmed = authoritativeRedisClaimConfirmed,
+                        )
+                        reserved = false
+                        published = true
+                        publishedSession = created
+                        if (publishResult.detachedPrevious != null) {
+                            pendingDetachedPrevious = checkNotNull(publishResult.previous) to publishResult.detachedPrevious
+                        }
+                        if (publishResult.fencedBeforeCommit) {
+                            // Claim was already in flight when pre-seal fenced this reservation, and
+                            // Redis authoritatively committed B: complete Live handoff to settle A
+                            // cleanly while retaining fail-closed/unsettled fault state.
+                            onEnvironmentUnsettled("environment_handshake_late_claim_committed_after_fence")
+                        }
+                        onEnvironmentStateChanged()
+                        return created
+                    }
+                    val claimedSession = withContext(NonCancellable) {
+                        if (reservedEntry.claimFencedBeforeSend.get()) {
+                            sessions.abortReservedPublish(created, completeSettled = false)
+                            reserved = false
+                            val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                            rollbackOrHandOffFence(
+                                code = "environment_handshake_fenced_before_claim_rollback_unconfirmed",
+                                registration = registration,
+                                lockToken = lockToken,
+                                abortConfirmed = aborted,
+                            )
+                            return@withContext null
+                        }
+                        val claimed = try {
+                            withTimeoutOrNull(HandshakeOwnerClaimTimeoutMillis) {
+                                owners.claimWithHandshakeLock(hello.environmentId, targetOwner, lockToken)
+                            }
+                        } catch (claimFailure: Exception) {
+                            wsSessionLogger.warn(diagnostics.forLog(claimFailure)) {
+                                "Failed to claim Redis owner for '${hello.environmentId}' generation=${registration.generation.value}."
+                            }
+                            null
+                        }
+                        when (claimed) {
+                            true -> promoteReservedToLive(authoritativeRedisClaimConfirmed = true)
+                            false -> {
+                                // Atomic Lua rejected claim (e.g. `aborted:<token>` after pre-seal
+                                // timeout or lock stolen): remove local reservation and restore PG
+                                // under `renewHandshakeLockForRollback` (`P1-5 D2`). If PG rollback
+                                // fails, hand off concrete lockToken to background reconciler!
+                                sessions.abortReservedPublish(created, completeSettled = false)
+                                reserved = false
+                                rollbackOrHandOffFence(
+                                    code = "environment_handshake_claim_lost_rollback_unconfirmed",
+                                    registration = registration,
+                                    lockToken = lockToken,
+                                    abortConfirmed = reservedEntry.lockAbortedConfirmed.get(),
+                                )
+                                null
+                            }
+                            null -> {
+                                // Claim response lost or timed out (`P1-5 B`): NEVER blindly release `B`
+                                // or assume unapplied; reconcile authoritatively via `owners.current`.
+                                var reconciledSession: LiveAgentSession? = null
+                                suspend fun trySettleDefinitive(read: RedisOwnerReadResult): Boolean {
+                                    if (read is RedisOwnerReadResult.Found && read.owner == targetOwner) {
+                                        reconciledSession = promoteReservedToLive(authoritativeRedisClaimConfirmed = true)
+                                        return true
+                                    }
+                                    if (read is RedisOwnerReadResult.Unavailable) {
+                                        return false
+                                    }
+                                    // `read` is `Found(other != targetOwner)` or `Absent`.
+                                    // Non-owner settlement REQUIRES BOTH (`P1-5 B`):
+                                    //   1. Confirmed `abortHandshakeLockBounded == true` (lock atomically in
+                                    //      `aborted:<token>` so no delayed in-flight claim can ever commit), AND
+                                    //   2. A fresh post-abort authoritative `readRedisOwnerAuthoritatively`
+                                    //      confirming non-owner (`Found(other)` or `Absent`), AND
+                                    //   3. Confirmed PG rollback (returning `true` from `rollbackOrHandOffFence`);
+                                    //      if PG rollback fails, `rollbackOrHandOffFence` transfers `lockToken`
+                                    //      (with `abortConfirmed=true, ownerCheckedPostAbort=true`) to the
+                                    //      background fence reconciler and we return `false` so `finally` NEVER
+                                    //      releases the shared handshake lock prematurely!
+                                    val aborted = abortHandshakeLockBounded(
+                                        hello.environmentId,
+                                        lockToken,
+                                        HandshakeDistributedLockRenewTtlMillis,
+                                    )
+                                    if (!aborted) {
+                                        val postFailRead = readRedisOwnerAuthoritatively(hello.environmentId)
+                                        if (postFailRead is RedisOwnerReadResult.Found && postFailRead.owner == targetOwner) {
+                                            reconciledSession = promoteReservedToLive(authoritativeRedisClaimConfirmed = true)
+                                            return true
+                                        }
+                                        return false
+                                    }
+                                    return when (val verifyRead = readRedisOwnerAuthoritatively(hello.environmentId)) {
+                                        is RedisOwnerReadResult.Found -> {
+                                            if (verifyRead.owner == targetOwner) {
+                                                reconciledSession = promoteReservedToLive(authoritativeRedisClaimConfirmed = true)
+                                                true
+                                            } else {
+                                                sessions.abortReservedPublish(created, completeSettled = false)
+                                                reserved = false
+                                                rollbackOrHandOffFence(
+                                                    code = "environment_handshake_claim_unknown_reconciled_rollback_unconfirmed",
+                                                    registration = registration,
+                                                    lockToken = lockToken,
+                                                    abortConfirmed = true,
+                                                    ownerCheckedPostAbort = true,
+                                                )
+                                            }
+                                        }
+                                        RedisOwnerReadResult.Absent -> {
+                                            sessions.abortReservedPublish(created, completeSettled = false)
+                                            reserved = false
+                                            rollbackOrHandOffFence(
+                                                code = "environment_handshake_claim_unknown_reconciled_rollback_unconfirmed",
+                                                registration = registration,
+                                                lockToken = lockToken,
+                                                abortConfirmed = true,
+                                                ownerCheckedPostAbort = true,
+                                            )
+                                        }
+                                        RedisOwnerReadResult.Unavailable -> false
+                                    }
+                                }
+
+                                // Register unresolved reconciliation IMMEDIATELY upon lost/timed-out claim
+                                // (before even the first `owners.current` read) so live `A` cannot race
+                                // into premature self-detach while the first authoritative read is in flight.
+                                registerUnresolvedPublishReconciliation(hello.environmentId, targetOwner.generation)
+                                try {
+                                    var authoritative = readRedisOwnerAuthoritatively(hello.environmentId)
+                                    var resolvedByReconcile = trySettleDefinitive(authoritative)
+                                    if (!resolvedByReconcile && handedOffFence == null) {
+                                        // Double-unknown / unconfirmed-abort reconciliation (`P1-5 B`):
+                                        // record unknown responsibility immediately, keep both local
+                                        // `unresolvedPublishReconciliations` AND shared Redis `handshake-lock`
+                                        // alive (via per-iteration renewal) so live `A` on THIS or ANY OTHER
+                                        // replica does not prematurely self-detach while `B` retains `newWs`.
+                                        onEnvironmentUnsettled("environment_handshake_redis_claim_unknown")
+                                        val reconcileDeadline = timeSource.markNow() + doubleUnknownReconcileMaxMillis.milliseconds
+                                        var socketDisconnectedDuringReconcile = false
+                                        coroutineScope {
+                                            val socketClosed = CompletableDeferred<Unit>()
+                                            val closeWatcher = launch {
+                                                try {
+                                                    session.awaitClose()
+                                                } catch (_: Exception) {
+                                                    // Treat watcher transport errors as socket closure.
+                                                } finally {
+                                                    socketClosed.complete(Unit)
+                                                }
+                                            }
+                                            try {
+                                                while (!resolvedByReconcile &&
+                                                    handedOffFence == null &&
+                                                    !socketClosed.isCompleted &&
+                                                    isAcceptingConnections
+                                                ) {
+                                                    val remainingMs = (reconcileDeadline - timeSource.markNow()).inWholeMilliseconds
+                                                    if (remainingMs <= 0L) break
+                                                    val sleepMs = minOf(doubleUnknownReconcilePollMillis, remainingMs)
+                                                    withTimeoutOrNull(sleepMs) { socketClosed.await() }
+                                                    if (socketClosed.isCompleted) break
+                                                    // Refresh distributed handshake lock (`active:` or `aborted:`) so
+                                                    // cross-replica `hasAnyHandshakeLock` remains continuously true.
+                                                    renewHandshakeLockForRollbackBounded(
+                                                        hello.environmentId,
+                                                        lockToken,
+                                                        HandshakeDistributedLockRenewTtlMillis,
+                                                    )
+                                                    authoritative = readRedisOwnerAuthoritatively(hello.environmentId)
+                                                    if (authoritative !is RedisOwnerReadResult.Unavailable &&
+                                                        trySettleDefinitive(authoritative)
+                                                    ) {
+                                                        resolvedByReconcile = true
+                                                        break
+                                                    }
+                                                }
+                                                if (!resolvedByReconcile && handedOffFence == null && !socketClosed.isCompleted) {
+                                                    authoritative = readRedisOwnerAuthoritatively(hello.environmentId)
+                                                    if (authoritative !is RedisOwnerReadResult.Unavailable &&
+                                                        trySettleDefinitive(authoritative)
+                                                    ) {
+                                                        resolvedByReconcile = true
+                                                    }
+                                                }
+                                                socketDisconnectedDuringReconcile = socketClosed.isCompleted
+                                            } finally {
+                                                closeWatcher.cancel()
+                                            }
+                                        }
+                                        if (!resolvedByReconcile && handedOffFence == null) {
+                                            // Still unconfirmable when reconcile budget elapsed, socket closed,
+                                            // or host stopped (`P1-5 B/D2`): persist the concrete lock token in
+                                            // `unconfirmedFenceTokens` and transfer lock ownership to the
+                                            // channel-scoped single-flight background reconciler WITHOUT
+                                            // releasing the shared Redis lock (preserving cross-replica A).
+                                            // Scheme A: if `newWs` is STILL OPEN and host is accepting connections,
+                                            // detach from `reservedPublishers` while preserving `created` in
+                                            // `SessionPhase.Publishing` via `PendingLivePromotion` so background
+                                            // read-back of `Found(targetOwner)` promotes `B` to real `Live`!
+                                            // Scheme B: if `newWs` physically disconnected or host is closing,
+                                            // pass `pendingPromotion = null` (background will NEVER delete B!).
+                                            val promotion = if (!socketDisconnectedDuringReconcile && isAcceptingConnections) {
+                                                val fenced = sessions.detachReservedPublishForFencePromotion(created)
+                                                reserved = false
+                                                EnvironmentChannel.PendingLivePromotion(
+                                                    session = created,
+                                                    fencedBeforeCommit = fenced,
+                                                ).also { parkedPromotion = it }
+                                            } else {
+                                                sessions.abortReservedPublish(created, completeSettled = false)
+                                                reserved = false
+                                                null
+                                            }
+                                            handOffLockToFenceReconciler(
+                                                envId = hello.environmentId,
+                                                token = lockToken,
+                                                registration = registration,
+                                                targetOwner = targetOwner,
+                                                pendingPromotion = promotion,
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    clearUnresolvedPublishReconciliation(hello.environmentId, targetOwner.generation)
+                                }
+                                reconciledSession
+                            }
+                        }
+                    }
+                    return@withLock claimedSession
+                } catch (cancelled: CancellationException) {
+                    if (!published) {
+                        if (reserved) {
+                            sessions.abortReservedPublish(created, completeSettled = false)
+                            reserved = false
+                        }
+                        if (claimStarted) {
+                            if (handedOffFence == null) {
+                                handOffLockToFenceReconciler(
+                                    envId = hello.environmentId,
+                                    token = lockToken,
+                                    registration = registration,
+                                    targetOwner = created.owner(replicaId),
+                                )
+                            }
+                            onEnvironmentUnsettled("environment_handshake_claim_cancelled_unsettled")
+                        } else {
+                            val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                            rollbackOrHandOffFence(
+                                code = "environment_handshake_cancelled_after_pg_rollback_unconfirmed",
+                                registration = registration,
+                                lockToken = lockToken,
+                                abortConfirmed = aborted,
+                            )
+                        }
+                    }
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (!published) {
+                        if (reserved) {
+                            sessions.abortReservedPublish(created, completeSettled = false)
+                            reserved = false
+                        }
+                        if (claimStarted) {
+                            if (handedOffFence == null) {
+                                handOffLockToFenceReconciler(
+                                    envId = hello.environmentId,
+                                    token = lockToken,
+                                    registration = registration,
+                                    targetOwner = created.owner(replicaId),
+                                )
+                            }
+                            onEnvironmentUnsettled("environment_handshake_claim_failed_unsettled")
+                        } else {
+                            val aborted = abortHandshakeLockBounded(hello.environmentId, lockToken, HandshakeDistributedLockRenewTtlMillis)
+                            rollbackOrHandOffFence(
+                                code = "environment_handshake_failed_after_pg_rollback_unconfirmed",
+                                registration = registration,
+                                lockToken = lockToken,
+                                abortConfirmed = aborted,
+                            )
+                        }
+                    }
+                    throw failure
+                }
+            }
+            null
         }
 
     try {
-        val admittedSession = withContext(handshake.handshakeJob) {
-            val hello = readAgentHello(session, expectedProtocolVersion, ::reject) ?: return@withContext null
-            admit(hello)
-        } ?: return
+        val admittedFromHandshake = try {
+            withContext(handshake.handshakeJob) {
+                val hello = readAgentHello(session, expectedProtocolVersion, ::reject) ?: return@withContext null
+                admit(hello)
+            }
+        } finally {
+            // Exact gap-free handoff exit order (`P1-5 B/C/D2`):
+            // commitReservedLive/rollbackOrHandOffFence -> settlePendingDetachedPrevious ->
+            // (handOffFenceReconciler OR releaseHandshakeLockIfHeld [recording unconfirmedFenceTokens on failure]) ->
+            // exitCommitWindow -> completeActiveReservedSettled ->
+            // finishHandshakeAdmission -> onHandshakeFinished (HTTP lease).
+            // Completing lock release / unconfirmedFenceTokens registration strictly BEFORE
+            // `exitCommitWindow()` eliminates any window where `activeCommitWindows == 0` while
+            // a failed lock release has not yet been recorded in `unconfirmedFenceTokens`.
+            withContext(NonCancellable) {
+                try {
+                    settlePendingDetachedPrevious()
+                } finally {
+                    try {
+                        val pendingFence = handedOffFence
+                        if (pendingFence != null) {
+                            handedOffFence = null
+                            markHandshakeLockInactive(pendingFence.lockToken)
+                            ensureBackgroundFenceReconciler(pendingFence)
+                        } else {
+                            releaseHandshakeLockIfHeld()
+                        }
+                    } finally {
+                        try {
+                            releaseCommitWindowIfHeld()
+                        } finally {
+                            completeActiveReservedSettled()
+                        }
+                    }
+                }
+            }
+        }
+        val admittedSession = admittedFromHandshake ?: run {
+            val promotion = parkedPromotion ?: return
+            parkedPromotion = null
+            val promoted = awaitPendingFencePromotion(session, promotion) ?: return
+            publishedSession = promoted
+            promoted
+        }
         sessions.finishHandshakeAdmission(handshake)
+        onHandshakeFinished()
         val startedAt = admittedSession.lastActivityMark
         withContext(loopJob) {
             inventory.refreshEnvironments()
@@ -757,7 +2328,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     } catch (cancel: CancellationException) {
         val current = publishedSession
         if (current?.closed == false) transportFailure = cancel.cause ?: cancel
-        val drainingHandshake = !handshake.done.isCompleted && !isAcceptingConnections
+        val drainingHandshake = !handshake.done.isCompleted && !isHandshakeOpen
         if (!currentCoroutineContext().isActive || (!drainingHandshake && current?.closed != true)) throw cancel
     } catch (failure: Exception) {
         if (publishedSession == null) throw failure
@@ -765,9 +2336,10 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     } finally {
         try {
             withContext(NonCancellable) {
+                settlePendingDetachedPrevious()
                 val current = publishedSession
                 if (current == null) {
-                    if (!rejected && !isAcceptingConnections) closeSocket(session, EnvironmentClose(1001, DrainingMessage))
+                    if (!rejected && !isHandshakeOpen) closeSocket(session, EnvironmentClose(1001, handshakeClosedMessage()))
                     return@withContext
                 }
                 if (!current.closed) {
@@ -853,7 +2425,112 @@ private suspend fun EnvironmentChannel.maintainOwnership(live: LiveAgentSession)
             val reason = if (revoked) {
                 DisconnectReason.EnvironmentRevoked
             } else {
-                classifyOwnershipLoss(revoked = false, isCurrent = isCurrent(live), leaseRenewed = owners.renew(id, owner))
+                var current = isCurrent(live)
+                var reconcilingGen = activePublishReconciliationGeneration(id)
+                // Re-verify under bounded admissionLockFor(id) if PG generation appears superseded
+                // while no double-unknown reconciliation is active, without blocking indefinitely on
+                // a reconciling replacement handshake (`P1-5 B`).
+                if (!current && !live.closed && reconcilingGen == null) {
+                    val lockedCurrent = withTimeoutOrNull(doubleUnknownReconcilePollMillis) {
+                        admissionLockFor(id).withLock { isCurrent(live) }
+                    }
+                    if (lockedCurrent != null) {
+                        current = lockedCurrent
+                    }
+                    reconcilingGen = activePublishReconciliationGeneration(id)
+                }
+                // Double-unknown reconciliation protection (`P1-5 B`): while local replacement `B` is
+                // actively reconciling `Unavailable` with `PG == reconcilingGen` (environment not
+                // revoked and owner unchanged), do NOT prematurely self-detach `A` on `n != n+1` or
+                // transient Redis outage; wait for `B` to either promote cleanly or roll back PG to `n`.
+                if (!current && !live.closed && reconcilingGen != null) {
+                    val preflight = withContext(store.ioDispatcher) { store.inspectHandshakeEnvironment(id) }
+                    when {
+                        preflight == null -> {
+                            detachSession(
+                                live,
+                                DisconnectReason.EnvironmentRevoked,
+                                requireCurrent = true,
+                                revokeAllEnvironmentCredentials = true,
+                            )
+                            return@withSubscription
+                        }
+                        preflight.owner != live.envOwner -> {
+                            detachSession(live, DisconnectReason.GenerationSuperseded)
+                            return@withSubscription
+                        }
+                        preflight.currentGeneration == reconcilingGen -> {
+                            runCatching { owners.renew(id, owner) }
+                            withTimeoutOrNull(minOf(doubleUnknownReconcilePollMillis, config.heartbeatIntervalMillis)) {
+                                signals.receive()
+                            }
+                            continue
+                        }
+                        preflight.currentGeneration == live.generation -> {
+                            current = true
+                        }
+                    }
+                }
+                var leaseRenewed = owners.renew(id, owner)
+                // Cross-replica protection (`P1-5 B`): if we still hold the authoritative Redis owner
+                // lease (`leaseRenewed == true`), check whether PG shows revocation/scope-transfer
+                // (detach immediately) vs a local reconciliation OR a cross-replica handshake lock
+                // still active in Redis (`owners.hasAnyHandshakeLock(id) == true`), in which case NEVER
+                // detach `A` prematurely on the fixed 4500ms grace while the remote handshake settles.
+                if (!current && leaseRenewed && !live.closed) {
+                    val preflight = withContext(store.ioDispatcher) { store.inspectHandshakeEnvironment(id) }
+                    when {
+                        preflight == null -> {
+                            detachSession(
+                                live,
+                                DisconnectReason.EnvironmentRevoked,
+                                requireCurrent = true,
+                                revokeAllEnvironmentCredentials = true,
+                            )
+                            return@withSubscription
+                        }
+                        preflight.owner != live.envOwner -> {
+                            current = false
+                        }
+                        preflight.currentGeneration == live.generation -> {
+                            current = true
+                        }
+                        preflight.currentGeneration == activePublishReconciliationGeneration(id) ||
+                            hasAnyHandshakeLockBounded(id) -> {
+                            withTimeoutOrNull(minOf(doubleUnknownReconcilePollMillis, config.heartbeatIntervalMillis)) {
+                                signals.receive()
+                            }
+                            continue
+                        }
+                        else -> {
+                            withTimeoutOrNull(HandshakeRemoteCommitGraceMillis) { signals.receive() }
+                            if (live.closed) return@withSubscription
+                            if (withContext(store.ioDispatcher) { store.isEnvironmentRevoked(id) }) {
+                                detachSession(
+                                    live,
+                                    DisconnectReason.EnvironmentRevoked,
+                                    requireCurrent = true,
+                                    revokeAllEnvironmentCredentials = true,
+                                )
+                                return@withSubscription
+                            }
+                            val rePreflight = withContext(store.ioDispatcher) { store.inspectHandshakeEnvironment(id) }
+                            val activeReconcile = activePublishReconciliationGeneration(id)
+                            val postGraceRenewed = owners.renew(id, owner)
+                            if (rePreflight != null &&
+                                rePreflight.owner == live.envOwner &&
+                                postGraceRenewed &&
+                                ((activeReconcile != null && rePreflight.currentGeneration == activeReconcile) ||
+                                    hasAnyHandshakeLockBounded(id))
+                            ) {
+                                continue
+                            }
+                            current = admissionLockFor(id).withLock { isCurrent(live) }
+                            leaseRenewed = postGraceRenewed
+                        }
+                    }
+                }
+                classifyOwnershipLoss(revoked = false, isCurrent = current, leaseRenewed = leaseRenewed)
             }
             if (reason != null) {
                 if (reason == DisconnectReason.EnvironmentRevoked) {
@@ -1002,7 +2679,75 @@ internal suspend fun CoroutineScope.processIncomingAgentFrames(
                                         receivingSession.environmentId, sample, receivingSession.generation,
                                     )
                                 ) {
-                                    hub.detachSession(receivingSession, DisconnectReason.GenerationSuperseded)
+                                    // Re-verify under bounded admissionLockFor(id), double-unknown
+                                    // reconciliation guard, and Redis ownership so neither a local nor
+                                    // cross-replica unpublished replacement can prematurely detach A (P1-5 B).
+                                    var reconcilingGen = hub.activePublishReconciliationGeneration(receivingSession.environmentId)
+                                    val preflight = if (reconcilingGen == null) {
+                                        withTimeoutOrNull(hub.doubleUnknownReconcilePollMillis) {
+                                            hub.admissionLockFor(receivingSession.environmentId).withLock {
+                                                hub.store.inspectHandshakeEnvironment(receivingSession.environmentId)
+                                            }
+                                        } ?: hub.store.inspectHandshakeEnvironment(receivingSession.environmentId)
+                                    } else {
+                                        hub.store.inspectHandshakeEnvironment(receivingSession.environmentId)
+                                    }
+                                    reconcilingGen = hub.activePublishReconciliationGeneration(receivingSession.environmentId)
+                                    when {
+                                        preflight == null -> hub.detachSession(
+                                            receivingSession,
+                                            DisconnectReason.EnvironmentRevoked,
+                                            requireCurrent = true,
+                                            revokeAllEnvironmentCredentials = true,
+                                        )
+                                        preflight.owner != receivingSession.envOwner -> hub.detachSession(
+                                            receivingSession,
+                                            DisconnectReason.GenerationSuperseded,
+                                        )
+                                        preflight.currentGeneration == receivingSession.generation -> Unit
+                                        reconcilingGen != null && preflight.currentGeneration == reconcilingGen -> Unit
+                                        hub.owners.current(receivingSession.environmentId) !=
+                                            receivingSession.owner(hub.replicaId) -> hub.detachSession(
+                                            receivingSession,
+                                            DisconnectReason.GenerationSuperseded,
+                                        )
+                                        hub.hasAnyHandshakeLockBounded(receivingSession.environmentId) -> Unit
+                                        else -> {
+                                            delay(HandshakeRemoteCommitGraceMillis)
+                                            if (receivingSession.closed) return@launch
+                                            val postGraceReconcile = hub.activePublishReconciliationGeneration(
+                                                receivingSession.environmentId,
+                                            )
+                                            val rechecked = if (postGraceReconcile == null) {
+                                                hub.admissionLockFor(receivingSession.environmentId).withLock {
+                                                    hub.store.inspectHandshakeEnvironment(receivingSession.environmentId)
+                                                }
+                                            } else {
+                                                hub.store.inspectHandshakeEnvironment(receivingSession.environmentId)
+                                            }
+                                            val stillRedisOwner = hub.owners.current(receivingSession.environmentId) ==
+                                                receivingSession.owner(hub.replicaId)
+                                            when {
+                                                rechecked == null -> hub.detachSession(
+                                                    receivingSession,
+                                                    DisconnectReason.EnvironmentRevoked,
+                                                    requireCurrent = true,
+                                                    revokeAllEnvironmentCredentials = true,
+                                                )
+                                                rechecked.owner != receivingSession.envOwner -> hub.detachSession(
+                                                    receivingSession,
+                                                    DisconnectReason.GenerationSuperseded,
+                                                )
+                                                postGraceReconcile != null && rechecked.currentGeneration == postGraceReconcile -> Unit
+                                                stillRedisOwner && hub.hasAnyHandshakeLockBounded(receivingSession.environmentId) -> Unit
+                                                rechecked.currentGeneration != receivingSession.generation ||
+                                                    !stillRedisOwner -> hub.detachSession(
+                                                    receivingSession,
+                                                    DisconnectReason.GenerationSuperseded,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
@@ -1159,6 +2904,7 @@ internal fun handleIncomingCallResult(
             }
         }
         is CallResultResolution.Accepted -> {
+            hub.onEnvironmentStateChanged()
             val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
             val firstCompletion = resolution.handle.deferred.complete(terminalState)
             hub.logCallLifecycleDebug(wsSessionLogger) {
@@ -1185,18 +2931,24 @@ internal fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCa
 internal suspend fun EnvironmentChannel.closeSocket(
     session: EnvironmentFrameSession,
     closeReason: EnvironmentClose,
-) {
-    try {
-        withTimeoutOrNull(CloseHandshakeTimeoutMillis) {
-            session.close(closeReason)
+): Boolean = try {
+    withTimeoutOrNull(CloseHandshakeTimeoutMillis) {
+        session.close(closeReason)
+        true
+    } ?: run {
+        wsSessionLogger.warn {
+            "Timed out sending environment WebSocket close (${closeReason.message})."
         }
-    } catch (cancelled: CancellationException) {
-        currentCoroutineContext().ensureActive()
-    } catch (failure: Exception) {
-        wsSessionLogger.debug(diagnostics.forLog(failure)) {
-            "Could not send environment WebSocket close (${closeReason.message})."
-        }
+        false
     }
+} catch (cancelled: CancellationException) {
+    currentCoroutineContext().ensureActive()
+    false
+} catch (failure: Exception) {
+    wsSessionLogger.debug(diagnostics.forLog(failure)) {
+        "Could not send environment WebSocket close (${closeReason.message})."
+    }
+    false
 }
 
 private suspend fun EnvironmentChannel.sendHandshakeRejection(

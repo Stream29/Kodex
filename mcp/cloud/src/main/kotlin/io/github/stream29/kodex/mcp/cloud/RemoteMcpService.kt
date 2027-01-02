@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.mcp.cloud
 
 import io.github.stream29.kodex.mcp.backend.BoundMcpSettings
+import io.github.stream29.kodex.mcp.backend.ManagedMcpService
+import io.github.stream29.kodex.mcp.backend.McpBackgroundAdmission
 import io.github.stream29.kodex.mcp.backend.McpHttpBinding
+import io.github.stream29.kodex.mcp.backend.createMcpService
 import io.github.stream29.kodex.mcp.backend.httpBinding
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
@@ -11,7 +14,6 @@ import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
-import io.github.stream29.kodex.mcp.contract.createMcpService
 import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
@@ -28,12 +30,13 @@ public fun CoroutineScope.remoteMcpService(
     refresher: McpOAuthTokenRefresher,
     bridge: RemoteStdioBinding,
     coordinator: McpRefreshCoordinator? = null,
+    backgroundAdmission: McpBackgroundAdmission? = null,
 ): RemoteMcpService {
     val initial = settings.value.mcpServers
     validateMcpConfigurationUpdate(initial, initial)
     val scope = supervisorChildScope()
     return try {
-        RemoteMcpService(scope, settings, store, refresher, bridge, coordinator)
+        RemoteMcpService(scope, settings, store, refresher, bridge, coordinator, backgroundAdmission)
     } catch (failure: Throwable) {
         scope.cancel()
         throw failure
@@ -48,17 +51,29 @@ public class RemoteMcpService internal constructor(
     refresher: McpOAuthTokenRefresher,
     bridge: RemoteStdioBinding,
     coordinator: McpRefreshCoordinator?,
+    backgroundAdmission: McpBackgroundAdmission? = null,
 ) : McpService {
     private val httpSettings: StateFlow<McpSettings> = settings.map(::httpOnlySettings)
         .stateIn(scope, SharingStarted.Eagerly, httpOnlySettings(settings.value))
-    private val localHttpClients = scope.createMcpService(
+    private val localHttpClients: ManagedMcpService = scope.createMcpService(
         settings = httpSettings,
         configurationStore = store,
         tokenRefresher = refresher,
         coordinateRefresh = coordinator,
         shellClientFactory = { error("Cloud MCP service must not instantiate HostShellClient.") },
+        backgroundAdmission = backgroundAdmission,
     )
     private val remoteStdioProxyClients = RemoteStdioProxyClients(scope, settings, bridge)
+
+    /** Withdraws new HTTP MCP connects/refreshes without disrupting existing stdio settlement channels. */
+    public fun preseal() {
+        localHttpClients.preseal()
+    }
+
+    /** Re-opens HTTP MCP connects/refreshes after an authorized reversible pre-seal revoke. */
+    public fun reopenPreseal() {
+        localHttpClients.reopenPreseal()
+    }
 
     /** A combined route may lag either source. Bind only the actual publication, never a wrapper. */
     public fun canBind(settings: BoundMcpSettings, id: String, client: McpClient): Boolean =

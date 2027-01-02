@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealedException
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -196,6 +197,7 @@ private sealed interface WriteWaitSignal<out R> {
     data class Completed<R>(val outcome: WriteWaitOutcome<R>) : WriteWaitSignal<R>
     data object Keepalive : WriteWaitSignal<Nothing>
     data object Draining : WriteWaitSignal<Nothing>
+    data object PresealCancelling : WriteWaitSignal<Nothing>
     data class LeaseEnded(val stopped: BusinessSubscriptionStopped) : WriteWaitSignal<Nothing>
 }
 
@@ -238,7 +240,15 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
         }
 
         beforeFirst(spec, observation, lease) {
-            if (lease.isDraining) throw BusinessSubscriptionStopped(BusinessSubscriptionEnd.Stopping)
+            when (lease.tryBeginWriteWaitNonceAdmission()) {
+                WriteWaitAdmission.Admitted -> Unit
+                WriteWaitAdmission.Presealed -> throw AdmissionPresealedException(operationNotStarted = true)
+                WriteWaitAdmission.Draining -> throw BusinessSubscriptionStopped(
+                    BusinessSubscriptionEnd.Stopping,
+                    operationNotStarted = true,
+                )
+                WriteWaitAdmission.Stopped -> lease.ensureActive()
+            }
             admit()
         }
         if (observation.remaining(spec.wait) == Duration.ZERO) {
@@ -246,10 +256,24 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
         }
         lease.ensureActive()
         if (lease.isDraining) throw BackendStopping().beforeOperation()
+        if (lease.presealWaitCancel.isCompleted) throw AdmissionPresealedException(operationNotStarted = true)
         if (peerClosed()) throw CancellationException("Client disconnected")
 
         val streamScope = this
-        val source = flow { emit(execute()) }
+        val source = flow {
+            // Linearize first business execution directly at the cold-flow reader dispatch boundary
+            // against pre-seal (P1-6): never enter execute() once pre-seal or drain has closed admission.
+            when (lease.tryBeginWriteWaitExecution()) {
+                WriteWaitAdmission.Admitted -> Unit
+                WriteWaitAdmission.Presealed -> throw AdmissionPresealedException(operationNotStarted = true)
+                WriteWaitAdmission.Draining -> throw BusinessSubscriptionStopped(
+                    BusinessSubscriptionEnd.Stopping,
+                    operationNotStarted = true,
+                )
+                WriteWaitAdmission.Stopped -> lease.ensureActive()
+            }
+            emit(execute())
+        }
         val outcome = CompletableDeferred<WriteWaitOutcome<R>>()
         val collected = AtomicBoolean(false)
         var reader: Job? = null
@@ -284,6 +308,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                     write(keepaliveBytes, businessFrame = false)
                     lease.ensureActive()
                     if (lease.isDraining) throw BackendStopping().beforeOperation()
+                    if (lease.presealWaitCancel.isCompleted) throw AdmissionPresealedException(operationNotStarted = true)
                     check(collected.compareAndSet(false, true)) {
                         "Write-wait route ${spec.id} attempted to collect more than once."
                     }
@@ -294,10 +319,12 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                                 source.collect { value ->
                                     check(!emitted) { "Write-wait route ${spec.id} emitted more than one result." }
                                     emitted = true
+                                    lease.markWriteWaitTerminalReady()
                                     outcome.complete(WriteWaitOutcome.Value(value))
                                 }
                             }
                             if (!emitted) {
+                                lease.markWriteWaitTerminalReady()
                                 outcome.complete(
                                     WriteWaitOutcome.Failure(
                                         BusinessRejected(
@@ -310,6 +337,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                             }
                         } catch (failure: CancellationException) {
                             if (isActive) {
+                                lease.markWriteWaitTerminalReady()
                                 outcome.complete(
                                     WriteWaitOutcome.Failure(
                                         BusinessRejected(
@@ -323,6 +351,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                             }
                             throw failure
                         } catch (failure: Exception) {
+                            lease.markWriteWaitTerminalReady()
                             outcome.complete(WriteWaitOutcome.Failure(failure))
                         }
                     }
@@ -336,16 +365,21 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                             }
                             is WriteWaitSignal.Completed -> when (val ready = signal.outcome) {
                                 is WriteWaitOutcome.Value -> {
+                                    lease.markWriteWaitTerminalReady()
                                     lease.ensureActive()
                                     frame(ready.value).use { write(it.bytes) }
                                     break
                                 }
-                                is WriteWaitOutcome.Failure -> throw ready.failure
+                                is WriteWaitOutcome.Failure -> {
+                                    lease.markWriteWaitTerminalReady()
+                                    throw ready.failure
+                                }
                             }
                             WriteWaitSignal.Draining -> {
                                 activeReader.cancel()
                                 lease.whileValid { activeReader.join() }
                                 lease.ensureActive()
+                                lease.markWriteWaitTerminalReady()
                                 if (outcome.isCompleted) {
                                     when (val ready = outcome.await()) {
                                         is WriteWaitOutcome.Value -> {
@@ -356,6 +390,24 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessWriteWait(
                                     }
                                 }
                                 throw BusinessSubscriptionStopped(BusinessSubscriptionEnd.Stopping)
+                            }
+                            WriteWaitSignal.PresealCancelling -> {
+                                // Cancel active wait (e.g. A79 synchronous ask), await withdrawal
+                                // cleanup cleanly, then emit true terminal result or UpgradeRequired.
+                                activeReader.cancel()
+                                lease.whileValid { activeReader.join() }
+                                lease.ensureActive()
+                                lease.markWriteWaitTerminalReady()
+                                if (outcome.isCompleted) {
+                                    when (val ready = outcome.await()) {
+                                        is WriteWaitOutcome.Value -> {
+                                            frame(ready.value).use { write(it.bytes) }
+                                            break
+                                        }
+                                        is WriteWaitOutcome.Failure -> throw ready.failure
+                                    }
+                                }
+                                throw BusinessSubscriptionStopped(BusinessSubscriptionEnd.UpgradeRequired)
                             }
                             WriteWaitSignal.Keepalive -> {
                                 if (timing.keepalive >= idle) {
@@ -478,6 +530,7 @@ private suspend fun <R> nextWriteWait(
     lease.ended.onAwait { WriteWaitSignal.LeaseEnded(it) }
     outcome.onAwait { WriteWaitSignal.Completed(it) }
     lease.draining.onAwait { WriteWaitSignal.Draining }
+    lease.presealWaitCancel.onAwait { WriteWaitSignal.PresealCancelling }
     onTimeout(wait.inWholeMilliseconds) { WriteWaitSignal.Keepalive }
 }
 

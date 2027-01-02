@@ -542,6 +542,31 @@ internal open class ServeCommand(
         envvar = "KODEX_SMTP_CONFIG",
         help = "Optional path to instance-level SMTP and verification MAC key JSON config (API/All only; omit both to disable)",
     )
+    private val presealFile: String? by option(
+        "--preseal-file",
+        envvar = "KODEX_PRESEAL_FILE",
+        help = "Optional read-only H3/maintenance pre-seal directive JSON file path (API/All only; HU39 L50)",
+    )
+    private val presealStateFile: String? by option(
+        "--preseal-state-file",
+        envvar = "KODEX_PRESEAL_STATE_FILE",
+        help = "Writable disk emptyDir path persisting highest pre-seal generation (required when --preseal-file is set)",
+    )
+    private val presealStatusFile: String? by option(
+        "--preseal-status-file",
+        envvar = "KODEX_PRESEAL_STATUS_FILE",
+        help = "Optional local JSON status file path updated with pre-seal and in-flight join state (API/All only)",
+    )
+    private val presealImageDigest: String? by option(
+        "--preseal-image-digest",
+        envvar = "KODEX_PRESEAL_IMAGE_DIGEST",
+        help = "Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when --preseal-file is set)",
+    )
+    private val presealBootstrapFile: String? by option(
+        "--preseal-bootstrap-file",
+        envvar = "KODEX_PRESEAL_BOOTSTRAP_FILE",
+        help = "Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization (API/All only)",
+    )
 
     internal var openAiWsV2Enabled: Boolean = true
         private set
@@ -591,6 +616,22 @@ internal open class ServeCommand(
             sseMaxPerCredential = sseMaxPerCredential,
             sseMaxPerInstance = sseMaxPerInstance,
             smtpConfigPath = if (role.runsApi) smtpConfig else null,
+            // Pass raw values without coercing explicit blank strings to null (fail-fast P1-1).
+            presealFilePath = if (role.runsApi) presealFile else presealFile?.also {
+                if (it.isBlank()) throw IllegalArgumentException("--preseal-file / KODEX_PRESEAL_FILE must not be blank.")
+            }?.let { null },
+            presealStateFilePath = if (role.runsApi) presealStateFile else presealStateFile?.also {
+                if (it.isBlank()) throw IllegalArgumentException("--preseal-state-file / KODEX_PRESEAL_STATE_FILE must not be blank.")
+            }?.let { null },
+            presealStatusFilePath = if (role.runsApi) presealStatusFile else presealStatusFile?.also {
+                if (it.isBlank()) throw IllegalArgumentException("--preseal-status-file / KODEX_PRESEAL_STATUS_FILE must not be blank.")
+            }?.let { null },
+            presealImageDigest = if (role.runsApi) presealImageDigest else presealImageDigest?.also {
+                if (it.isBlank()) throw IllegalArgumentException("--preseal-image-digest / KODEX_PRESEAL_IMAGE_DIGEST must not be blank.")
+            }?.let { null },
+            presealBootstrapFilePath = if (role.runsApi) presealBootstrapFile else presealBootstrapFile?.also {
+                if (it.isBlank()) throw IllegalArgumentException("--preseal-bootstrap-file / KODEX_PRESEAL_BOOTSTRAP_FILE must not be blank.")
+            }?.let { null },
         )
         if (role.runsApi) validateTransportConfig(serverConfig)
         val logging = CloudBackendLogging.install(env = { name -> currentContext.readEnvvar(name) })
@@ -622,7 +663,8 @@ internal open class ServeCommand(
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
                 "turnManagedRetention=${serverConfig.turnManagedRetention} " +
-                "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null}"
+                "openAiWsV2=$openAiWsV2Enabled smtpConfigured=${serverConfig.smtpConfigPath != null} " +
+                "presealConfigured=${serverConfig.presealFilePath != null}"
         }
 
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)

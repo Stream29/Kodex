@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.adminbackend
 
 import io.github.stream29.kodex.admin.contract.AdminRoutes
 import io.github.stream29.kodex.agentstorage.postgres.requireCanonicalPostgresAppVersion
+import io.github.stream29.kodex.app.backend.persistence.validatePresealConfiguration
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
 import io.github.stream29.kodex.auth.isLoopbackHost
@@ -34,6 +35,16 @@ public data class AdminBackendConfig(
     public val turnLeaseTtlMs: Long = 5_000L,
     public val turnClaimTtlMs: Long = 10_000L,
     public val adminToken: String,
+    /** Persistent read-only H3/maintenance pre-seal directive file path (HU39 L50). */
+    public val presealFilePath: String? = null,
+    /** Writable disk emptyDir path persisting highest pre-seal generation across restarts. */
+    public val presealStateFilePath: String? = null,
+    /** Optional local JSON status file path written atomically with pre-seal and in-flight join state. */
+    public val presealStatusFilePath: String? = null,
+    /** Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when pre-seal is set). */
+    public val presealImageDigest: String? = null,
+    /** Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization. */
+    public val presealBootstrapFilePath: String? = null,
 ) {
     init {
         require(host.isNotBlank()) { "Bind host must not be blank." }
@@ -51,11 +62,19 @@ public data class AdminBackendConfig(
         if (publicBaseUrl != null) {
             parseNormalizedBackendEndpoint(publicBaseUrl.trim())
         }
+        validatePresealConfiguration(
+            directivePath = presealFilePath,
+            statePath = presealStateFilePath,
+            statusPath = presealStatusFilePath,
+            imageDigest = presealImageDigest,
+            bootstrapAnchorPath = presealBootstrapFilePath,
+        )
     }
 
     override fun toString(): String =
         "AdminBackendConfig(host=$host, port=$port, tls=${tls != null}, insecureHttp=$insecureHttp, " +
-            "trustedProxies=${trustedProxies.size}, sessionTtlSeconds=$sessionTtlSeconds, adminToken=<redacted>)"
+            "trustedProxies=${trustedProxies.size}, sessionTtlSeconds=$sessionTtlSeconds, " +
+            "presealConfigured=${presealFilePath != null}, adminToken=<redacted>)"
 
     public companion object {
         public const val MinAdminTokenLength: Int = 16

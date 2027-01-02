@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.backend.persistence.AdmissionPresealController
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentOwnerDirectory
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
@@ -34,7 +35,9 @@ import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 
@@ -107,6 +110,31 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
     ).default("default")
     private val turnKeyPrefix: String by option("--turn-key-prefix", envvar = "KODEX_TURN_KEY_PREFIX")
         .default("kodex:turn")
+    private val presealFile: String? by option(
+        "--preseal-file",
+        envvar = "KODEX_PRESEAL_FILE",
+        help = "Optional read-only H3/maintenance pre-seal directive JSON file path (HU39 L50)",
+    )
+    private val presealStateFile: String? by option(
+        "--preseal-state-file",
+        envvar = "KODEX_PRESEAL_STATE_FILE",
+        help = "Writable disk emptyDir path persisting highest pre-seal generation (required when --preseal-file is set)",
+    )
+    private val presealStatusFile: String? by option(
+        "--preseal-status-file",
+        envvar = "KODEX_PRESEAL_STATUS_FILE",
+        help = "Optional local JSON status file path updated with pre-seal and in-flight join state",
+    )
+    private val presealImageDigest: String? by option(
+        "--preseal-image-digest",
+        envvar = "KODEX_PRESEAL_IMAGE_DIGEST",
+        help = "Pinned image digest or artifact SHA-256 verified against pre-seal directives (required when --preseal-file is set)",
+    )
+    private val presealBootstrapFile: String? by option(
+        "--preseal-bootstrap-file",
+        envvar = "KODEX_PRESEAL_BOOTSTRAP_FILE",
+        help = "Optional one-time trusted bootstrap anchor file path consumed on first clean idle initialization",
+    )
 
     override fun run() {
         val adminToken = loadAdminBootstrapToken(adminTokenFile) { name -> currentContext.readEnvvar(name) }
@@ -127,6 +155,12 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
             commandAdmissionNamespace = commandAdmissionNamespace,
             turnKeyPrefix = turnKeyPrefix,
             adminToken = adminToken,
+            // Pass raw values without coercing explicit blank strings to null (fail-fast P1-1).
+            presealFilePath = presealFile,
+            presealStateFilePath = presealStateFile,
+            presealStatusFilePath = presealStatusFile,
+            presealImageDigest = presealImageDigest,
+            presealBootstrapFilePath = presealBootstrapFile,
         )
         val proxies = validateAdminTransport(config)
         val sslMode = when (pgSslMode.trim().lowercase()) {
@@ -178,6 +212,19 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
                         runBlocking {
                             val namespace = config.commandAdmissionNamespace
                             withAdminCommitHints(database, redis, namespace) {
+                                val adminDraining = AtomicBoolean(false)
+                                val preseal = AdmissionPresealController(
+                                    role = "admin",
+                                    appVersion = AdminBackendBuildInfo.version,
+                                    markerFilePath = config.presealFilePath,
+                                    stateFilePath = config.presealStateFilePath,
+                                    statusFilePath = config.presealStatusFilePath,
+                                    expectedImageDigest = config.presealImageDigest,
+                                    bootstrapAnchorFilePath = config.presealBootstrapFilePath,
+                                )
+                                // Synchronously evaluate persistent H3 pre-seal marker before binding
+                                // so admin restarts while sealed never re-admit requests.
+                                preseal.evaluateInitialMarker()
                                 val deps = AdminBackendDependencies(
                                     config = config,
                                     trustedProxies = proxies,
@@ -193,15 +240,34 @@ internal class AdminServeCommand : CoreCliktCommand(name = "serve") {
                                     revokeRemoval = authRemovalPublisher(redis, namespace),
                                     checkPostgresReady = database::isReady,
                                     checkRedisReady = { redis.connectStrings().async().ping().awaitRedisCancellable() == "PONG" },
+                                    preseal = preseal,
+                                    isDraining = adminDraining::get,
                                 )
                                 val engine = createAdminEngine(config, deps)
+                                preseal.startWatcher(this@runBlocking)
                                 try {
                                     engine.startSuspend(wait = false)
                                     val boundPort = engine.engine.resolvedConnectors().single().port
                                     val scheme = if (config.tls != null) "https" else "http"
-                                    logger.info { "kodex-admin-backend listening on $scheme://${config.host}:$boundPort" }
+                                    logger.info {
+                                        "kodex-admin-backend listening on $scheme://${config.host}:$boundPort " +
+                                            "presealConfigured=${config.presealFilePath != null}"
+                                    }
                                     shutdownSignal.await()
+                                    adminDraining.set(true)
+                                    if (preseal.isSealed) {
+                                        val drained = preseal.awaitInFlightZero(10.seconds)
+                                        if (!drained) {
+                                            preseal.recordJoinTimeout()
+                                            logger.error {
+                                                "Admin pre-seal in-flight join timed out after 10s; " +
+                                                    "businessAdmissionDrained=false snapshot=${preseal.snapshot()}"
+                                            }
+                                        }
+                                    }
                                 } finally {
+                                    adminDraining.set(true)
+                                    preseal.close()
                                     engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                                 }
                             }

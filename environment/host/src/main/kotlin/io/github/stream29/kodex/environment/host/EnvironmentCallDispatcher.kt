@@ -158,6 +158,7 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
         if (relayKey != null) live.admittingRelayKeys.add(relayKey)
         live
     }
+    if (relayKey != null) onEnvironmentStateChanged()
 
     var issuedCliTokenId: String? = null
     var registeredHandle: PendingCallHandle? = null
@@ -233,6 +234,7 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
         }
 
         val handle = checkNotNull(registeredHandle)
+        onEnvironmentStateChanged()
         logCallLifecycleDebug(dispatcherLogger) {
             "Dispatched environment call: env='${environmentId.safeDiagnosticId()}' " +
                 "generation=${handle.generation.value} callId=${callId.safeDiagnosticId()} " +
@@ -262,7 +264,8 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
     } finally {
         if (registeredHandle == null) {
             if (relayKey != null) {
-                synchronized(stateLock) { initialSession.admittingRelayKeys.remove(relayKey) }
+                val removed = synchronized(stateLock) { initialSession.admittingRelayKeys.remove(relayKey) }
+                if (removed) onEnvironmentStateChanged()
             }
             revokeEphemeralCliCredential(
                 environmentId = environmentId,
@@ -363,6 +366,7 @@ internal suspend fun EnvironmentChannel.cancelEnqueuedCall(
             false
         }
         if (removedFromPending) {
+            onEnvironmentStateChanged()
             logCallLifecycleDebug(dispatcherLogger) {
                 "Removed pending environment call: env='${live.environmentId.safeDiagnosticId()}' " +
                     "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +

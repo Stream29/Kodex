@@ -52,14 +52,39 @@ public data class PersistedEnvironmentRecord(
     @SerialName("created_at") public val createdAt: Instant,
 )
 
-/** Generation and owner returned from the same `cloud_environments` registration row. */
-public data class EnvironmentHandshakeRegistration(
-    public val generation: ConnectionGeneration,
+/**
+ * Read-only preflight snapshot from `cloud_environments` before mutating `next_connection_generation`.
+ * [currentGeneration] is `null` when PG's `next_connection_generation` is at its initial `0` value
+ * so valid protocol [ConnectionGeneration] (`>= 1`) is never constructed from `0` (`P1-5 A`).
+ */
+public data class EnvironmentHandshakePreflight(
     public val owner: ResourceOwner,
+    public val currentGeneration: ConnectionGeneration?,
+    public val lastHeartbeatAt: Instant?,
 ) {
     init {
         require(owner != ResourceOwner.Platform) { "Registered environment owner must not be Platform." }
     }
+}
+
+/** Generation and owner returned from the same `cloud_environments` registration row. */
+public data class EnvironmentHandshakeRegistration(
+    public val generation: ConnectionGeneration,
+    public val owner: ResourceOwner,
+    public val previousGeneration: ConnectionGeneration? =
+        if (generation.value > 1L) ConnectionGeneration(generation.value - 1L) else null,
+) {
+    init {
+        require(owner != ResourceOwner.Platform) { "Registered environment owner must not be Platform." }
+    }
+}
+
+/** Outcome of an atomic PG handshake generation registration attempt (`P1-5 B`). */
+public sealed interface EnvironmentHandshakeRegisterResult {
+    public data class Committed(public val registration: EnvironmentHandshakeRegistration) : EnvironmentHandshakeRegisterResult
+    public data object Revoked : EnvironmentHandshakeRegisterResult
+    public data class OwnerChanged(public val actualOwner: ResourceOwner) : EnvironmentHandshakeRegisterResult
+    public data object AbortedBeforeCommit : EnvironmentHandshakeRegisterResult
 }
 
 public interface EnvironmentStore {
@@ -69,6 +94,17 @@ public interface EnvironmentStore {
     /** Lists revoked and active environments visible to [caller] from committed storage. */
     public fun listVisibleEnvironments(caller: UserContext): List<PersistedEnvironmentRecord>
     public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
+    /**
+     * Read-only preflight check returning the active owner and current generation for an enrolled,
+     * non-revoked environment without incrementing `next_connection_generation`.
+     */
+    public fun inspectHandshakeEnvironment(environmentId: EnvironmentId): EnvironmentHandshakePreflight?
+    /**
+     * Row-lock serialized inspection (`SET LOCAL lock_timeout` + `SELECT ... FOR UPDATE`) that
+     * waits for any in-flight `registerHandshakeAttempt` transaction to release its row lock and
+     * commit or roll back before reading the post-transaction generation snapshot (`P1-5 C`).
+     */
+    public fun inspectHandshakeEnvironmentLocked(environmentId: EnvironmentId): EnvironmentHandshakePreflight?
     /**
      * Update only an enrolled environment and return generation and owner from that same updated row.
      * Missing and revoked registrations both fail closed.
@@ -81,6 +117,34 @@ public interface EnvironmentStore {
         discoveredShells: List<AutoDetectedShell>,
         hostDefaultShell: String?,
     ): EnvironmentHandshakeRegistration?
+    /**
+     * Registers a handshake inside a single PG transaction that verifies [expectedOwner], optionally
+     * enforces [expectedPreviousGeneration] when [checkExpectedPreviousGeneration] is true, and runs
+     * non-suspending [beforeCommit] before JDBC `COMMIT`; returning `false` from [beforeCommit] or
+     * observing owner/generation drift rolls back PG before any generation bump becomes visible (`P1-5 B/C`).
+     */
+    public fun registerHandshakeAttempt(
+        environmentId: EnvironmentId,
+        displayName: String,
+        osPlatform: OsPlatform,
+        hostname: String,
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+        expectedOwner: ResourceOwner? = null,
+        expectedPreviousGeneration: ConnectionGeneration? = null,
+        checkExpectedPreviousGeneration: Boolean = false,
+        beforeCommit: ((EnvironmentHandshakeRegistration) -> Boolean)? = null,
+    ): EnvironmentHandshakeRegisterResult
+    /**
+     * Atomically rolls back an unpublished handshake's `next_connection_generation` bump via exact
+     * CAS on [expectedNewGeneration] (restoring [previousGeneration]?.value ?: 0L). Callers MUST
+     * check the returned [Boolean] and record unsettled state if compensation is unconfirmed (`P1-5`).
+     */
+    public fun rollbackUnpublishedGeneration(
+        environmentId: EnvironmentId,
+        expectedNewGeneration: ConnectionGeneration,
+        previousGeneration: ConnectionGeneration?,
+    ): Boolean
     public fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
     /** Runtime binding checks the live registration rather than trusting a cached inventory. */

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.mcp.impl
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.mcp.backend.McpBackgroundAdmission
 import io.github.stream29.kodex.mcp.backend.McpHttpBinding
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -166,6 +167,8 @@ internal class McpClientOwner(
     private val publishCatalog: suspend (McpClientOwner, McpClientCatalog, onPublished: () -> Unit) -> Boolean,
     private val release: () -> Unit = {},
     private val isPublished: (McpClientOwner) -> Boolean,
+    private val isBackgroundDispatchAllowed: () -> Boolean = { true },
+    private val backgroundAdmission: McpBackgroundAdmission? = null,
 ) {
     private val lifecycleMutex = Mutex()
     private val reconnectMutex = Mutex()
@@ -336,35 +339,71 @@ internal class McpClientOwner(
     }
 
     private fun startConnectLocked(current: OwnerSnapshot): Job {
+        if (!isBackgroundDispatchAllowed()) {
+            val generation = current.generation + 1L
+            updateSnapshotLocked(
+                OwnerSnapshot(
+                    generation,
+                    McpClientState.Failed(McpClientFailureReason.Transport, PresealedMcpConnectMessage),
+                ),
+            )
+            return CompletableDeferred(Unit)
+        }
+        val backgroundLease = backgroundAdmission?.let { admission ->
+            admission.tryEnterBackground() ?: run {
+                val generation = current.generation + 1L
+                updateSnapshotLocked(
+                    OwnerSnapshot(
+                        generation,
+                        McpClientState.Failed(McpClientFailureReason.Transport, PresealedMcpConnectMessage),
+                    ),
+                )
+                return CompletableDeferred(Unit)
+            }
+        }
         val generation = current.generation + 1L
         val previousClose = current.connection?.let(::beginCloseConnectionLocked)
         updateSnapshotLocked(OwnerSnapshot(generation, McpClientState.Connecting))
         // Enter even if already cancelled. Both opening and cleanup must reacquire lifecycleMutex.
-        val job = scope.launch(start = CoroutineStart.ATOMIC) {
-            val self = checkNotNull(currentCoroutineContext()[Job])
-            var ordinaryFailure = false
-            try {
-                ordinaryFailure = runAttempt(generation, previousClose)
-            } finally {
-                withContext(NonCancellable) {
-                    lifecycleMutex.withLock {
-                        if (activeConnect !== self) return@withLock
-                        val latest = snapshot.load()
-                        if (isStdio && ordinaryInitialFailure == null) {
-                            ordinaryInitialFailure = ordinaryFailure && self.isActive && unconfirmedStdioReason == null &&
-                                latest.generation == generation && latest.state is McpClientState.Failed
-                        }
-                        activeConnect = null
-                        if (!self.isActive && latest.generation == generation &&
-                            latest.state == McpClientState.Connecting && latest.connection == null
-                        ) {
-                            val reason = unconfirmedStdioReason ?: "Connection attempt cancelled."
-                            updateSnapshotLocked(
-                                latest.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, reason)),
-                            )
+        val job = try {
+            scope.launch(start = CoroutineStart.ATOMIC) {
+                val self = checkNotNull(currentCoroutineContext()[Job])
+                var ordinaryFailure = false
+                try {
+                    ordinaryFailure = runAttempt(generation, previousClose)
+                } finally {
+                    withContext(NonCancellable) {
+                        lifecycleMutex.withLock {
+                            if (activeConnect !== self) return@withLock
+                            val latest = snapshot.load()
+                            if (isStdio && ordinaryInitialFailure == null) {
+                                ordinaryInitialFailure = ordinaryFailure && self.isActive && unconfirmedStdioReason == null &&
+                                    latest.generation == generation && latest.state is McpClientState.Failed
+                            }
+                            activeConnect = null
+                            if (!self.isActive && latest.generation == generation &&
+                                latest.state == McpClientState.Connecting && latest.connection == null
+                            ) {
+                                val reason = unconfirmedStdioReason ?: "Connection attempt cancelled."
+                                updateSnapshotLocked(
+                                    latest.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, reason)),
+                                )
+                            }
                         }
                     }
                 }
+            }
+        } catch (launchFailure: Throwable) {
+            backgroundLease?.close()
+            throw launchFailure
+        }
+        if (backgroundLease != null) {
+            try {
+                job.invokeOnCompletion { backgroundLease.close() }
+            } catch (hookFailure: Throwable) {
+                job.cancel()
+                backgroundLease.close()
+                throw hookFailure
             }
         }
         activeConnect = job
@@ -545,7 +584,7 @@ internal class McpClientOwner(
     }
 
     private fun scheduleToolCatalogRefresh(client: Client) {
-        if (snapshot.load().state == McpClientState.Closed) return
+        if (snapshot.load().state == McpClientState.Closed || !isBackgroundDispatchAllowed()) return
         refreshTrigger.trySend(client)
         if (refreshWorkerStarted.compareAndSet(expectedValue = false, newValue = true)) {
             scope.launch {
@@ -557,28 +596,37 @@ internal class McpClientOwner(
     }
 
     private suspend fun refreshToolCatalog(client: Client) {
-        reconnectMutex.withLock {
-            val current = snapshot.load()
-            val connection = current.connection
-            if (current.state != McpClientState.Healthy ||
-                connection?.client !== client ||
-                connection.transportClosed.value
-            ) {
-                return@withLock
-            }
-            val refreshed = runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
-                .onFailure { failure ->
-                    if (failure.isConnectionLoss()) markConnectionLost(connection, failure)
-                    logger.warn {
-                        "Failed to refresh MCP tool catalog for $serverName after tools/list_changed: ${diagnostic(failure)}"
-                    }
+        if (!isBackgroundDispatchAllowed()) return
+        val backgroundLease = backgroundAdmission?.let { admission ->
+            admission.tryEnterBackground() ?: return
+        }
+        try {
+            reconnectMutex.withLock {
+                if (!isBackgroundDispatchAllowed()) return@withLock
+                val current = snapshot.load()
+                val connection = current.connection
+                if (current.state != McpClientState.Healthy ||
+                    connection?.client !== client ||
+                    connection.transportClosed.value
+                ) {
+                    return@withLock
                 }
-                .getOrNull()
-                ?: return@withLock
+                val refreshed = runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
+                    .onFailure { failure ->
+                        if (failure.isConnectionLoss()) markConnectionLost(connection, failure)
+                        logger.warn {
+                            "Failed to refresh MCP tool catalog for $serverName after tools/list_changed: ${diagnostic(failure)}"
+                        }
+                    }
+                    .getOrNull()
+                    ?: return@withLock
 
-            withContext(NonCancellable) {
-                publishCatalog(this@McpClientOwner, refreshed) {}
+                withContext(NonCancellable) {
+                    publishCatalog(this@McpClientOwner, refreshed) {}
+                }
             }
+        } finally {
+            backgroundLease?.close()
         }
     }
 
@@ -922,6 +970,9 @@ private fun Throwable.isConnectionLoss(): Boolean =
 
         else -> cause?.isConnectionLoss() == true
     }
+
+private const val PresealedMcpConnectMessage: String =
+    "MCP background connect is pre-sealed for upgrade."
 
 private val logger by lazy {
     KotlinLogging.logger {}.global()
