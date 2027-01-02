@@ -45,12 +45,12 @@ internal const val LauncherMaintenanceUsage: String =
     "Usage: kodex launcher status | update [--backend-url <url>] | clean | bind-volume --receipt-sha256 <64-hex>"
 
 /**
- * Explicit opt-out for ordinary CLI/TUI automatic update recovery only.
+ * Explicit opt-out for ordinary CLI automatic update recovery only.
  * Managed daemons (`daemon run` / `daemon enroll`) and manual `kodex launcher update` always ignore this variable.
  */
 internal const val NoAutoUpdateEnvironmentVariable: String = "KODEX_NO_AUTO_UPDATE"
 
-/** Auto-update policy scope distinguishing ordinary CLI/TUI commands from managed daemons (DA30 / BIN17 §3). */
+/** Auto-update policy scope distinguishing ordinary CLI commands from managed daemons (DA30 / BIN17 §3). */
 internal enum class CliAutoUpdatePolicy {
     OrdinaryCli,
     ManagedDaemon,
@@ -61,7 +61,7 @@ internal fun isOrdinaryCliAutoUpdateDisabled(
 ): Boolean = env(NoAutoUpdateEnvironmentVariable) == "1"
 
 /**
- * Preserves default auto-update for both ordinary CLI/TUI and managed daemons.
+ * Preserves default auto-update for both ordinary CLI and managed daemons.
  * `KODEX_NO_AUTO_UPDATE=1` disables only [CliAutoUpdatePolicy.OrdinaryCli] and never blocks
  * [CliAutoUpdatePolicy.ManagedDaemon].
  */
@@ -83,7 +83,7 @@ internal sealed interface LauncherMaintenanceSubcommand {
 }
 
 /**
- * Outcome of preparing a single-binary automatic update for downstream CLI/TUI recovery (`CliLauncherRecovery`, TUI).
+ * Outcome of preparing a single-binary automatic update for downstream CLI recovery (`CliLauncherRecovery`).
  * Never spawns or execs a child process on its own; callers handle single-step re-entry under their own guards.
  */
 internal sealed interface CliAutoUpdatePreparation {
@@ -245,7 +245,7 @@ private fun isMaintenanceWindowsHost(): Boolean = Platform.osFamily == OsFamily.
 
 /**
  * Single-installation local maintenance handler for `kodex launcher status|update|clean`,
- * private `kodex launcher --install-only-v1` (`#11315:513`), and downstream ordinary CLI/TUI
+ * private `kodex launcher --install-only-v1` (`#11315:513`), and downstream ordinary CLI
  * auto-update preparation (`#11515:1543` / `#11515:1609`).
  *
  * Operates strictly on the current single installation through [KodexManagedDistributionService];
@@ -595,8 +595,8 @@ internal class CliInstallationMaintenance(
     }
 
     /**
-     * Shared single-binary update preparation hook for downstream ordinary CLI/TUI protocol-mismatch recovery
-     * (`CliLauncherRecovery`, TUI startup). Respects `KODEX_NO_AUTO_UPDATE=1` for ordinary CLI only, refuses
+     * Shared single-binary update preparation hook for downstream ordinary CLI protocol-mismatch recovery
+     * (`CliLauncherRecovery`). Respects `KODEX_NO_AUTO_UPDATE=1` for ordinary CLI only, refuses
      * cross-origin overwrites, and never spawns or execs a replacement process.
      */
     suspend fun prepareOrdinaryCliAutoUpdate(
@@ -639,7 +639,7 @@ internal class CliInstallationMaintenance(
         if (existingReceipt != null && existingReceipt.binding() != expectedBinding) {
             return CliAutoUpdatePreparation.OriginMismatch(
                 "Connected backend (${expectedBinding.releaseOrigin}) does not match installation release origin " +
-                    "(${existingReceipt.releaseOrigin}); ordinary CLI/TUI connections cannot overwrite another origin's installation.",
+                    "(${existingReceipt.releaseOrigin}); ordinary CLI connections cannot overwrite another origin's installation.",
             )
         }
         val effectiveLayout = when (val eligibility = preSnapshot.eligibility) {

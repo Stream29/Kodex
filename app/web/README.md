@@ -2,7 +2,7 @@
 
 - This Compose Wasm frontend is served directly by `kodex-cloud-backend` over HTTPS and authenticates with same-origin browser cookies, passkeys, passwords, or device tokens.
 - It consumes the shared Application, ViewModels and page composition.
-- Connect directly in a browser or use `kodex tui` for the terminal interface.
+- Connect directly in a browser for the interactive workbench (full-screen `kodex tui` is retired; ordinary CLI commands remain available via `kodex`).
 - Source, installed executable and published release are separate checkpoints; earlier visual/browser results alone do not establish capability parity.
 
 ## Build and distribute
@@ -31,7 +31,7 @@ The release manifest lists `kodex-mermaid.js?h=<sha256>` as `mermaid-engine` wit
 ## Trust and execution environments
 
 - Browser sessions authenticate directly against the same-origin `kodex-cloud-backend` using `HttpOnly; SameSite=Strict` cookies plus `Origin` and `X-Kodex-Protocol` CSRF verification.
-- Directory browsing and Context path evaluation use the backend's actual OS/Home and captured initial base, for both TUI and Wasm. They reuse the same picker/Context ViewModels; path queries do not grant filesystem authority or move Context files.
+- Directory browsing and Context path evaluation use the backend's actual OS/Home and captured initial base in Wasm. They reuse the shared picker/Context ViewModels; path queries do not grant filesystem authority or move Context files.
 - OpenAI/MCP callback listeners, PKCE validation, exchange and credential persistence are backend-owned. The frontend can present the authorization URL; the frontend server does not execute OAuth callbacks or arbitrary URL-open or HTTP-forward requests.
 - The existing trusted `BackendSettings`/CAS business contract includes embedded MCP credentials in its private frontend adapter baseline. This is not a secret-free Wasm boundary. Management credentials and OpenAI tokens must not enter the page; MCP secrets must not enter bootstrap, rendered state or diagnostics. Redesigning the older settings contract requires a separate protocol decision.
 - Frontend errors are reported over a restricted RPC; the backend runs the configured Hook in backend Home. The frontend does not send a command, working directory or environment to execute. Backend business Hooks remain a single backend consumer.

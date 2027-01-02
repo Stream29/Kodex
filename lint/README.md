@@ -53,7 +53,7 @@ resolve Java, binary dependencies or fully qualified references in bodies.
 `checklist/testing-architecture.md` through the strict `checkTestBoundaryAnalysis`
 task configured by `lint/detekt-test-boundary.yml`. Its inputs cover all
 non-main Kotlin test sources in each module (`src/test` and every `src/*Test`
-source set, such as `commonTest`, `jvmTest`, `wasmJsTest`, `mosaicTest`,
+source set, such as `commonTest`, `jvmTest`, `wasmJsTest`,
 `nativeTest`, `macosArm64Test`, `linuxX64Test`, and `sqlx4kTest`). Modules
 without test sources complete cleanly as `NO-SOURCE`. The rule rejects:
 

@@ -1,9 +1,7 @@
 import org.gradle.api.Project
 import org.gradle.api.artifacts.VersionCatalogsExtension
 import org.gradle.kotlin.dsl.kotlin
-import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
-import org.jetbrains.kotlin.gradle.plugin.KotlinHierarchyTemplate
 
 internal fun Project.configureCoordinates() {
     group = "io.github.stream29"
@@ -46,20 +44,6 @@ internal fun KotlinMultiplatformExtension.configureBrowserTarget() {
     wasmJs {
         browser()
         binaries.library()
-    }
-}
-
-@OptIn(ExperimentalKotlinGradlePluginApi::class)
-internal fun KotlinMultiplatformExtension.configureMosaicHierarchy() {
-    applyHierarchyTemplate(KotlinHierarchyTemplate.default) {
-        common {
-            group("mosaic") {
-                withLinuxX64()
-                withLinuxArm64()
-                withMacosArm64()
-                withMingwX64()
-            }
-        }
     }
 }
 

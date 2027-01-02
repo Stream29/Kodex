@@ -5,9 +5,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.cli.app.logininterop.kodex_login_is_terminal
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_begin
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_end
-import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
-import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
 import io.github.stream29.kodex.clientagent.requestCloudDeviceLogin
@@ -17,18 +15,13 @@ import io.github.stream29.kodex.rpc.models.parseLoginIdentity
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_file
 
 private val CliLoginInput = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.CliLoginInput")
@@ -167,9 +160,6 @@ internal class CliCloudLogin(
         }
     }
 
-    fun reportRelogin(rejected: Throwable, credential: String) =
-        reportCliRelogin(rejected, credential, terminal.write)
-
     private suspend fun choosePassword(): Boolean {
         if (!terminal.isInteractive()) return false
         val choice = terminal.prompt("Sign in with a browser [Enter], or enter p for a terminal password:")
@@ -206,10 +196,6 @@ internal suspend fun presentCliBrowserApproval(
     }
 }
 
-internal fun reportCliRelogin(rejected: Throwable, credential: String, output: (String) -> Unit) {
-    output("The existing cloud credential was rejected; starting sign-in again.\n${rejected.cliDiagnostic(credential)}")
-}
-
 internal suspend fun resolveClientLoginBackendUrl(
     explicitUrl: String?,
     configPath: Path,
@@ -220,143 +206,4 @@ internal suspend fun resolveClientLoginBackendUrl(
         ?: env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
         ?: ClientConfigStore.load(configPath, fileSystem)?.backendUrl
     return url?.let(::parseCloudBackendUrl)
-}
-
-@Serializable
-internal enum class TuiSignInMode(val wireValue: String, val onlyIfAbsent: Boolean) {
-    @SerialName("initial")
-    Initial("initial", onlyIfAbsent = false),
-
-    @SerialName("relogin")
-    AfterSignOut("relogin", onlyIfAbsent = true),
-    ;
-
-    companion object {
-        fun fromWireValue(value: String): TuiSignInMode? = entries.firstOrNull { it.wireValue == value }
-    }
-}
-
-internal data class TuiSignInHandoff(
-    val backendUrl: String,
-    val mode: TuiSignInMode,
-)
-
-/**
- * Resolves a validated pre-login TUI sign-in handoff from the one-shot [CliLauncherRecovery]
- * startup state captured and cleared at process entry (§3). Never reads legacy launcher variables.
- */
-internal suspend fun resolveTuiSignInHandoff(
-    startupState: CliReentryStartupState? = null,
-): TuiSignInHandoff? {
-    val effectiveState = startupState
-        ?: currentCoroutineContext()[CliLauncherRecovery]?.startupState
-        ?: return null
-    return resolveTuiSignInHandoffFromState(effectiveState)
-}
-
-internal fun resolveTuiSignInHandoffFromState(
-    startupState: CliReentryStartupState,
-): TuiSignInHandoff? = when (startupState) {
-    CliReentryStartupState.None -> null
-    is CliReentryStartupState.Invalid -> throw CliReentryVerificationException(startupState.reason)
-    is CliReentryStartupState.Captured -> {
-        val payload = startupState.payload
-        val preLogin = payload.authBinding as? CliReentryAuthBinding.PreLogin ?: return null
-        if (payload.operationKind != CliReentryOperationKind.TuiPreLoginPreflight) return null
-        TuiSignInHandoff(
-            backendUrl = payload.backendUrl,
-            mode = preLogin.tuiSignInMode,
-        )
-    }
-}
-
-internal suspend fun resolveTuiCloudBackendConfig(
-    home: Path,
-    env: (String) -> String? = ::environmentVariable,
-    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
-    preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
-    preflight: suspend (String, String) -> Unit = { url, token -> preflightCloudBackendSession(url, token) },
-    login: CliCloudLogin = CliCloudLogin(),
-    currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
-): CloudBackendConfig {
-    val configured = try {
-        resolveCloudBackendConfig(env = env, defaultHome = { home }, fileSystem = fileSystem)
-    } catch (_: MissingCloudBackendConfigurationException) {
-        null
-    }
-    if (configured != null) {
-        val target = CliReentryPreflightTarget.Credential(
-            operationKind = CliReentryOperationKind.TuiSessionPreflight,
-            backendUrl = configured.backendUrl,
-            token = configured.token,
-            credentialSource = configured.credentialSource.toReentryCredentialSource(),
-            workingDirectory = currentWorkingDirectory(),
-            contextHeaders = CliContextHeaders(env),
-        )
-        try {
-            withLauncherPreflight(target) { preflight(configured.backendUrl, configured.token) }
-            return configured
-        } catch (rejected: CloudBackendAuthenticationRequiredException) {
-            login.reportRelogin(rejected, configured.token)
-        }
-    } else {
-        currentCoroutineContext()[CliLauncherRecovery]?.ensureNotExpectingCredentialReentry()
-    }
-    val path = resolveClientConfigPath(env = env, defaultHome = { home })
-    val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(null, path, env, fileSystem)
-        ?: login.promptForBackendUrl()
-    return signInTui(
-        url = url,
-        path = path,
-        env = env,
-        fileSystem = fileSystem,
-        preflightProtocol = preflightProtocol,
-        preflight = preflight,
-        login = login,
-        mode = TuiSignInMode.Initial,
-        currentWorkingDirectory = currentWorkingDirectory,
-    )
-}
-
-/** Explicitly sign in rather than resolving any existing credential after local sign-out. */
-internal suspend fun signInTui(
-    url: String,
-    path: Path,
-    env: (String) -> String? = ::environmentVariable,
-    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
-    preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
-    preflight: suspend (String, String) -> Unit,
-    login: CliCloudLogin,
-    mode: TuiSignInMode = TuiSignInMode.Initial,
-    currentWorkingDirectory: () -> String? = ::cliCurrentWorkingDirectory,
-): CloudBackendConfig {
-    val allowLoopback = allowCliLoopback(env)
-    val normalizedUrl = validateBackendEndpoint(parseCloudBackendUrl(url), allowLoopback).httpBaseUrl
-    val target = CliReentryPreflightTarget.PreLogin(
-        backendUrl = normalizedUrl,
-        tuiSignInMode = mode,
-        workingDirectory = currentWorkingDirectory(),
-        contextHeaders = CliContextHeaders(env),
-    )
-    withLauncherPreflight(target) {
-        preflightProtocol(normalizedUrl)
-    }
-    val token = login.login(
-        normalizedUrl,
-        CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"),
-        allowInsecureLoopback = allowLoopback,
-    )
-    preflight(normalizedUrl, token)
-    val saved = ClientAgentConfigStore.saveClientAuth(
-        path,
-        normalizedUrl,
-        validateBackendTokenValue(token),
-        fileSystem,
-        onlyIfAbsent = mode.onlyIfAbsent,
-    )
-    return CloudBackendConfig(
-        normalizedUrl,
-        token,
-        saved?.let { CloudCredentialSource.File(it) } ?: CloudCredentialSource.Unsaved,
-    )
 }

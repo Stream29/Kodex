@@ -86,7 +86,7 @@ object ArchitectureRegistry {
         add(ArchitectureModule("agent-core/turn/redis", Adapter, jvm, setOf(REDIS)))
         add(ArchitectureModule("backend/persistence", Adapter, jvm, setOf(JDBC, REDIS)))
         register(Host, desktop, "app/daemon")
-        register(Host, native, "app/cli", "app/tui", "app/tui/components", "app/tui/host", "app/tui/renderer")
+        register(Host, native, "app/cli")
         register(Host, web, "app/web/renderer", "app/web/theme")
         add(ArchitectureModule("app/web", Host, web, assetEdges = setOf(":utils-sqlite")))
         add(ArchitectureModule("app/cloud-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
@@ -96,7 +96,7 @@ object ArchitectureRegistry {
             setOf(":app-admin-web")))
     }
     val byId = modules.associateBy { it.id }.also { index ->
-        require(index.size == 126 && modules.size == index.size)
-        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 12))
+        require(index.size == 122 && modules.size == index.size)
+        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 8))
     }
 }

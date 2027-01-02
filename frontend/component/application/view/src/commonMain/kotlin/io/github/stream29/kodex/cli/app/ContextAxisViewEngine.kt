@@ -723,24 +723,6 @@ public actual fun applyContextAxisViewportWebWheel(
     isDragging = isDragging,
 ).toPublicStep()
 
-public actual fun applyContextAxisViewportTuiWheel(
-    viewport: ContextAxisViewportState,
-    wheelUp: Boolean,
-    localRow: Int,
-    axisHeightRows: Int,
-    ctrlPressed: Boolean,
-    hasOtherModifiers: Boolean,
-    isDragging: Boolean,
-): ContextAxisViewportStep = applyContextAxisTuiWheel(
-    viewport = viewport.toInternalViewport(),
-    wheelUp = wheelUp,
-    localRow = localRow,
-    axisHeightRows = axisHeightRows,
-    ctrlPressed = ctrlPressed,
-    hasOtherModifiers = hasOtherModifiers,
-    isDragging = isDragging,
-).toPublicStep()
-
 public actual fun resolveContextAxisKeyCommand(
     character: Char?,
     isEqualsKey: Boolean,

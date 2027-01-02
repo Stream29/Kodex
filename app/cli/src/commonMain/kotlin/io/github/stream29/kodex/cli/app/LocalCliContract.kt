@@ -44,7 +44,7 @@ internal fun LocalCliCommandId.outputMode(
     foreground: Boolean = false,
 ): CliCommandOutputMode = when (this) {
     Launcher, DaemonRegister -> CliCommandOutputMode.Content
-    Tui, DaemonRun -> CliCommandOutputMode.Stream
+    DaemonRun -> CliCommandOutputMode.Stream
     ConfigLogin, ConfigStatus, ConfigLogout -> CliCommandOutputMode.NativeResult
     DaemonStatus -> if (json) CliCommandOutputMode.NativeResult else CliCommandOutputMode.Content
     DaemonEnroll -> if (foreground) CliCommandOutputMode.Stream else CliCommandOutputMode.Content
@@ -215,7 +215,6 @@ private val daemonOptions = listOf(
 
 private val localLeaves: List<LocalCliLeaf> = listOf(
     LocalCliLeaf(Launcher, "Inspect, manually update, clean, or migrate volume binding for this single-binary Kodex installation (status, update, clean, bind-volume)."),
-    LocalCliLeaf(Tui, "Open the terminal user interface against a Kodex Cloud Backend."),
     LocalCliLeaf(
         ConfigLogin,
         "Sign in and save Cloud Backend client credentials to ~/.kodex/auth.yml (0600).",

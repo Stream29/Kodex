@@ -201,7 +201,7 @@ public val cliTopLevelNamespaces: Map<String, CliNamespace> by lazy {
 }
 
 /** Retired top-level CLI names kept reserved so MCP servers cannot claim them or intercept legacy invocations. */
-public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal", "provider")
+public val retiredCliTopLevelNames: Set<String> = setOf("shell", "terminal", "provider", "tui")
 
 /** Active and retired top-level CLI names reserved against dynamic MCP mounting. */
 public val cliReservedTopLevelNames: Set<String> by lazy {

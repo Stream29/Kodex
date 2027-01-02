@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.cli.contract.CliContract
+import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 import kotlinx.coroutines.CancellationException
 
 public actual fun parseCloudBackendUrl(value: String): String = normalizeCloudBackendUrl(value)
@@ -39,6 +42,11 @@ internal suspend fun dispatchCli(
     if (first.startsWith('-')) {
         output("Unsupported root option. Run 'kodex --help' or configure credentials with 'kodex config login'.", true)
         return 2
+    }
+    if (first in retiredCliTopLevelNames) {
+        val retired = CliContract.parse(arguments, dynamicCommands = null) as CliParseResult.UsageError
+        output(retired.text, true)
+        return retired.exitCode
     }
     return when (cliTopLevelNamespaces[first]) {
         CliNamespace.Launcher -> launcherMaintenance.dispatch(

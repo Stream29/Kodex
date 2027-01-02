@@ -20,14 +20,12 @@ kotlinx-io = "0.9.0"
 kotlinx-schema = "0.5.0"
 ktor = "3.6.2"
 test-balloon = "1.0.1-K2.4.0"
-mosaic = "0.19.0-SNAPSHOT-kodex.21ac380397b5"
 clikt = "5.1.0"
 poko = "0.22.1"
 mcp-kotlin-sdk = "0.14.0-kodex.51ca6e0243f8"
 unicode-kotlin = "0.1.1"
 kaml = "0.104.0"
 kotlin-logging = "8.0.4"
-kermit = "2.1.0"
 cache4k = "0.14.0"
 multiplatform-markdown = "0.45.0"
 latex = "1.6.3"
@@ -107,16 +105,12 @@ test-balloon-framework-core = { module = "de.infix.testBalloon:testBalloon-frame
 navigation-event = { module = "androidx.navigationevent:navigationevent", version.ref = "navigation-event" }
 navigation-event-compose = { module = "org.jetbrains.androidx.navigationevent:navigationevent-compose", version.ref = "navigation-event-compose" }
 test-balloon-gradle-plugin = { module = "de.infix.testBalloon:de.infix.testBalloon.gradle.plugin", version.ref = "test-balloon" }
-mosaic-runtime = { module = "com.jakewharton.mosaic:mosaic-runtime", version.ref = "mosaic" }
-mosaic-animation = { module = "com.jakewharton.mosaic:mosaic-animation", version.ref = "mosaic" }
 clikt-core = { module = "com.github.ajalt.clikt:clikt-core", version.ref = "clikt" }
 mcp-kotlin-sdk-client = { module = "io.modelcontextprotocol:kotlin-sdk-client", version.ref = "mcp-kotlin-sdk" }
 unicode-segmentation-kotlin = { module = "io.github.kotlinmania:unicode-segmentation-kotlin", version.ref = "unicode-kotlin" }
 unicode-width-kotlin = { module = "io.github.kotlinmania:unicode-width-kotlin", version.ref = "unicode-kotlin" }
 kaml = { module = "com.charleskorn.kaml:kaml", version.ref = "kaml" }
 kotlin-logging = { module = "io.github.oshai:kotlin-logging", version.ref = "kotlin-logging" }
-kermit-io = { module = "co.touchlab:kermit-io", version.ref = "kermit" }
-kermit-core = { module = "co.touchlab:kermit", version.ref = "kermit" }
 cache4k = { module = "io.github.reactivecircus.cache4k:cache4k", version.ref = "cache4k" }
 lettuce-core = { module = "io.lettuce:lettuce-core", version.ref = "lettuce" }
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }

@@ -13,12 +13,6 @@ internal object ContextAxisGestureConstants {
     /** Exponential denominator for Web Ctrl+wheel zoom (`exp(-clamp(d, -500, 500) / 500)`). */
     const val WebCtrlWheelDecayPx: Double = 500.0
 
-    /** Multiplicative factor per TUI Ctrl+wheel notch. */
-    const val TuiCtrlWheelZoomFactor: Double = 1.25
-
-    /** Maximum TUI row shift per plain wheel notch (`min(3, Hrows) / Hrows`). */
-    const val TuiPlainWheelMaxRows: Int = 3
-
     /** Multiplicative factor for center-anchored `±` zoom buttons. */
     const val ButtonZoomFactor: Double = 2.0
 
@@ -356,45 +350,6 @@ internal fun applyContextAxisWebWheel(
         )
     } else {
         panContextAxisByFraction(viewport, normalizedDelta / heightCssPx)
-    }
-}
-
-/**
- * Pure TUI wheel gesture math (`pre-cost.md` L160):
- * - Pure Ctrl: zooms by `1.25` (WheelUp) or `1 / 1.25` (WheelDown) anchored at `(localRow + 0.5) / axisHeightRows`,
- *   consuming even at limits.
- * - No modifiers: pans by `min(3, axisHeightRows) / axisHeightRows` screen, consuming only on actual movement.
- * - Other modifiers, invalid height, or active drag: ignored (`consumed = false`).
- */
-internal fun applyContextAxisTuiWheel(
-    viewport: ContextAxisViewport,
-    wheelUp: Boolean,
-    localRow: Int,
-    axisHeightRows: Int,
-    ctrlPressed: Boolean,
-    hasOtherModifiers: Boolean,
-    isDragging: Boolean,
-): ContextAxisGestureResult {
-    if (!viewport.canZoomOrPan || axisHeightRows <= 0 || hasOtherModifiers || isDragging) {
-        return ContextAxisGestureResult(viewport, consumed = false, changed = false)
-    }
-    return if (ctrlPressed) {
-        val anchorRatio = ((localRow.toDouble() + 0.5) / axisHeightRows.toDouble()).coerceIn(0.0, 1.0)
-        val factor = if (wheelUp) {
-            ContextAxisGestureConstants.TuiCtrlWheelZoomFactor
-        } else {
-            1.0 / ContextAxisGestureConstants.TuiCtrlWheelZoomFactor
-        }
-        zoomContextAxisAtAnchor(
-            viewport = viewport,
-            zoomFactor = factor,
-            anchorRatio = anchorRatio,
-            consumeAtLimit = true,
-        )
-    } else {
-        val stepRows = minOf(ContextAxisGestureConstants.TuiPlainWheelMaxRows, axisHeightRows).toDouble()
-        val deltaFraction = stepRows / axisHeightRows.toDouble()
-        panContextAxisByFraction(viewport, if (wheelUp) -deltaFraction else deltaFraction)
     }
 }
 

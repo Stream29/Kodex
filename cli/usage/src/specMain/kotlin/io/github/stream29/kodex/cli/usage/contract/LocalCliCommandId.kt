@@ -5,7 +5,6 @@ private const val loginSynopsis = "[--backend-url URL] [--token TOKEN | --login 
 /** Client commands in help order, including local single-binary installation maintenance under the `launcher` namespace. */
 public enum class LocalCliCommandId(command: String, synopsis: String = "") {
     Launcher("launcher", "(status | update [--backend-url URL] | clean | bind-volume --receipt-sha256 SHA256)"),
-    Tui("tui"),
     ConfigLogin("config login", "$loginSynopsis [--config PATH]"),
     ConfigStatus("config status", "[--config PATH]"),
     ConfigLogout("config logout", "[--config PATH]"),

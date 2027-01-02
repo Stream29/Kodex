@@ -3,12 +3,14 @@ package io.github.stream29.kodex.cli.usage
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
 import io.github.stream29.kodex.cli.usage.contract.CliScope
+import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.stream29.kodex.cli.usage.contract.cliReservedTopLevelNames
 import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
 import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 import io.github.stream29.kodex.identity.ResourceScope
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -50,9 +52,29 @@ class CliScopeModelTest {
 
     @Test
     fun retiredTopLevelNamesStayDisjointFromActiveAndIncludedInReservedSet() {
-        assertEquals(setOf("shell", "terminal", "provider"), retiredCliTopLevelNames)
+        assertEquals(setOf("shell", "terminal", "provider", "tui"), retiredCliTopLevelNames)
+        assertEquals(8, LocalCliCommandId.entries.size)
+        assertEquals(
+            listOf(
+                listOf("launcher"),
+                listOf("config", "login"),
+                listOf("config", "status"),
+                listOf("config", "logout"),
+                listOf("daemon", "register"),
+                listOf("daemon", "run"),
+                listOf("daemon", "status"),
+                listOf("daemon", "enroll"),
+            ),
+            LocalCliCommandId.entries.map(LocalCliCommandId::path),
+        )
+        assertFalse("tui" in cliTopLevelNamespaces)
+        assertTrue("tui" in retiredCliTopLevelNames)
+        assertTrue("tui" in cliReservedTopLevelNames)
         assertTrue("script" in cliTopLevelNamespaces)
         assertEquals(CliNamespace.RemoteStatic, cliTopLevelNamespaces["llm"])
+        assertEquals(CliNamespace.Launcher, cliTopLevelNamespaces["launcher"])
+        assertEquals(CliNamespace.Local, cliTopLevelNamespaces["config"])
+        assertEquals(CliNamespace.Local, cliTopLevelNamespaces["daemon"])
         assertTrue(retiredCliTopLevelNames.none { it in cliTopLevelNamespaces })
         assertTrue(cliReservedTopLevelNames.all(String::isNotBlank))
         assertEquals(cliTopLevelNamespaces.keys + retiredCliTopLevelNames, cliReservedTopLevelNames)

@@ -157,7 +157,7 @@ internal fun buildCliLinuxV2HandoffTarget(
 
 /**
  * Shared process handoff adapter for `daemon run`, `daemon enroll` pre-redeem / foreground run,
- * and CLI/TUI single re-entry:
+ * and CLI single re-entry:
  * - When [linuxV2Target] is present, executes verified Linux same-PID `fexecve` via
  *   [executeLinuxVerifiedFdHandoff] and NEVER retries by path if fd handoff fails.
  * - Otherwise preserves v1 / non-Linux [handoffProcess].

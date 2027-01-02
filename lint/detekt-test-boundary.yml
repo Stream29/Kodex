@@ -30,10 +30,6 @@ spec-api:
       - 'app/web/'
       - 'app/web/renderer/'
       - 'app/web/theme/'
-      - 'app/tui/'
-      - 'app/tui/host/'
-      - 'app/tui/renderer/'
-      - 'app/tui/components/'
       - 'app/cli/'
       # Real database, Redis, and persistence host adapters.
       - 'agent-core/storage/postgres/'

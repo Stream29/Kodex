@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_clear_launch_value
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_free
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_launch_value
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorEnvVar
 import io.github.stream29.kodex.clientagent.KodexHandoffVerification
 import io.github.stream29.kodex.clientagent.KodexInstallationHandoffExpectation
@@ -35,19 +36,25 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.system.exitProcess
 import kotlin.uuid.Uuid
 
 /**
- * Single one-shot environment variable carrying the non-secret CLI/TUI single-reentry binding.
+ * Single one-shot environment variable carrying the non-secret CLI single-reentry binding.
  * Must be captured and cleared immediately at process entry and must never be written to disk
  * or printed to stdout/stderr/logs (§3).
  */
 internal const val KodexCliReentryHandoffEnvVar: String = "KODEX_CLI_REENTRY_HANDOFF_V1"
 
 private const val CliReentryPayloadSchemaVersion: Int = 1
+private val RetiredTuiReentryOperationKinds: Set<String> = setOf(
+    "tui_session_preflight",
+    "tui_pre_login_preflight",
+)
 private const val CliReentrySha256HexLength: Int = 64
 private const val CliReentryLowerHexDigits: String = "0123456789abcdef"
 
@@ -92,12 +99,6 @@ internal enum class CliReentryOperationKind {
 
     @SerialName("config_status_preflight")
     ConfigStatusPreflight,
-
-    @SerialName("tui_session_preflight")
-    TuiSessionPreflight,
-
-    @SerialName("tui_pre_login_preflight")
-    TuiPreLoginPreflight,
 }
 
 @Serializable
@@ -158,20 +159,14 @@ internal sealed interface CliReentryAuthBinding {
         override fun toString(): String =
             "Credential(sourceKind=$sourceKind, sourceFilePath=$sourceFilePath, saltHex=<redacted>, tokenFingerprintSha256=<redacted>)"
     }
-
-    @Serializable
-    @SerialName("pre_login")
-    data class PreLogin(
-        @SerialName("tui_sign_in_mode") val tuiSignInMode: TuiSignInMode,
-    ) : CliReentryAuthBinding
 }
 
 /**
- * One-shot non-secret binding transferred across a single CLI/TUI update re-entry (§3).
+ * One-shot non-secret binding transferred across a single CLI update re-entry (§3).
  *
  * Binds verified installation target identity, canonical backend URL, working directory,
- * Agent/Invocation headers, canonical argv digest, and either credential source + random-salted
- * token fingerprint or pre-login TUI mode. Never contains raw tokens or passwords.
+ * Agent/Invocation headers, canonical argv digest, and credential source + random-salted
+ * token fingerprint. Never contains raw tokens or passwords.
  */
 @Serializable
 internal data class CliReentryOneShotPayload(
@@ -234,10 +229,6 @@ internal sealed interface CliReentryAuthCheck {
         override fun toString(): String =
             "Credential(token=<redacted>, credentialSource=$credentialSource)"
     }
-
-    data class PreLogin(
-        val tuiSignInMode: TuiSignInMode,
-    ) : CliReentryAuthCheck
 }
 
 internal data class CliReentryDispatchCheck(
@@ -248,7 +239,9 @@ internal data class CliReentryDispatchCheck(
     val authCheck: CliReentryAuthCheck,
 ) {
     val credentialOrNull: String?
-        get() = (authCheck as? CliReentryAuthCheck.Credential)?.token
+        get() = when (authCheck) {
+            is CliReentryAuthCheck.Credential -> authCheck.token
+        }
 }
 
 internal fun CloudBackendConfig.toReentryAuthCheck(): CliReentryAuthCheck.Credential =
@@ -259,9 +252,8 @@ internal fun CloudBackendConfig.toReentryAuthCheck(): CliReentryAuthCheck.Creden
 
 /**
  * Typed pre-dispatch target passed to [withLauncherPreflight].
- * Captures the exact immutable URL, working directory, Agent/Invocation headers, and either
- * credential source + token or pre-login TUI mode used for both pre-dispatch re-verification
- * and single-reentry handoff.
+ * Captures the exact immutable URL, working directory, Agent/Invocation headers, and
+ * credential source + token used for both pre-dispatch re-verification and single-reentry handoff.
  */
 internal sealed interface CliReentryPreflightTarget {
     fun toDispatchCheck(): CliReentryDispatchCheck
@@ -288,25 +280,10 @@ internal sealed interface CliReentryPreflightTarget {
         override fun toString(): String =
             "Credential(operationKind=$operationKind, backendUrl=$backendUrl, token=<redacted>, credentialSource=$credentialSource)"
     }
-
-    data class PreLogin(
-        val backendUrl: String,
-        val tuiSignInMode: TuiSignInMode,
-        val workingDirectory: String?,
-        val contextHeaders: CliContextHeaders,
-    ) : CliReentryPreflightTarget {
-        override fun toDispatchCheck(): CliReentryDispatchCheck = CliReentryDispatchCheck(
-            operationKind = CliReentryOperationKind.TuiPreLoginPreflight,
-            backendUrl = backendUrl,
-            workingDirectory = workingDirectory,
-            contextHeaders = contextHeaders,
-            authCheck = CliReentryAuthCheck.PreLogin(tuiSignInMode = tuiSignInMode),
-        )
-    }
 }
 
 /**
- * Thrown when a re-entered CLI/TUI process fails startup image/receipt verification or detects
+ * Thrown when a re-entered CLI process fails startup image/receipt verification or detects
  * any drift in immutable dispatch inputs before sending a request (§3).
  */
 internal class CliReentryVerificationException(
@@ -336,9 +313,29 @@ internal fun captureAndClearCliReentryStartupState(): CliReentryStartupState = m
 
 internal fun parseCliReentryStartupState(rawValue: String?): CliReentryStartupState {
     if (rawValue == null) return CliReentryStartupState.None
+    if (isRetiredTuiReentryPayloadJson(rawValue)) {
+        return CliReentryStartupState.Invalid(
+            "Retired TUI update re-entry payload was cleared and cannot be dispatched. Use the Kodex Web app instead.",
+        )
+    }
     val decoded = decodeCliReentryOneShotPayload(rawValue)
         ?: return CliReentryStartupState.Invalid("Invalid or malformed Kodex CLI re-entry context.")
     return CliReentryStartupState.Captured(decoded)
+}
+
+private fun isRetiredTuiReentryPayloadJson(rawJson: String): Boolean {
+    val root = try {
+        CliReentryPayloadJson.parseToJsonElement(rawJson) as? JsonObject ?: return false
+    } catch (_: SerializationException) {
+        return false
+    } catch (_: IllegalArgumentException) {
+        return false
+    }
+    val operationKind = (root["operation_kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (operationKind in RetiredTuiReentryOperationKinds) return true
+    val authBinding = root["auth_binding"] as? JsonObject ?: return false
+    val authType = (authBinding["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+    return authType == "pre_login" || "tui_sign_in_mode" in authBinding
 }
 
 internal fun encodeCliReentryOneShotPayload(payload: CliReentryOneShotPayload): String {
@@ -401,9 +398,6 @@ private fun validateCliReentryOneShotPayload(payload: CliReentryOneShotPayload) 
     }
     when (val auth = payload.authBinding) {
         is CliReentryAuthBinding.Credential -> {
-            require(payload.operationKind != CliReentryOperationKind.TuiPreLoginPreflight) {
-                "Credential binding is invalid for TuiPreLoginPreflight."
-            }
             CliReentryCredentialSource(auth.sourceKind, auth.sourceFilePath)
             require(isValidKodexSha256(auth.saltHex)) {
                 "saltHex must be 64 lowercase hex characters."
@@ -412,16 +406,11 @@ private fun validateCliReentryOneShotPayload(payload: CliReentryOneShotPayload) 
                 "tokenFingerprintSha256 must be 64 lowercase hex characters."
             }
         }
-        is CliReentryAuthBinding.PreLogin -> {
-            require(payload.operationKind == CliReentryOperationKind.TuiPreLoginPreflight) {
-                "PreLogin binding is permitted only for TuiPreLoginPreflight."
-            }
-        }
     }
 }
 
 /**
- * Shared single-binary CLI/TUI protocol-mismatch recovery and pre-dispatch re-entry verifier (§2–§3).
+ * Shared single-binary CLI protocol-mismatch recovery and pre-dispatch re-entry verifier (§2–§3).
  *
  * - Shares [KodexManagedDistributionService] via [CliInstallationMaintenance]; never uses `argv[0]`,
  *   `PATH`, or legacy thin-launcher environment/cache lookups.
@@ -497,7 +486,7 @@ internal class CliLauncherRecovery(
     /**
      * Fail-closed guard when credential resolution fails or returns absent before reaching a
      * credentialed pre-dispatch check (for example, `auth.yml` removed during a credentialed
-     * CLI/TUI re-entry). No-op on normal initial invocations or pre-login handoffs.
+     * CLI re-entry). No-op on normal initial invocations.
      */
     fun ensureNotExpectingCredentialReentry() {
         when (val state = startupState) {
@@ -505,10 +494,12 @@ internal class CliLauncherRecovery(
             is CliReentryStartupState.Invalid -> throw CliReentryVerificationException(state.reason)
             is CliReentryStartupState.Captured -> {
                 if (verificationConsumed) return
-                if (state.payload.authBinding is CliReentryAuthBinding.Credential) {
-                    val reason = "Credential required for CLI/TUI update re-entry is no longer available; refusing dispatch."
-                    verificationFailureReason = reason
-                    throw CliReentryVerificationException(reason)
+                when (state.payload.authBinding) {
+                    is CliReentryAuthBinding.Credential -> {
+                        val reason = "Credential required for CLI update re-entry is no longer available; refusing dispatch."
+                        verificationFailureReason = reason
+                        throw CliReentryVerificationException(reason)
+                    }
                 }
             }
         }
@@ -568,9 +559,6 @@ internal class CliLauncherRecovery(
                     tokenFingerprintSha256 = computeSaltedTokenFingerprint(saltHex, auth.token),
                 )
             }
-            is CliReentryAuthCheck.PreLogin -> CliReentryAuthBinding.PreLogin(
-                tuiSignInMode = auth.tuiSignInMode,
-            )
         }
 
         val payload = CliReentryOneShotPayload(
@@ -703,8 +691,9 @@ internal class CliLauncherRecovery(
 
         when (val expectedAuth = payload.authBinding) {
             is CliReentryAuthBinding.Credential -> {
-                val actualAuth = actual.authCheck as? CliReentryAuthCheck.Credential
-                    ?: fail("Authentication mode changed from credential to pre-login across re-entry; refusing dispatch.")
+                val actualAuth = when (val auth = actual.authCheck) {
+                    is CliReentryAuthCheck.Credential -> auth
+                }
                 if (actualAuth.credentialSource.kind != expectedAuth.sourceKind) {
                     fail("Credential source changed across update re-entry; refusing dispatch.")
                 }
@@ -714,13 +703,6 @@ internal class CliLauncherRecovery(
                 val actualFingerprint = computeSaltedTokenFingerprint(expectedAuth.saltHex, actualAuth.token)
                 if (!constantTimeHexEquals(actualFingerprint, expectedAuth.tokenFingerprintSha256)) {
                     fail("Credential token changed across update re-entry; refusing dispatch.")
-                }
-            }
-            is CliReentryAuthBinding.PreLogin -> {
-                val actualAuth = actual.authCheck as? CliReentryAuthCheck.PreLogin
-                    ?: fail("Authentication mode changed from pre-login to credential across re-entry; refusing dispatch.")
-                if (actualAuth.tuiSignInMode != expectedAuth.tuiSignInMode) {
-                    fail("TUI sign-in mode changed across update re-entry; refusing dispatch.")
                 }
             }
         }
@@ -754,13 +736,15 @@ private fun isCommandEligibleForCliReentry(
     check: CliReentryDispatchCheck,
 ): Boolean {
     val first = arguments.firstOrNull()
-    if (first == "daemon" || first == "launcher") return false
+    if (first == "daemon" || first == "launcher" || first in retiredCliTopLevelNames) return false
     if (first == "config") {
         val sub = arguments.getOrNull(1)
         if (sub == "logout") return false
         if (sub == "login") {
             if (check.operationKind != CliReentryOperationKind.ConfigLoginTokenVerify) return false
-            val auth = check.authCheck as? CliReentryAuthCheck.Credential ?: return false
+            val auth = when (val checkAuth = check.authCheck) {
+                is CliReentryAuthCheck.Credential -> checkAuth
+            }
             if (auth.credentialSource.kind != CliReentryCredentialSourceKind.CliTokenOption) return false
             // Never allow re-entry for password/file/browser interactive login invocations.
             if (arguments.any { arg ->

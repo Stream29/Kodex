@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
-/** The forwarded command or TUI startup owns the handler until the next host takes over. */
+/** The forwarded command owns the handler until the next host takes over. */
 internal suspend fun withCliInterrupt(block: suspend () -> Int): Int =
     withStartupInterrupt { block() }
 

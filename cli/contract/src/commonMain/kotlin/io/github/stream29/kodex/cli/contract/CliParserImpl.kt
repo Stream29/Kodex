@@ -271,6 +271,8 @@ private fun retiredCommandUsageMessage(args: List<String>): String {
     return when (top) {
         "provider" ->
             "Error: 'kodex provider' has been removed. Use 'kodex llm' instead."
+        "tui" ->
+            "Error: 'kodex tui' has been retired. Use the Kodex Web app instead."
         "shell" -> when (sub) {
             "list", "refresh", "add", "update", "remove" ->
                 "Error: 'kodex shell $sub' has been removed. Use 'kodex script $sub' instead."

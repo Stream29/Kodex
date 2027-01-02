@@ -3,15 +3,12 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
-import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
-import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
+import io.github.stream29.kodex.cli.usage.contract.retiredCliTopLevelNames
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollManagedLaunchContext
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOutcome
 import io.github.stream29.kodex.clientagent.ClientAgentManagedLaunchContext
 import io.github.stream29.kodex.clientagent.ClientAgentRunOutcome
-import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.KodexDaemonSupervisorMode
 import io.github.stream29.kodex.clientagent.WindowsDaemonChildIntake
 import io.github.stream29.kodex.clientagent.WindowsDaemonChildMode
@@ -22,17 +19,9 @@ import io.github.stream29.kodex.clientagent.runWindowsForegroundDaemonParent
 import io.github.stream29.kodex.clientagent.runWindowsForegroundEnrollUpgradeParent
 import io.github.stream29.kodex.clientagent.verifyWindowsEnrollChildLaunch
 import io.github.stream29.kodex.env.protocol.selectDaemonEnrollTarget
-import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheClearOutcome
-import io.github.stream29.kodex.frontend.rpc.cache.WorkspaceCacheSlot
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.processId
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.io.files.Path
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 import kotlin.native.Platform
@@ -45,6 +34,26 @@ public actual fun main(args: Array<String>) {
         captureAndClearCliDaemonSupervisorMode()
     } catch (failure: Exception) {
         writeCliText("Unable to capture and clear Kodex daemon supervisor environment: ${failure.cliDiagnostic()}\n", true)
+        exitProcess(1)
+    }
+
+    // Capture and immediately clear one-shot CLI re-entry variable before early install-only entry
+    // so legacy TUI or conflicting re-entry payloads are cleared and rejected before any install writes.
+    val cliReentryState = try {
+        captureAndClearCliReentryStartupState()
+    } catch (failure: Exception) {
+        writeCliText("Unable to capture and clear Kodex CLI re-entry environment: ${failure.cliDiagnostic()}\n", true)
+        exitProcess(1)
+    }
+    if (cliReentryState is CliReentryStartupState.Invalid) {
+        writeCliText("Error: ${cliReentryState.reason.redactCliDiagnostic()}\n", true)
+        exitProcess(1)
+    }
+    if (cliReentryState is CliReentryStartupState.Captured && args.firstOrNull() == InstallOnlyNamespaceToken) {
+        writeCliText(
+            "Error: CLI update re-entry environment is not permitted for daemon, launcher, logout, or retired commands.\n",
+            true,
+        )
         exitProcess(1)
     }
 
@@ -76,13 +85,7 @@ public actual fun main(args: Array<String>) {
     }
 
     try {
-        // Capture and immediately clear one-shot re-entry and daemon handoff variables before any spawn.
-        val cliReentryState = try {
-            captureAndClearCliReentryStartupState()
-        } catch (failure: Exception) {
-            writeCliText("Unable to capture and clear Kodex CLI re-entry environment: ${failure.cliDiagnostic()}\n", true)
-            terminateProcess(1)
-        }
+        // Capture and immediately clear one-shot daemon handoff variable before any spawn.
         val daemonHandoffState = try {
             captureAndClearCliDaemonHandoffState()
         } catch (failure: Exception) {
@@ -112,6 +115,7 @@ public actual fun main(args: Array<String>) {
         val isDaemonCommand = isDaemonInvocation(effectiveArgs)
         val isLauncherCommand = effectiveArgs.firstOrNull() == InstallOnlyNamespaceToken
         val isConfigLogoutCommand = effectiveArgs.firstOrNull() == "config" && effectiveArgs.getOrNull(1) == "logout"
+        val isRetiredCommand = effectiveArgs.firstOrNull() in retiredCliTopLevelNames
         when (cliReentryState) {
             CliReentryStartupState.None -> Unit
             is CliReentryStartupState.Invalid -> {
@@ -119,14 +123,11 @@ public actual fun main(args: Array<String>) {
                 terminateProcess(1)
             }
             is CliReentryStartupState.Captured -> {
-                if (status || isDaemonCommand || isLauncherCommand || isConfigLogoutCommand) {
-                    writeCliText("Error: CLI update re-entry environment is not permitted for daemon, launcher, or logout commands.\n", true)
-                    terminateProcess(1)
-                }
-                if (cliReentryState.payload.authBinding is CliReentryAuthBinding.PreLogin &&
-                    effectiveArgs.firstOrNull() != "tui"
-                ) {
-                    writeCliText("Error: Pre-login CLI update re-entry environment is only permitted for 'kodex tui'.\n", true)
+                if (status || isDaemonCommand || isLauncherCommand || isConfigLogoutCommand || isRetiredCommand) {
+                    writeCliText(
+                        "Error: CLI update re-entry environment is not permitted for daemon, launcher, logout, or retired commands.\n",
+                        true,
+                    )
                     terminateProcess(1)
                 }
             }
@@ -176,7 +177,6 @@ public actual fun main(args: Array<String>) {
                             command = command,
                             effectiveArgs = effectiveArgs,
                             isWindows = isWindows,
-                            cliReentryState = cliReentryState,
                             daemonHandoffState = daemonHandoffState,
                             daemonSupervisorMode = daemonSupervisorMode,
                             windowsChildSession = windowsChildSession,
@@ -252,7 +252,6 @@ private suspend fun runLocalCommand(
     command: LocalCliCommand,
     effectiveArgs: List<String>,
     isWindows: Boolean,
-    cliReentryState: CliReentryStartupState,
     daemonHandoffState: CliDaemonStartupHandoffState,
     daemonSupervisorMode: KodexDaemonSupervisorMode,
     windowsChildSession: WindowsDaemonChildSession?,
@@ -269,7 +268,6 @@ private suspend fun runLocalCommand(
         }
     }
     return when (command.id) {
-        LocalCliCommandId.Tui -> CliLocalExecutionOutcome.Exited(runLocalTui(KodexHome, cliReentryState))
         LocalCliCommandId.ConfigLogin ->
             CliLocalExecutionOutcome.Exited(
                 withCliInterrupt {
@@ -518,187 +516,6 @@ private suspend fun runLocalDaemonEnroll(
                     handoff = outcome.handoff,
                 )
             }
-        }
-    }
-}
-
-private suspend fun runLocalTui(home: Path, cliReentryState: CliReentryStartupState): Int {
-    val login = CliCloudLogin()
-    val preflightProtocol: suspend (String) -> Unit = { url ->
-        retryTuiStartup { preflightCloudBackendProtocol(url) }
-    }
-    val preflight: suspend (String, String) -> Unit = { url, token ->
-        retryTuiStartup { preflightCloudBackendSession(url, token) }
-    }
-    var pendingHandoff = resolveTuiSignInHandoff(cliReentryState)
-    var relogin: Pair<String, Path>? = null
-    var loggingInitialized = false
-    while (true) {
-        val handoff = pendingHandoff
-        pendingHandoff = null
-        val previous = relogin
-        var signingInAgain = previous != null || handoff?.mode == TuiSignInMode.AfterSignOut
-        suspend fun launchTui(): Pair<String, Path>? = withStartupInterrupt { releaseInterrupt ->
-            val config = when {
-                handoff != null -> {
-                    val path = resolveClientConfigPath(defaultHome = { home })
-                    val signedIn = try {
-                        signInTui(
-                            url = handoff.backendUrl,
-                            path = path,
-                            preflightProtocol = preflightProtocol,
-                            preflight = preflight,
-                            login = login,
-                            mode = handoff.mode,
-                        )
-                    } catch (cancelled: CliLoginCancelled) {
-                        if (handoff.mode == TuiSignInMode.AfterSignOut) return@withStartupInterrupt null
-                        throw cancelled
-                    }
-                    signingInAgain = false
-                    if (handoff.mode.onlyIfAbsent && signedIn.credentialSource == CloudCredentialSource.Unsaved) {
-                        printCliMessage(
-                            "The existing local configuration was preserved. This TUI uses the new login without saving it.",
-                            true,
-                        )
-                    }
-                    signedIn
-                }
-                previous == null -> {
-                    resolveTuiCloudBackendConfig(
-                        home,
-                        preflightProtocol = preflightProtocol,
-                        preflight = preflight,
-                        login = login,
-                    )
-                }
-                else -> {
-                    val renewed = signInAfterTuiSignOut(previous.first, previous.second, preflightProtocol, preflight, login)
-                        ?: return@withStartupInterrupt null
-                    signingInAgain = false
-                    if (renewed.credentialSource == CloudCredentialSource.Unsaved) {
-                        printCliMessage("The existing local configuration was preserved. This TUI uses the new login without saving it.", true)
-                    }
-                    renewed
-                }
-            }
-            if (!loggingInitialized && SystemCoroutineFileSystem.exists(home)) {
-                initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
-                loggingInitialized = true
-            }
-            val source = config.credentialSource
-            val cacheLocation = resolveNativeClientCacheLocation(defaultHome = { home })
-            var signOutCacheOutcome: ClientCacheClearOutcome? = null
-            val result = retryTuiStartup { started ->
-                signOutCacheOutcome = null
-                val cacheSlot = WorkspaceCacheSlot()
-                val workspaceCache = createNativeWorkspaceCache(
-                    rawBackendUrl = config.backendUrl,
-                    location = cacheLocation,
-                    slot = cacheSlot,
-                )
-                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
-                    withFrontendApplication(
-                        httpFrontendServices(
-                            http,
-                            onlineWakeups = emptyFlow(),
-                            refreshProfileRole = true,
-                            cache = workspaceCache,
-                        ),
-                        backendUrl = config.backendUrl,
-                    ) { application ->
-                        started()
-                        releaseInterrupt()
-                        runTuiApplication(
-                            application,
-                            localSignInNotice = when (source) {
-                                is CloudCredentialSource.File -> "This TUI uses the saved login shared with the CLI."
-                                CloudCredentialSource.Environment ->
-                                    "This TUI uses $KodexBackendTokenEnvironmentVariable. Unset it and restart to stop using this login."
-                                CloudCredentialSource.Unsaved -> "This login was not saved. Close the TUI to stop using it."
-                            },
-                            signOut = if (source is CloudCredentialSource.File) {
-                                {
-                                    val cleared = when (ClientAgentConfigStore.clearSavedClientAuth(source.path, config.backendUrl, config.token)) {
-                                        ClientAuthClearResult.Cleared -> TuiSignOutResult.Cleared
-                                        ClientAuthClearResult.AlreadyAbsent -> TuiSignOutResult.AlreadyAbsent
-                                        ClientAuthClearResult.Replaced -> TuiSignOutResult.Replaced
-                                    }
-                                    if (workspaceCache != null) {
-                                        signOutCacheOutcome = revokeNativeWorkspaceCacheOnSignOut(cacheSlot)
-                                    }
-                                    cleared
-                                }
-                            } else null,
-                        )
-                    }
-                }
-            }
-            if (result == null || source !is CloudCredentialSource.File) return@withStartupInterrupt null
-            printCliMessage(
-                formatTuiSignOutMessage(result, signOutCacheOutcome),
-                true,
-            )
-            config.backendUrl to source.path
-        }
-        val signedOut = try {
-            launchTui()
-        } catch (interrupted: CliStartupInterrupted) {
-            if (!signingInAgain) throw interrupted
-            return 0
-        }
-        relogin = signedOut ?: return 0
-    }
-}
-
-private suspend fun signInAfterTuiSignOut(
-    url: String,
-    path: Path,
-    preflightProtocol: suspend (String) -> Unit,
-    preflight: suspend (String, String) -> Unit,
-    login: CliCloudLogin,
-): CloudBackendConfig? = try {
-    val backendUrl = login.promptForBackendUrl(defaultUrl = url)
-    signInTui(
-        url = backendUrl,
-        path = path,
-        preflightProtocol = preflightProtocol,
-        preflight = preflight,
-        login = login,
-        mode = TuiSignInMode.AfterSignOut,
-    )
-} catch (_: CliLoginCancelled) {
-    null
-}
-
-/** Retries only before the TUI takes ownership of the terminal, not after it has started. */
-internal suspend fun <T> retryTuiStartup(
-    output: (String) -> Unit = { printCliMessage(it, true) },
-    attempt: suspend (started: () -> Unit) -> T,
-): T {
-    var seconds = 1L
-    var started = false
-    while (true) {
-        try {
-            return attempt { started = true }
-        } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            val causes = generateSequence<Throwable>(failure) { it.cause?.takeUnless { cause -> cause === it } }
-            val business = causes.filterIsInstance<BusinessCallException>().firstOrNull()
-            when (business?.reportedError?.code) {
-                BusinessErrorCode.UPGRADE_REQUIRED ->
-                    throw IllegalStateException("Upgrade Kodex, then restart `kodex tui`.", failure)
-                BusinessErrorCode.UNAUTHENTICATED ->
-                    throw IllegalStateException("Authentication expired. Run `kodex config login`, then restart `kodex tui`.", failure)
-                else -> Unit
-            }
-            if (started) throw failure
-            val temporary = business?.isRetryableFrontendReadFailure()
-                ?: causes.any { it is TemporaryCloudPreflightFailure || it.isRetryableFrontendReadFailure() }
-            if (!temporary) throw failure
-            output("${failure.cliDiagnostic()}\nRetrying in ${seconds}s (Ctrl-C to cancel).")
-            delay(seconds * 1_000)
-            seconds = (seconds * 2).coerceAtMost(15)
         }
     }
 }

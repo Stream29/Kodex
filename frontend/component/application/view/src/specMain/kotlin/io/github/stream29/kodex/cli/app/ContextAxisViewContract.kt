@@ -358,7 +358,7 @@ public enum class ContextAxisWheelMode {
     Page,
 }
 
-/** Pure zoom/pan viewport over `[0, totalMass]` shared by Web and TUI renderers. */
+/** Pure zoom/pan viewport over `[0, totalMass]` for axis renderers. */
 public data class ContextAxisViewportState(
     public val totalMass: Long,
     public val zoom: Double,
@@ -410,7 +410,7 @@ public enum class ContextAxisKeyCommand {
     PageDown,
 }
 
-/** Proportional palette share inside a dense cluster for Web pixel blending or TUI hatch choice. */
+/** Proportional palette share inside a dense cluster for Web pixel blending. */
 public data class ContextAxisClusterColorShare(
     public val paletteKey: ContextAxisPaletteKey,
     public val measuredTokens: Long,
@@ -527,7 +527,7 @@ public sealed interface ContextAxisSideLabelKind {
 
 /**
  * Side callout hit rectangle paired with its color-band [anchorY] for leader-line drawing and
- * separated right-aligned token/share columns for hierarchical Web and TUI rendering (§6).
+ * separated right-aligned token/share columns for hierarchical Web rendering (§6).
  */
 public data class ContextAxisSideLabelView(
     public val kind: ContextAxisSideLabelKind,
@@ -607,7 +607,7 @@ public expect fun hitTestContextAxisProjection(
     localY: Double,
 ): ContextAxisTrackHit?
 
-/** Computes non-overlapping side-label hit rectangles (`24dp` Web / `1` row TUI) with leader-line anchors without copying dense clusters. */
+/** Computes non-overlapping side-label hit rectangles (`24dp` Web) with leader-line anchors without copying dense clusters. */
 public expect fun ContextAxisViewSnapshot.layoutAxisSideLabels(
     viewport: ContextAxisViewportState,
     bandProjection: ContextAxisBandProjection,
@@ -674,17 +674,6 @@ public expect fun applyContextAxisViewportWebWheel(
     localYPx: Double,
     layoutHeightPx: Double,
     density: Double,
-    ctrlPressed: Boolean,
-    hasOtherModifiers: Boolean,
-    isDragging: Boolean,
-): ContextAxisViewportStep
-
-/** TUI wheel normalization (`min(3, H)/H` pan + `1.25x` pure Ctrl zoom at `(localRow + 0.5) / H`). */
-public expect fun applyContextAxisViewportTuiWheel(
-    viewport: ContextAxisViewportState,
-    wheelUp: Boolean,
-    localRow: Int,
-    axisHeightRows: Int,
     ctrlPressed: Boolean,
     hasOtherModifiers: Boolean,
     isDragging: Boolean,

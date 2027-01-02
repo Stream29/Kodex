@@ -260,7 +260,6 @@ kotlin {
             implementation(project(":auth-contract"))
             implementation(project(":frontend-rpc"))
             implementation(project(":rpc-protocol"))
-            implementation(project(":app-tui-host"))
             implementation(project(":cli-contract"))
             implementation(project(":cli-usage"))
             implementation(project(":environment-protocol"))

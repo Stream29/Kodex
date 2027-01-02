@@ -23,11 +23,6 @@ public object ContextInspectionUiSpec {
     public const val WebPopupMinHeightDp: Int = 120
     public const val WebSideLabelRowHeightDp: Double = 24.0
 
-    public const val TuiPopupGapCols: Int = 1
-    public const val TuiPopupMinWidthCols: Int = 24
-    public const val TuiPopupMinHeightRows: Int = 4
-    public const val TuiSideLabelRowHeightRows: Double = 1.0
-
     public const val PanelTitle: String = "Context Inspection"
     public const val MeterUnitLabel: String = "Estimated tokens"
     public const val RetryLabel: String = "Retry"
@@ -38,9 +33,6 @@ public object ContextInspectionUiSpec {
     public const val PartialHistoryLabel: String = "Partial history"
     public const val CurrentWorkspaceLabel: String = "Current workspace"
     public const val AcpCandidateNoticeLabel: String = "ACP candidate only"
-
-    /** Ordered TUI right-rail tab captions from widest to narrowest. */
-    public val TuiRailTabLabels: List<String> = listOf("[Context]", "[Ctx]", "[I]", "I")
 }
 
 /**
@@ -198,7 +190,7 @@ public data class ContextAxisHoverTargetState(
 }
 
 /**
- * Pure cross-axis hover bridge state shared by Web and TUI.
+ * Pure cross-axis hover bridge state for Context Inspection renderers.
  *
  * When the pointer leaves a side label moving left across the color track toward the left-anchored
  * popup, [active] stays mounted for 180ms while [deferredCandidate] records only the most recent
@@ -351,7 +343,7 @@ public interface ContextInspectionHoverInteraction {
         get() = null
 }
 
-/** Complete read-only panel view state consumed identically by Web and TUI renderers (§4, §6). */
+/** Complete read-only panel view state consumed by Context Inspection renderers (§4, §6). */
 public data class ContextInspectionPanelViewState(
     public val legend: ContextInspectionLegendState,
     public val status: ContextInspectionStatusPresentation?,
@@ -364,7 +356,7 @@ public data class ContextInspectionPanelViewState(
 )
 
 /**
- * Pure UI callbacks exposed to Web and TUI panel renderers (§2, §3, §4).
+ * Pure UI callbacks exposed to Context Inspection panel renderers (§2, §3, §4).
  *
  * Removes obsolete manual buttons (`Inspect latest`, `Read/Refresh current sources`, toolbar zoom/Fit)
  * while preserving focused-axis keyboard zoom/Fit, drag/pinch pause reporting, and local retries.
@@ -395,7 +387,7 @@ public class ContextInspectionHoverPopupActions(
 )
 
 /**
- * Shared renderer interface implemented separately by `app/web/renderer` and `app/tui/renderer`
+ * Shared renderer interface implemented by `app/web/renderer`
  * against the exact same [ContextInspectionPanelViewState] and [ContextInspectionHoverPopupState].
  */
 public interface ContextInspectionRenderer {
@@ -403,7 +395,7 @@ public interface ContextInspectionRenderer {
 
     /**
      * Checks whether the renderer currently has sufficient left-of-axis space for [interaction]
-     * (`240dp x 120dp` with `4dp` gap on Web, `24 cols x 4 rows` with `1 col` gap on TUI).
+     * (`240dp x 120dp` with `4dp` gap on Web).
      * Shared hover orchestration skips body reads whenever this returns `false`.
      */
     public fun hasSufficientHoverSpace(interaction: ContextInspectionHoverInteraction): Boolean =

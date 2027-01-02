@@ -118,9 +118,6 @@ public actual fun SettingsContent(
     }
     val hooks = hookKind?.let { governance.hooks(it).mountedState(identity) }
     val hookTargets = if (hooks?.data != null) rememberHookTargets(governance, caller) else null
-    val signOut = if (profile) LocalClientSignOutAction.current else null
-    val signOutState = signOut?.state?.collectAsState()?.value
-    var confirmingSignOut by remember(viewModel, caller, signOut) { mutableStateOf(false) }
     val pendingTransferState = remember(viewModel, caller) { mutableStateOf<ScopeTransferSlot?>(null) }
     val transferScope = rememberCoroutineScope()
     val transferKey = detail?.transferKey
@@ -224,16 +221,6 @@ public actual fun SettingsContent(
                             pending = session.pending, canRequest = session.canRequest, request = session.request,
                         )
                     }
-                    if (signOut != null) {
-                        val pending = signOutState?.pending == true
-                        fields.SessionSection(
-                            title = "TUI session", label = null, notice = signOut.notice, failure = signOutState?.error,
-                            pending = pending, canRequest = !pending && !confirmingSignOut,
-                            request = signOut.confirm?.let {
-                                { if (signOut.state?.value?.pending != true) confirmingSignOut = true }
-                            },
-                        )
-                    }
                     if (presentation != null && accessState != null) DeviceTokens(access, renderer.access.fields, presentation, accessState, null)
                     LocalDocumentPreviewPreference.current?.let { preference ->
                         fields.Section("Local preferences") { preference(fields) }
@@ -304,32 +291,6 @@ public actual fun SettingsContent(
     if (profileState != null) governance.profile.ProfileDialog(renderer, profileState)
     if (membersState != null && editable) governance.members.MemberDialog(membersState, renderer, access.backendUrl)
     if (hooks != null) HookDialog(renderer, governance, hookTargets, hookKind, hooks)
-    if (confirmingSignOut && signOut != null) {
-        val pending = signOutState?.pending == true
-        val dismiss = { if (signOut.state?.value?.pending != true) confirmingSignOut = false }
-        renderer.Modal(
-            SettingsModalFrame.Access, "Sign out of this device?", dismiss,
-            footer = {
-                UiActions {
-                    UiAction("Cancel", onClick = dismiss, enabled = !pending, autoFocus = true)
-                    UiAction(
-                        if (pending) "Signing out…" else "Sign out",
-                        onClick = {
-                            if (confirmingSignOut && signOut.state?.value?.pending != true) signOut.confirm?.invoke()
-                        },
-                        enabled = !pending, role = UiActionRole.Destructive,
-                    )
-                }
-            },
-        ) {
-            UiText(
-                "This ends the current TUI workspace and clears its saved local login. " +
-                    "The CLI also needs to sign in again when using this configuration. " +
-                    "The daemon, running tasks, other clients, and server access are not affected.",
-            )
-            signOutState?.error?.let { UiText(it, UiTextRole.Error) }
-        }
-    }
     if (providerTab) {
         ProvidersSettingsDialogHost(
             viewModel = global.providersSettings, renderer = renderer.fields.providers, loginAvailable = loginAvailable,

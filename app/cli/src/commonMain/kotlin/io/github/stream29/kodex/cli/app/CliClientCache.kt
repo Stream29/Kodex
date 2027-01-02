@@ -6,15 +6,10 @@ import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheClearOutcome
 import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheDatabaseFileName
 import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheLocation
 import io.github.stream29.kodex.frontend.rpc.cache.ClientCacheOpenConfig
-import io.github.stream29.kodex.frontend.rpc.cache.FrontendWorkspaceCache
-import io.github.stream29.kodex.frontend.rpc.cache.WorkspaceCacheSlot
 import io.github.stream29.kodex.frontend.rpc.cache.openClientCacheStore
 import io.github.stream29.kodex.frontend.rpc.cache.useAsync
-import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
@@ -91,60 +86,6 @@ internal fun resolveNativeClientCacheLocation(
 }
 
 /**
- * Builds an owned [FrontendWorkspaceCache] for an authenticated native TUI workspace.
- *
- * Returns `null` (clean bypass) when [location] is unavailable or [rawBackendUrl] cannot be
- * canonically normalized without credentials.
- */
-internal fun createNativeWorkspaceCache(
-    rawBackendUrl: String,
-    location: ClientCacheLocation.NativePersistent?,
-    slot: WorkspaceCacheSlot,
-    onAuthExpiredClear: ((ClientCacheAccountScope, ClientCacheClearOutcome) -> Unit)? = { _, outcome ->
-        if (!outcome.confirmedPersistent) {
-            NativeClientCacheLogger.warn { "Native client cache clear after auth expiry was not confirmed persistent." }
-        }
-    },
-    onRoleChangedClear: ((ClientCacheAccountScope, TenantRole, ClientCacheClearOutcome) -> Unit)? = { _, _, outcome ->
-        if (!outcome.confirmedPersistent) {
-            NativeClientCacheLogger.warn { "Native client cache clear after role change was not confirmed persistent." }
-        }
-    },
-): FrontendWorkspaceCache? {
-    if (location == null) return null
-    return try {
-        FrontendWorkspaceCache.owned(
-            rawBackendUrl = rawBackendUrl,
-            location = location,
-            slot = slot,
-            onAuthExpiredClear = onAuthExpiredClear,
-            onRoleChangedClear = onRoleChangedClear,
-        )
-    } catch (_: IllegalArgumentException) {
-        null
-    }
-}
-
-/**
- * Revokes and clears only the verified account bound to [slot] during TUI sign-out.
- *
- * Never calls `clearAll`, never deletes database/WAL/SHM files directly, and never fails sign-out
- * when SQLite is unavailable or corrupted under `Strict` recovery.
- */
-internal suspend fun revokeNativeWorkspaceCacheOnSignOut(
-    slot: WorkspaceCacheSlot,
-): ClientCacheClearOutcome = withContext(NonCancellable) {
-    try {
-        slot.revokeForSignOutOrExpiry()
-    } catch (failure: Exception) {
-        NativeClientCacheLogger.warn(failure) { "Failed to clear native client cache during TUI sign-out." }
-        ClientCacheClearOutcome.Unconfirmed(
-            failure.message ?: "Failed to clear native client cache during TUI sign-out.",
-        )
-    }
-}
-
-/**
  * Clears one verified account partition in the native SQLite cache store (`Strict` recovery).
  *
  * When [accountScope] is `null` (such as an offline `kodex config logout` where `auth.yml` does
@@ -177,21 +118,4 @@ internal suspend fun clearVerifiedNativeClientCacheAccount(
             failure.message ?: "Failed to clear native client cache account.",
         )
     }
-}
-
-internal fun formatTuiSignOutMessage(
-    result: TuiSignOutResult,
-    cacheClearOutcome: ClientCacheClearOutcome?,
-): String {
-    val base = when (result) {
-        TuiSignOutResult.Cleared -> "Signed out. The saved local login was cleared."
-        TuiSignOutResult.AlreadyAbsent -> "Signed out. The saved local login was already cleared."
-        TuiSignOutResult.Replaced -> "Signed out of this workspace. The replacement local login was preserved."
-    }
-    val cacheNote = when {
-        cacheClearOutcome == null -> null
-        cacheClearOutcome.confirmedPersistent -> "Local history cache for this account was cleared."
-        else -> UnconfirmedCacheClearNotice
-    }
-    return if (cacheNote == null) base else "$base $cacheNote"
 }

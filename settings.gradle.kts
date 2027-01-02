@@ -115,7 +115,6 @@ dependencyResolutionManagement {
                 }
             }
             filter {
-                includeGroup("com.jakewharton.mosaic")
                 includeGroup("io.modelcontextprotocol")
                 if (composeUiStagingRepoDir == null) {
                     includeVersionByRegex(
