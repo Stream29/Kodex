@@ -16,6 +16,11 @@ import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
+import io.github.stream29.kodex.utils.browser.abortBrowserController
+import io.github.stream29.kodex.utils.browser.browserAbortSignal
+import io.github.stream29.kodex.utils.browser.browserUint8ArrayLength
+import io.github.stream29.kodex.utils.browser.copyBrowserBytes as copyBrowserBytesPrimitive
+import io.github.stream29.kodex.utils.browser.createBrowserAbortController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
@@ -24,7 +29,141 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import org.w3c.dom.Location
+import org.w3c.dom.url.URL
+import org.w3c.fetch.ERROR
+import org.w3c.fetch.Headers
+import org.w3c.fetch.NO_STORE
+import org.w3c.fetch.RequestCache
+import org.w3c.fetch.RequestCredentials
+import org.w3c.fetch.RequestMode
+import org.w3c.fetch.RequestRedirect
+import org.w3c.fetch.Response
+import org.w3c.fetch.SAME_ORIGIN
+import kotlin.js.JsAny
+import kotlin.js.JsBoolean
+import kotlin.js.JsName
+import kotlin.js.JsString
 import kotlin.js.Promise
+import kotlin.js.toBoolean
+import kotlin.js.toJsString
+import kotlin.js.unsafeCast
+
+@JsName("globalThis")
+internal external object RpcBrowserGlobalThis : JsAny {
+    val location: Location?
+    val kodexBrowserAuth: RpcBrowserAuthJs?
+    fun fetch(input: String, init: JsAny?): Promise<Response>
+    fun setTimeout(handler: () -> JsAny?, timeout: Int): Int
+    fun clearTimeout(handle: Int)
+}
+
+internal external interface RpcBrowserAuthJs : JsAny {
+    val baseUrl: JsAny?
+}
+
+@JsName("Object")
+internal external class RpcPlainObject : JsAny
+
+@JsName("Reflect")
+internal external object RpcReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+internal external class RpcJsFunction : JsAny
+
+internal external interface RpcFetchInitJs : JsAny {
+    var method: String
+    var headers: JsAny
+    var body: JsAny
+    var mode: RequestMode
+    var credentials: RequestCredentials
+    var redirect: RequestRedirect
+    var cache: RequestCache
+    var signal: JsAny
+}
+
+private external interface RpcReadableStreamJs : JsAny { fun getReader(): RpcStreamReaderJs }
+private external interface RpcStreamReaderJs : JsAny {
+    fun read(): Promise<RpcStreamReadResultJs>
+    fun cancel(): Promise<JsAny?>
+    fun releaseLock()
+}
+private external interface RpcStreamReadResultJs : JsAny { val done: JsBoolean?; val value: JsAny? }
+
+internal fun sameOriginNoStoreFetchInit(
+    method: String,
+    headers: Headers,
+    body: String?,
+    signal: JsAny,
+): RpcFetchInitJs = RpcPlainObject().unsafeCast<RpcFetchInitJs>().apply {
+    this.method = method
+    this.headers = headers
+    if (body != null) this.body = body.toJsString()
+    this.mode = RequestMode.SAME_ORIGIN
+    this.credentials = RequestCredentials.SAME_ORIGIN
+    this.redirect = RequestRedirect.ERROR
+    this.cache = RequestCache.NO_STORE
+    this.signal = signal
+}
+
+internal data class ValidatedBrowserBackendBase(
+    val rawBase: String,
+    val origin: String,
+    val basePrefix: String,
+)
+
+internal fun requireValidatedBrowserBackendBase(): ValidatedBrowserBackendBase {
+    val location = RpcBrowserGlobalThis.location
+    val currentOrigin = location?.let { (RpcReflect.get(it, "origin") as? JsString)?.toString() }
+    if (currentOrigin.isNullOrEmpty() || currentOrigin == "null") {
+        throw IllegalStateException("Browser location origin is unavailable.")
+    }
+    val rawBase = (RpcBrowserGlobalThis.kodexBrowserAuth?.baseUrl as? JsString)?.toString()
+    if (rawBase.isNullOrEmpty() || rawBase != rawBase.trim() ||
+        rawBase.any { it.isISOControl() || it.isWhitespace() }
+    ) {
+        throw IllegalStateException(
+            "Browser deployment base URL (kodexBrowserAuth.baseUrl) is missing or invalid.",
+        )
+    }
+    if (rawBase.endsWith("/") || '?' in rawBase || '#' in rawBase || '\\' in rawBase) {
+        throw IllegalStateException(
+            "Browser deployment base URL must not contain a trailing slash, query, fragment, or backslash.",
+        )
+    }
+    val parsedBase = try {
+        URL(rawBase)
+    } catch (failure: Throwable) {
+        throw IllegalStateException(
+            "Browser deployment base URL is malformed: ${failure.message ?: failure}",
+            failure,
+        )
+    }
+    if ((parsedBase.protocol != "http:" && parsedBase.protocol != "https:") ||
+        parsedBase.username.isNotEmpty() || parsedBase.password.isNotEmpty() ||
+        parsedBase.search.isNotEmpty() || parsedBase.hash.isNotEmpty()
+    ) {
+        throw IllegalStateException(
+            "Browser deployment base URL must be a clean http(s) URL without credentials, query, or fragment.",
+        )
+    }
+    if (parsedBase.origin != currentOrigin) {
+        throw IllegalStateException(
+            "Browser deployment base URL is not same-origin with current location.",
+        )
+    }
+    val basePrefix = if (parsedBase.pathname == "/") "" else parsedBase.pathname
+    if (basePrefix.endsWith("/")) {
+        throw IllegalStateException("Browser deployment base path must not end with a slash.")
+    }
+    return ValidatedBrowserBackendBase(
+        rawBase = rawBase,
+        origin = currentOrigin,
+        basePrefix = basePrefix,
+    )
+}
 
 public actual suspend fun <R> withCloudBrowserBusinessClient(
     protocolVersion: String,
@@ -39,11 +178,25 @@ public actual fun resolveBrowserBackendUrl(target: String): String {
     ) {
         throw IllegalStateException("Invalid browser backend target path: $target")
     }
-    val outcome = resolveBrowserBackendUrlJs(target)
-    if (outcome.startsWith("OK:")) return outcome.removePrefix("OK:")
-    throw IllegalStateException(
-        outcome.removePrefix("ERR:").ifEmpty { "Could not resolve browser backend URL." },
-    )
+    val base = requireValidatedBrowserBackendBase()
+    val resolved = try {
+        URL(base.origin + base.basePrefix + target)
+    } catch (failure: Throwable) {
+        throw IllegalStateException(
+            "Could not construct browser backend URL: ${failure.message ?: failure}",
+            failure,
+        )
+    }
+    if (resolved.origin != base.origin ||
+        resolved.username.isNotEmpty() || resolved.password.isNotEmpty() ||
+        resolved.hash.isNotEmpty()
+    ) {
+        throw IllegalStateException("Resolved browser backend URL failed same-origin or syntax validation.")
+    }
+    if (!resolved.pathname.startsWith("${base.basePrefix}/")) {
+        throw IllegalStateException("Resolved browser backend URL escapes the deployment base path.")
+    }
+    return resolved.href
 }
 
 public actual fun cloudBrowserAuthClient(protocolVersion: String): AuthBusiness =
@@ -59,48 +212,46 @@ public actual fun copyBrowserBytes(
     destinationOffset: Int,
     count: Int,
 ): Unit {
-    val sourceSize = requireChunkSize(source)
-    require(count >= 0) { "Copy count must be non-negative: $count" }
-    require(sourceOffset in 0..(sourceSize - count)) {
-        "Source slice (offset=$sourceOffset, count=$count) exceeds Uint8Array length $sourceSize."
-    }
-    require(destinationOffset in 0..(destination.size - count)) {
-        "Destination slice (offset=$destinationOffset, count=$count) exceeds ByteArray size ${destination.size}."
-    }
-    var position = 0
-    while (position < count) {
-        val sliceLength = minOf(4, count - position)
-        val word = readBrowserByteWord(source, sourceOffset + position, sliceLength)
-        for (j in 0 until sliceLength) {
-            destination[destinationOffset + position + j] = (word ushr (j * 8)).toByte()
-        }
-        position += sliceLength
-    }
+    copyBrowserBytesPrimitive(source, sourceOffset, destination, destinationOffset, count)
 }
 
 private fun requireChunkSize(chunk: JsAny): Int {
-    val size = chunkSize(chunk)
+    val size = browserUint8ArrayLength(chunk)
     require(size >= 0) { "Browser byte source must be a Uint8Array with byteLength <= Int.MAX_VALUE." }
     return size
 }
 
+private fun openRpcStreamReader(body: JsAny?): RpcStreamReaderJs? {
+    if (body == null || RpcReflect.get(body, "getReader") !is RpcJsFunction) return null
+    return body.unsafeCast<RpcReadableStreamJs>().getReader()
+}
+
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
-        val controller = newAbortController()
-        val abortOnExit = owner.coroutineContext.job.invokeOnCompletion { abort(controller) }
+        val controller = createBrowserAbortController()
+        val abortOnExit = owner.coroutineContext.job.invokeOnCompletion { abortBrowserController(controller) }
         try {
             // Browser supplies the exact Origin and Fetch Metadata. No script-supplied Origin,
             // credentials, CORS fallback, or redirects (including same-origin method-changing ones).
             val url = resolveBrowserBackendUrl(request.target)
-            val response = fetchBusiness(
-                url, request.method.name, request.body, request.accept, BusinessJsonContentType,
-                BusinessProtocolHeader, request.protocol, request.requestId,
-                BusinessCommandNonceHeader, request.commandNonce, SubjectHeader, request.expectedSubject, controller,
-            ).await()
+            val headers = Headers()
+            headers.set("Accept", request.accept)
+            headers.set(BusinessProtocolHeader, request.protocol)
+            headers.set("X-Request-ID", request.requestId)
+            if (request.body != null) headers.set("Content-Type", BusinessJsonContentType)
+            request.commandNonce?.let { headers.set(BusinessCommandNonceHeader, it) }
+            request.expectedSubject?.let { headers.set(SubjectHeader, it) }
+            val init = sameOriginNoStoreFetchInit(
+                method = request.method.name,
+                headers = headers,
+                body = request.body,
+                signal = browserAbortSignal(controller),
+            )
+            val response = RpcBrowserGlobalThis.fetch(url, init).await()
             return BrowserBusinessReply(response, controller, abortOnExit)
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             abortOnExit.dispose()
-            abort(controller)
+            abortBrowserController(controller)
             currentCoroutineContext().ensureActive()
             if (failure is CancellationException) throw failure
             throw BusinessTransportUnavailable("Fetch ${request.method} ${request.target} failed", failure)
@@ -109,20 +260,20 @@ private object BrowserBusinessTransport : BusinessHttpTransport {
 }
 
 private class BrowserBusinessReply(
-    response: JsAny,
+    response: Response,
     private val controller: JsAny,
     private val abortOnExit: DisposableHandle,
 ) : BusinessHttpReply {
-    override val status = responseStatus(response)
-    override val contentType = responseHeader(response, "Content-Type")
-    override val requestId = responseHeader(response, "X-Request-ID")
-    private val reader = responseReader(response)
+    override val status: Int = response.status.toInt() and 0xFFFF
+    override val contentType: String? = response.headers.get("Content-Type")
+    override val requestId: String? = response.headers.get("X-Request-ID")
+    private val reader: RpcStreamReaderJs? = openRpcStreamReader(response.body)
     private var chunk: JsAny? = null
     private var cursor = 0
 
     override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int = try {
         readChunk(destination, offset, length)
-    } catch (failure: Exception) {
+    } catch (failure: Throwable) {
         currentCoroutineContext().ensureActive()
         if (failure is CancellationException) throw failure
         throw BusinessTransportUnavailable("Stream read failed (HTTP $status)", failure)
@@ -140,112 +291,21 @@ private class BrowserBusinessReply(
                 if (cursor == size) chunk = null
                 if (count > 0) return count
             }
-            chunk = nextChunk(source).await() ?: return -1
+            val step = source.read().await()
+            if (step.done?.toBoolean() == true) return -1
+            val next = step.value ?: continue
+            chunk = next
             cursor = 0
         }
     }
 
     override fun close() {
         abortOnExit.dispose()
-        abort(controller)
+        abortBrowserController(controller)
+        reader?.let { activeReader ->
+            runCatching { activeReader.cancel().then(onFulfilled = { null }, onRejected = { null }) }
+            runCatching { activeReader.releaseLock() }
+        }
         chunk = null
     }
 }
-
-@JsFun("() => new AbortController()")
-private external fun newAbortController(): JsAny
-
-@JsFun("(controller) => controller.abort()")
-private external fun abort(controller: JsAny)
-
-@JsFun("""(target) => {
-    try {
-        const currentOrigin = globalThis.location?.origin;
-        if (typeof currentOrigin !== 'string' || currentOrigin.length === 0 || currentOrigin === 'null') {
-            return 'ERR:Browser location origin is unavailable.';
-        }
-        const rawBase = globalThis.kodexBrowserAuth?.baseUrl;
-        if (typeof rawBase !== 'string' || rawBase.length === 0 || rawBase !== rawBase.trim() || /[\x00-\x1f\x7f\s]/.test(rawBase)) {
-            return 'ERR:Browser deployment base URL (kodexBrowserAuth.baseUrl) is missing or invalid.';
-        }
-        if (rawBase.endsWith('/') || rawBase.includes('?') || rawBase.includes('#') || rawBase.includes('\\')) {
-            return 'ERR:Browser deployment base URL must not contain a trailing slash, query, fragment, or backslash.';
-        }
-        let parsedBase;
-        try {
-            parsedBase = new URL(rawBase);
-        } catch (e) {
-            return 'ERR:Browser deployment base URL is malformed: ' + (e?.message ?? String(e));
-        }
-        if ((parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') ||
-            parsedBase.username !== '' || parsedBase.password !== '' ||
-            parsedBase.search !== '' || parsedBase.hash !== '') {
-            return 'ERR:Browser deployment base URL must be a clean http(s) URL without credentials, query, or fragment.';
-        }
-        if (parsedBase.origin !== currentOrigin) {
-            return 'ERR:Browser deployment base URL is not same-origin with current location.';
-        }
-        const basePrefix = parsedBase.pathname === '/' ? '' : parsedBase.pathname;
-        if (basePrefix.endsWith('/')) {
-            return 'ERR:Browser deployment base path must not end with a slash.';
-        }
-        let resolved;
-        try {
-            resolved = new URL(parsedBase.origin + basePrefix + target);
-        } catch (e) {
-            return 'ERR:Could not construct browser backend URL: ' + (e?.message ?? String(e));
-        }
-        if (resolved.origin !== currentOrigin ||
-            resolved.username !== '' || resolved.password !== '' ||
-            resolved.hash !== '') {
-            return 'ERR:Resolved browser backend URL failed same-origin or syntax validation.';
-        }
-        if (!resolved.pathname.startsWith(basePrefix + '/')) {
-            return 'ERR:Resolved browser backend URL escapes the deployment base path.';
-        }
-        return 'OK:' + resolved.href;
-    } catch (e) {
-        return 'ERR:' + (e?.message ?? String(e));
-    }
-}""")
-private external fun resolveBrowserBackendUrlJs(target: String): String
-
-@JsFun("""(url, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, subjectHeader, subject, controller) => {
-    const headers = { Accept: accept, [protocolHeader]: protocol, 'X-Request-ID': id };
-    if (body !== null) headers['Content-Type'] = json;
-    if (nonce !== null) headers[nonceHeader] = nonce;
-    if (subject !== null) headers[subjectHeader] = subject;
-    return fetch(url, {
-        method, headers, body, mode: 'same-origin', credentials: 'same-origin',
-        redirect: 'error', cache: 'no-store', signal: controller.signal
-    });
-}""")
-private external fun fetchBusiness(
-    url: String, method: String, body: String?, accept: String, json: String,
-    protocolHeader: String, protocol: String, requestId: String, nonceHeader: String, nonce: String?,
-    subjectHeader: String, subject: String?, controller: JsAny,
-): Promise<JsAny>
-
-@JsFun("(response) => response.status")
-private external fun responseStatus(response: JsAny): Int
-
-@JsFun("(response, name) => response.headers.get(name)")
-private external fun responseHeader(response: JsAny, name: String): String?
-
-@JsFun("(response) => response.body?.getReader() ?? null")
-private external fun responseReader(response: JsAny): JsAny?
-
-@JsFun("(reader) => reader.read().then(result => result.done ? null : result.value)")
-private external fun nextChunk(reader: JsAny): Promise<JsAny?>
-
-@JsFun("(chunk) => chunk instanceof Uint8Array && chunk.byteLength <= 0x7fffffff ? chunk.byteLength : -1")
-private external fun chunkSize(chunk: JsAny): Int
-
-@JsFun("""(source, offset, count) => {
-    let word = 0;
-    for (let j = 0; j < count; j++) {
-        word |= source[offset + j] << (j * 8);
-    }
-    return word;
-}""")
-private external fun readBrowserByteWord(source: JsAny, offset: Int, count: Int): Int

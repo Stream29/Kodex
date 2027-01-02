@@ -10,5 +10,9 @@ kotlin {
             api(project(":rpc-protocol"))
             api(project(":rpc-client"))
         }
+        wasmJsMain.dependencies {
+            implementation(project(":utils-browser"))
+            implementation(libs.kotlinx.browser)
+        }
     }
 }

@@ -4,30 +4,50 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.decodeToImageBitmap
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserGlobal
+import io.github.stream29.kodex.app.web.renderer.ui.JsErrorMeta
+import io.github.stream29.kodex.app.web.renderer.ui.MessagePortErrorExt
+import io.github.stream29.kodex.app.web.renderer.ui.jsObj
+import io.github.stream29.kodex.app.web.renderer.ui.randomBase64Nonce24
+import io.github.stream29.kodex.rpc.browser.copyBrowserBytes
+import kotlinx.browser.document
+import kotlinx.browser.window
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.khronos.webgl.ArrayBuffer
+import org.khronos.webgl.DataView
+import org.khronos.webgl.Uint8Array
+import org.w3c.dom.HTMLIFrameElement
+import org.w3c.dom.MessageChannel
+import org.w3c.dom.MessageEvent
+import org.w3c.dom.MessagePort
+import org.w3c.dom.events.Event
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.js.JsAny
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.js.JsArray
+import kotlin.js.JsBoolean
+import kotlin.js.JsNumber
+import kotlin.js.JsString
+import kotlin.js.set
+import kotlin.js.toBoolean
+import kotlin.js.toDouble
+import kotlin.js.unsafeCast
+import kotlin.math.min
 
 internal class MermaidRenderException(val code: String) : Exception(code)
 internal data class MermaidPng(val bitmap: ImageBitmap, val width: Float, val height: Float, val simplified: Boolean)
 internal data class MermaidSvg(val svg: String, val width: Float, val height: Float, val simplified: Boolean)
 
-internal object MermaidSandbox : MermaidSandboxController(MermaidRenderDocument)
+internal object MermaidSandbox : MermaidSandboxController(::buildMermaidRenderSrcdoc)
 
-internal open class MermaidSandboxController(private val template: String) {
-    private var bridge: JsAny? = null
+internal open class MermaidSandboxController(private val buildSrcdoc: (String) -> String) {
+    private var bridge: MermaidRenderBridge? = null
 
     suspend fun renderPng(source: String, dark: Boolean, dpr: Float): MermaidPng {
         val result = submit(source, dark, dpr, "png")
-        val bytes = checkNotNull(result.bytes)
-        val png = ByteArray(result.length)
-        var offset = 0
-        while (offset < png.size) {
-            val word = pngWord(bytes, offset)
-            repeat(minOf(4, png.size - offset)) { index -> png[offset + index] = (word ushr (8 * index)).toByte() }
-            offset += 4
-        }
+        val buffer = checkNotNull(result.pngBuffer)
+        val png = ByteArray(buffer.byteLength)
+        copyBrowserBytes(Uint8Array(buffer), 0, png, 0, png.size)
         val bitmap = try {
             png.decodeToImageBitmap()
         } catch (_: Exception) {
@@ -41,185 +61,364 @@ internal open class MermaidSandboxController(private val template: String) {
         return MermaidSvg(checkNotNull(result.svg), result.width.toFloat(), result.height.toFloat(), result.simplified)
     }
 
-    private suspend fun submit(source: String, dark: Boolean, dpr: Float, output: String): MermaidResultJs =
+    private suspend fun submit(source: String, dark: Boolean, dpr: Float, output: String): MermaidBridgeResult =
         suspendCancellableCoroutine { continuation ->
-            val controller = bridge ?: createMermaidBridge(template).also { bridge = it }
-            val id = enqueueMermaid(controller, source, dark, dpr.toDouble(), output) { result ->
+            val controller = bridge ?: MermaidRenderBridge(buildSrcdoc).also { bridge = it }
+            val id = controller.enqueue(source, dark, dpr.toDouble(), output) { result ->
                 if (continuation.isActive) {
                     val error = result.code
                     if (error == null) continuation.resume(result)
                     else continuation.resumeWithException(MermaidRenderException(error))
                 }
             }
-            continuation.invokeOnCancellation { cancelMermaid(controller, id) }
+            continuation.invokeOnCancellation { controller.cancel(id) }
         }
 
     fun close() {
         val controller = bridge ?: return
         bridge = null
-        closeMermaid(controller)
+        controller.close()
     }
 }
 
-private external interface MermaidResultJs : JsAny {
-    val code: String?
-    val width: Double
-    val height: Double
-    val bytes: JsAny?
-    val length: Int
-    val svg: String?
-    val simplified: Boolean
+private data class MermaidBridgeResult(
+    val code: String?,
+    val width: Double = 0.0,
+    val height: Double = 0.0,
+    val pngBuffer: ArrayBuffer? = null,
+    val svg: String? = null,
+    val simplified: Boolean = false,
+)
+
+private class MermaidQueuedTask(
+    val requestId: Double,
+    val source: String,
+    val dark: Boolean,
+    val dprBucket: Double,
+    val output: String,
+    var callback: ((MermaidBridgeResult) -> Unit)?,
+)
+
+private external interface SandboxAttachMsg : JsAny {
+    var type: String
+    var sandboxGen: Double
 }
 
-@JsFun("(v, i) => i + 4 <= v.byteLength ? v.getUint32(i, true) | 0 : new Uint8Array(v.buffer, i).reduce((n,b,j) => n | (b << (j*8)), 0)")
-private external fun pngWord(view: JsAny, offset: Int): Int
+private external interface SandboxEngineMsg : JsAny {
+    var type: String
+    var sandboxGen: Double
+    var bytes: ArrayBuffer
+}
 
-@JsFun("(c, source, dark, dpr, output, cb) => c.enqueue(source, dark, dpr, output, cb)")
-private external fun enqueueMermaid(
-    controller: JsAny,
-    source: String,
-    dark: Boolean,
-    dpr: Double,
-    output: String,
-    callback: (MermaidResultJs) -> Unit,
-): Double
+private external interface SandboxRenderMsg : JsAny {
+    var type: String
+    var sandboxGen: Double
+    var requestId: Double
+    var source: String
+    var dark: Boolean
+    var dprBucket: Double
+    var output: String
+}
 
-@JsFun("(c, id) => c.cancel(id)")
-private external fun cancelMermaid(controller: JsAny, id: Double)
+private external interface SandboxReplyJs : JsAny {
+    val type: JsAny?
+    val sandboxGen: JsAny?
+    val requestId: JsAny?
+    val output: JsAny?
+    val resetConfirmed: JsAny?
+    val code: JsAny?
+    val width: JsAny?
+    val height: JsAny?
+    val svg: JsAny?
+    val bytes: JsAny?
+    val simplified: JsAny?
+}
 
-@JsFun("(c) => c.close()")
-private external fun closeMermaid(controller: JsAny)
+private val AllowedSandboxErrorCodes: Set<String> =
+    setOf("SYNTAX", "INPUT_LIMIT", "RASTER_LIMIT", "RASTER", "INVALID_OUTPUT")
+
+private const val PngMagic0: Int = 0x89504e47.toInt()
+private const val PngMagic1: Int = 0x0d0a1a0a
+private const val PngIhdrLength: Int = 13
+private const val PngIhdrTag: Int = 0x49484452
 
 // The queue is owned by the page. A cancelled active layout still owns the frame until its reply or destruction.
-@JsFun("""(template) => {
-    const queue = [];
-    let frame, port, active, timer, generation = 0, sequence = 0, ready = false;
-    function reset() {
-        generation++;
-        clearTimeout(timer);
-        port?.close();
-        frame?.remove();
-        frame = port = null;
-        ready = false;
+private class MermaidRenderBridge(private val buildSrcdoc: (String) -> String) {
+    private val queue = mutableListOf<MermaidQueuedTask>()
+    private var frame: HTMLIFrameElement? = null
+    private var port: MessagePort? = null
+    private var active: MermaidQueuedTask? = null
+    private var timer: Int? = null
+    private var generation: Double = 0.0
+    private var sequence: Double = 0.0
+    private var ready: Boolean = false
+    private var pageHideListening: Boolean = false
+    private val onPageHide: (Event) -> Unit = { close() }
+
+    private fun clearTimer() {
+        timer?.let(window::clearTimeout)
+        timer = null
     }
-    function finish(result, destroy = false) {
-        clearTimeout(timer);
-        if (destroy) reset();
-        const task = active;
-        active = null;
-        task?.callback?.(result);
-        pump();
+
+    private fun reset() {
+        generation += 1.0
+        clearTimer()
+        port?.close()
+        frame?.remove()
+        frame = null
+        port = null
+        ready = false
     }
-    function timeout(ms) {
-        clearTimeout(timer);
-        timer = setTimeout(() => finish({code:'TIMEOUT'}, true), ms);
+
+    private fun finish(result: MermaidBridgeResult?, destroy: Boolean = false) {
+        clearTimer()
+        if (destroy) reset()
+        val task = active
+        active = null
+        if (result != null) task?.callback?.invoke(result)
+        pump()
     }
-    function send() {
-        if (!active.callback) return finish(null);
-        timeout(3000);
-        port.postMessage({type:'render', sandboxGen:generation, ...active.message});
+
+    private fun scheduleTimeout(ms: Int) {
+        clearTimer()
+        timer = window.setTimeout({
+            finish(MermaidBridgeResult(code = "TIMEOUT"), destroy = true)
+            null
+        }, ms)
     }
-    function validated(data) {
-        if (data.output !== active.message.output || !Number.isFinite(data.width) || !(data.width > 0) ||
-            !Number.isFinite(data.height) || !(data.height > 0) || typeof data.simplified !== 'boolean') return null;
-        if (data.output === 'svg') {
-            if (typeof data.svg !== 'string' || !data.svg || data.bytes || data.simplified !== false) return null;
-            return {...data, code:null};
+
+    private fun send() {
+        val task = active ?: return
+        if (task.callback == null) {
+            finish(null)
+            return
         }
-        if (!(data.bytes instanceof ArrayBuffer) || data.svg) return null;
-        const v = new DataView(data.bytes);
-        if (v.byteLength < 33 || v.byteLength > 33554432 || v.getUint32(0) !== 0x89504e47 ||
-            v.getUint32(4) !== 0x0d0a1a0a || v.getUint32(8) !== 13 || v.getUint32(12) !== 0x49484452) return null;
-        const w = v.getUint32(16), h = v.getUint32(20);
-        if (!w || !h || w > 8192 || h > 8192 || w * h > 4194304) return null;
-        return {...data, bytes:v, length:v.byteLength, code:null};
+        val activePort = port ?: return finish(MermaidBridgeResult(code = "BOOT"), destroy = true)
+        scheduleTimeout(3_000)
+        activePort.postMessage(
+            jsObj<SandboxRenderMsg> { msg ->
+                msg.type = "render"
+                msg.sandboxGen = generation
+                msg.requestId = task.requestId
+                msg.source = task.source
+                msg.dark = task.dark
+                msg.dprBucket = task.dprBucket
+                msg.output = task.output
+            },
+        )
     }
-    function boot() {
-        const sandboxGen = ++generation;
-        timeout(10000);
-        const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))));
-        frame = document.createElement('iframe');
-        frame.style.cssText = 'position:fixed;left:-10000px;top:0;width:1024px;height:768px;visibility:hidden;pointer-events:none;border:none';
-        frame.tabIndex = -1;
-        frame.setAttribute('aria-hidden','true');
-        frame.setAttribute('sandbox','allow-scripts');
-        frame.setAttribute('data-kodex-mermaid','render');
-        frame.srcdoc = template.replaceAll('__NONCE__', nonce);
-        let phase = 'bootstrap';
-        frame.onload = () => {
-            if (sandboxGen !== generation) return;
-            if (port) return finish({code:'BOOT'}, true);
-            const channel = new MessageChannel();
-            port = channel.port1;
-            port.onmessageerror = () => {
-                if (generation === sandboxGen) finish({code:'INVALID_OUTPUT'}, true);
-            };
-            port.onmessage = async ({data}) => {
-                if (sandboxGen !== generation) return;
-                if (!active) { reset(); return; }
-                if (data?.sandboxGen !== sandboxGen) return finish({code:'INVALID_OUTPUT'}, true);
-                if (phase === 'bootstrap' && data.type === 'bootstrapReady') {
-                    phase = 'loading';
-                    try {
-                        const bytes = await globalThis.kodexBrowserAuth.loadMermaidEngine();
-                        if (sandboxGen !== generation) return;
-                        phase = 'engine';
-                        port.postMessage({type:'engine', sandboxGen, bytes}, [bytes]);
-                    } catch (e) {
-                        if (sandboxGen === generation) finish({code:e?.code === 'INTEGRITY' ? 'INTEGRITY' : 'ASSET_UNAVAILABLE'}, true);
+
+    private fun validated(data: SandboxReplyJs, expectedOutput: String): MermaidBridgeResult? {
+        val output = (data.output as? JsString)?.toString() ?: return null
+        val width = (data.width as? JsNumber)?.toDouble() ?: return null
+        val height = (data.height as? JsNumber)?.toDouble() ?: return null
+        val simplified = (data.simplified as? JsBoolean)?.toBoolean() ?: return null
+        if (output != expectedOutput || !width.isFinite() || width <= 0.0 || !height.isFinite() || height <= 0.0) return null
+        if (output == "svg") {
+            val svg = (data.svg as? JsString)?.toString() ?: return null
+            if (svg.isEmpty() || data.bytes != null || simplified) return null
+            return MermaidBridgeResult(code = null, width = width, height = height, svg = svg, simplified = false)
+        }
+        val buffer = data.bytes as? ArrayBuffer ?: return null
+        if (data.svg != null) return null
+        val view = DataView(buffer)
+        if (view.byteLength < 33 || view.byteLength > 33_554_432 ||
+            view.getUint32(0) != PngMagic0 || view.getUint32(4) != PngMagic1 ||
+            view.getUint32(8) != PngIhdrLength || view.getUint32(12) != PngIhdrTag
+        ) return null
+        val w = view.getUint32(16)
+        val h = view.getUint32(20)
+        if (w !in 1..8192 || h !in 1..8192 || w.toLong() * h.toLong() > 4_194_304L) return null
+        return MermaidBridgeResult(code = null, width = width, height = height, pngBuffer = buffer, simplified = simplified)
+    }
+
+    private fun boot() {
+        generation += 1.0
+        val sandboxGen = generation
+        scheduleTimeout(10_000)
+        val nonce = randomBase64Nonce24()
+        val iframe = document.createElement("iframe") as HTMLIFrameElement
+        frame = iframe
+        iframe.style.cssText =
+            "position:fixed;left:-10000px;top:0;width:1024px;height:768px;visibility:hidden;pointer-events:none;border:none"
+        iframe.tabIndex = -1
+        iframe.setAttribute("aria-hidden", "true")
+        iframe.setAttribute("sandbox", "allow-scripts")
+        iframe.setAttribute("data-kodex-mermaid", "render")
+        iframe.srcdoc = buildSrcdoc(nonce)
+        var phase = "bootstrap"
+        iframe.onload = {
+            if (sandboxGen == generation) {
+                if (port != null) {
+                    finish(MermaidBridgeResult(code = "BOOT"), destroy = true)
+                } else {
+                    val channel = MessageChannel()
+                    val p1 = channel.port1
+                    port = p1
+                    p1.unsafeCast<MessagePortErrorExt>().onmessageerror = {
+                        if (generation == sandboxGen) finish(MermaidBridgeResult(code = "INVALID_OUTPUT"), destroy = true)
                     }
-                    return;
+                    p1.onmessage = onMessage@{ event: MessageEvent ->
+                        if (sandboxGen != generation) return@onMessage
+                        val currentTask = active
+                        if (currentTask == null) {
+                            reset()
+                            return@onMessage
+                        }
+                        val rawData = event.data
+                        if (rawData == null) {
+                            finish(MermaidBridgeResult(code = "INVALID_OUTPUT"), destroy = true)
+                            return@onMessage
+                        }
+                        val data = rawData.unsafeCast<SandboxReplyJs>()
+                        val replyGen = (data.sandboxGen as? JsNumber)?.toDouble()
+                        if (replyGen != sandboxGen) {
+                            finish(MermaidBridgeResult(code = "INVALID_OUTPUT"), destroy = true)
+                            return@onMessage
+                        }
+                        val msgType = (data.type as? JsString)?.toString()
+                        if (phase == "bootstrap" && msgType == "bootstrapReady") {
+                            phase = "loading"
+                            val auth = BrowserGlobal.kodexBrowserAuth
+                            if (auth == null) {
+                                finish(MermaidBridgeResult(code = "ASSET_UNAVAILABLE"), destroy = true)
+                                return@onMessage
+                            }
+                            try {
+                                auth.loadMermaidEngine().then<JsAny?>(
+                                    onFulfilled = { rawBytes ->
+                                        if (sandboxGen == generation) {
+                                            val bytes = rawBytes as? ArrayBuffer
+                                            if (bytes == null) {
+                                                finish(MermaidBridgeResult(code = "ASSET_UNAVAILABLE"), destroy = true)
+                                            } else {
+                                                phase = "engine"
+                                                val transfer = JsArray<JsAny>()
+                                                transfer[0] = bytes
+                                                p1.postMessage(
+                                                    jsObj<SandboxEngineMsg> { msg ->
+                                                        msg.type = "engine"
+                                                        msg.sandboxGen = sandboxGen
+                                                        msg.bytes = bytes
+                                                    },
+                                                    transfer,
+                                                )
+                                            }
+                                        }
+                                        null
+                                    },
+                                    onRejected = { err ->
+                                        if (sandboxGen == generation) {
+                                            val errCode = (err.unsafeCast<JsErrorMeta>().code as? JsString)?.toString()
+                                            val mapped = if (errCode == "INTEGRITY") "INTEGRITY" else "ASSET_UNAVAILABLE"
+                                            finish(MermaidBridgeResult(code = mapped), destroy = true)
+                                        }
+                                        null
+                                    },
+                                )
+                            } catch (_: Throwable) {
+                                if (sandboxGen == generation) {
+                                    finish(MermaidBridgeResult(code = "ASSET_UNAVAILABLE"), destroy = true)
+                                }
+                            }
+                            return@onMessage
+                        }
+                        if (phase == "engine" && msgType == "engineReady") {
+                            phase = "render"
+                            ready = true
+                            send()
+                            return@onMessage
+                        }
+                        if (!ready) {
+                            finish(MermaidBridgeResult(code = "BOOT"), destroy = true)
+                            return@onMessage
+                        }
+                        val replyReqId = (data.requestId as? JsNumber)?.toDouble()
+                        if (replyReqId != currentTask.requestId) {
+                            finish(MermaidBridgeResult(code = "INVALID_OUTPUT"), destroy = true)
+                            return@onMessage
+                        }
+                        val clean = (data.resetConfirmed as? JsBoolean)?.toBoolean() == true
+                        if (msgType == "error") {
+                            val rawCode = (data.code as? JsString)?.toString()
+                            val mapped = rawCode?.takeIf { it in AllowedSandboxErrorCodes } ?: "RENDER"
+                            finish(MermaidBridgeResult(code = mapped), destroy = !clean)
+                            return@onMessage
+                        }
+                        val result = if (msgType == "result") validated(data, currentTask.output) else null
+                        if (result != null) finish(result, destroy = !clean)
+                        else finish(MermaidBridgeResult(code = "INVALID_OUTPUT"), destroy = true)
+                    }
+                    val contentWindow = iframe.contentWindow
+                    if (contentWindow == null) {
+                        finish(MermaidBridgeResult(code = "BOOT"), destroy = true)
+                    } else {
+                        val transfer = JsArray<JsAny>()
+                        transfer[0] = channel.port2
+                        contentWindow.postMessage(
+                            jsObj<SandboxAttachMsg> { msg ->
+                                msg.type = "attach"
+                                msg.sandboxGen = sandboxGen
+                            },
+                            "*",
+                            transfer,
+                        )
+                    }
                 }
-                if (phase === 'engine' && data.type === 'engineReady') {
-                    phase = 'render';
-                    ready = true;
-                    return send();
-                }
-                if (!ready) return finish({code:'BOOT'}, true);
-                if (data.requestId !== active.message.requestId) return finish({code:'INVALID_OUTPUT'}, true);
-                const clean = data.resetConfirmed === true;
-                if (data.type === 'error') {
-                    const code = ['SYNTAX','INPUT_LIMIT','RASTER_LIMIT','RASTER','INVALID_OUTPUT'].includes(data.code)
-                        ? data.code : 'RENDER';
-                    return finish({code}, !clean);
-                }
-                const result = data.type === 'result' && validated(data);
-                if (result) finish(result, !clean);
-                else finish({code:'INVALID_OUTPUT'}, true);
-            };
-            frame.contentWindow.postMessage({type:'attach', sandboxGen}, '*', [channel.port2]);
-        };
-        document.body.appendChild(frame);
+            }
+        }
+        val body = document.body ?: throw MermaidRenderException("BOOT")
+        body.appendChild(iframe)
     }
-    function pump() {
-        if (active || !queue.length) return;
-        active = queue.shift();
-        try { if (ready) send(); else boot(); }
-        catch { finish({code:'BOOT'}, true); }
+
+    private fun pump() {
+        if (active != null || queue.isEmpty()) return
+        active = queue.removeAt(0)
+        try {
+            if (ready) send() else boot()
+        } catch (_: Throwable) {
+            finish(MermaidBridgeResult(code = "BOOT"), destroy = true)
+        }
     }
-    function close() {
-        removeEventListener('pagehide', close);
-        const tasks = [active, ...queue];
-        queue.length = 0;
-        active = null;
-        reset();
-        for (const task of tasks) task?.callback?.({code:'BOOT'});
+
+    fun enqueue(
+        source: String,
+        dark: Boolean,
+        dpr: Double,
+        output: String,
+        callback: (MermaidBridgeResult) -> Unit,
+    ): Double {
+        if (!pageHideListening) {
+            window.addEventListener("pagehide", onPageHide)
+            pageHideListening = true
+        }
+        sequence += 1.0
+        val requestId = sequence
+        val dprBucket = if (dpr.isFinite() && dpr > 0.0) min(dpr, 2.0) else 1.0
+        queue.add(MermaidQueuedTask(requestId, source, dark, dprBucket, output, callback))
+        pump()
+        return requestId
     }
-    return {
-        enqueue(source, dark, dpr, output, callback) {
-            addEventListener('pagehide', close);
-            const requestId = ++sequence;
-            const dprBucket = Number.isFinite(dpr) && dpr > 0 ? Math.min(dpr, 2) : 1;
-            queue.push({message:{requestId,source,dark,dprBucket,output}, callback});
-            pump();
-            return requestId;
-        },
-        cancel(id) {
-            if (active?.message.requestId === id) active.callback = null;
-            const i = queue.findIndex(task => task.message.requestId === id);
-            if (i >= 0) queue.splice(i, 1);
-        },
-        close
-    };
-}""")
-private external fun createMermaidBridge(template: String): JsAny
+
+    fun cancel(id: Double) {
+        val current = active
+        if (current != null && current.requestId == id) current.callback = null
+        val idx = queue.indexOfFirst { it.requestId == id }
+        if (idx >= 0) queue.removeAt(idx)
+    }
+
+    fun close() {
+        if (pageHideListening) {
+            window.removeEventListener("pagehide", onPageHide)
+            pageHideListening = false
+        }
+        val tasks = buildList {
+            active?.let(::add)
+            addAll(queue)
+        }
+        queue.clear()
+        active = null
+        reset()
+        for (task in tasks) task.callback?.invoke(MermaidBridgeResult(code = "BOOT"))
+    }
+}

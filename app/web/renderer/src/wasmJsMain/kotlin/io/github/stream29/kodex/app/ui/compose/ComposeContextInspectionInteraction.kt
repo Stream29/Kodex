@@ -119,14 +119,19 @@ import io.github.stream29.kodex.cli.app.applyContextAxisKeyCommand
 import io.github.stream29.kodex.cli.app.applyContextAxisViewportDragPan
 import io.github.stream29.kodex.cli.app.applyContextAxisViewportWebWheel
 import io.github.stream29.kodex.cli.app.resolveContextAxisKeyCommand
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserDocumentExt
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserGlobal
+import io.github.stream29.kodex.app.web.renderer.ui.JsFunctionClass
+import io.github.stream29.kodex.app.web.renderer.ui.isBrowserDocumentHidden
 import io.github.stream29.kodex.cli.app.zoomContextAxisViewportAtAnchor
-import kotlin.js.js
+import kotlin.js.unsafeCast
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -295,13 +300,19 @@ internal class ContextAxisScrollSilenceGate {
     }
 }
 
-internal fun queryBrowserSupportsHover(): Boolean = js(
-    """typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(any-hover: hover)").matches : true""",
-)
+internal fun queryBrowserSupportsHover(): Boolean =
+    if (BrowserGlobal.window != null && BrowserGlobal.matchMediaRef is JsFunctionClass) {
+        window.matchMedia("(any-hover: hover)").matches
+    } else {
+        true
+    }
 
-internal fun queryBrowserWindowFocused(): Boolean = js(
-    """typeof document !== "undefined" ? (!document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus())) : true""",
-)
+internal fun queryBrowserWindowFocused(): Boolean {
+    if (BrowserGlobal.document == null) return true
+    if (isBrowserDocumentHidden()) return false
+    val hasFocusFn = document.unsafeCast<BrowserDocumentExt>().hasFocusRef is JsFunctionClass
+    return !hasFocusFn || document.hasFocus()
+}
 
 internal fun isRealMouseHoverMove(
     event: PointerEvent,

@@ -313,4 +313,63 @@ val htmlPreviewBundlerTest by testSuite {
         val unrooted = HtmlPreviewBundler.admitAssetPayload(null, payload("/repo/sub/ok.png"), requestedBytes = 4)
         assertEquals(HtmlPreviewBundler.AssetPayloadRejection.CanonicalOutsideRoot, unrooted.rejection)
     }
+
+    test("HP03 prefix splitting places CSP and no-referrer after prologue and before hoisted html/head attributes in order") {
+        var restoreReads = 0
+        val compiledBody = "(()=>{/*compiled-preview-head*/})();"
+        val input = "\uFEFF<!--lead-->&#x20;<!DOCTYPE html><!--gap--><html lang=\"en\" style=\"color:red\" onclick=\"h()\">" +
+            "<head data-k=\"1\" style=\"margin:0\" onload=\"a(&quot;1&quot;)\" style=\"padding:1px\"><title>T</title></head><body>ok</body></html>"
+
+        val out = HtmlPreviewBundler.injectPreviewPolicy(input) {
+            restoreReads++
+            compiledBody
+        }
+
+        assertEquals(1, restoreReads)
+        val metaTag = """<meta http-equiv="Content-Security-Policy" content="${HtmlPreviewBundler.CSP}"><meta name="referrer" content="no-referrer">"""
+        val expectedPrefix = "\uFEFF<!--lead-->&#x20;<!DOCTYPE html><!--gap--><html lang=\"en\"><head data-k=\"1\">"
+        val expectedHtmlMerge = "<html style=\"color:red\" onclick=\"h()\">"
+        val expectedHeadRestore = "<template><div style=\"margin:0\" onload=\"a(&quot;1&quot;)\" style=\"padding:1px\"></div></template>" +
+            "<script>$compiledBody</script>"
+        assertEquals(expectedPrefix + metaTag + expectedHtmlMerge + expectedHeadRestore + "<title>T</title></head><body>ok</body></html>", out)
+        val doctypeIdx = out.indexOf("<!DOCTYPE html>")
+        val metaIdx = out.indexOf(metaTag)
+        val htmlHoistIdx = out.indexOf(expectedHtmlMerge)
+        val headTemplateIdx = out.indexOf("<template><div")
+        val restoreScriptIdx = out.indexOf("<script>$compiledBody</script>")
+        val titleIdx = out.indexOf("<title>T</title>")
+        assertTrue(doctypeIdx < metaIdx && metaIdx < htmlHoistIdx && htmlHoistIdx < headTemplateIdx && headTemplateIdx < restoreScriptIdx && restoreScriptIdx < titleIdx)
+    }
+
+    test("HP03 prefix splitting skips reading head restore script when head has no active attributes and preserves body") {
+        var restoreReads = 0
+        val input = "<!doctype html><html style=\"background:#000\"><head><title>Plain</title></head><body>__NONCE__</script></body></html>"
+        val out = HtmlPreviewBundler.injectPreviewPolicy(input) {
+            restoreReads++
+            error("headRestoreScript must not be read when head has no hoisted attributes")
+        }
+        assertEquals(0, restoreReads)
+        assertTrue(out.contains("<html style=\"background:#000\">"))
+        assertFalse(out.contains("<template>"))
+        assertTrue(out.endsWith("<title>Plain</title></head><body>__NONCE__</script></body></html>"))
+    }
+
+    test("HP03 rejects blank, tag-wrapped, and U1 dangerous markers in head restore script") {
+        val doc = "<!doctype html><html><head onload=\"x()\"></head><body></body></html>"
+        for (bad in listOf(
+            "",
+            "   \n\t ",
+            "alert(1)</script><script>x()",
+            "alert(1)</ScRiPt>",
+            "/*<!--*/void 0;",
+            "void 0;\r\n",
+            "void 0;\u0000",
+            "<script>void 0;</script>",
+            "  <SCRIPT>void 0;",
+        )) {
+            assertFailsWith<IllegalArgumentException>(bad) {
+                HtmlPreviewBundler.injectPreviewPolicy(doc) { bad }
+            }
+        }
+    }
 }

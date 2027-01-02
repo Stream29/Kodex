@@ -87,6 +87,8 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.UserNotificationHook
 import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
+import io.github.stream29.kodex.utils.browser.addBrowserEventListener
+import io.github.stream29.kodex.utils.browser.isBrowserDocumentHidden
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
@@ -120,14 +122,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.HTMLElement
-import org.w3c.dom.events.Event
 import kotlin.js.JsAny
+import kotlin.js.JsName
 import kotlin.js.JsString
 import kotlin.js.Promise
-import kotlin.js.toJsString
-import kotlinx.serialization.json.buildJsonObject
+import kotlin.js.unsafeCast
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.put
 
 private enum class CloudAuthPhase {
     CheckingSession,
@@ -420,32 +420,23 @@ internal class PasswordChangeRunner(
     }
 }
 
-@JsFun("() => !document.hidden && document.visibilityState === 'visible'")
-private external fun clearPageVisible(): Boolean
+private fun clearPageVisible(): Boolean =
+    !isBrowserDocumentHidden() && (WebReflect.get(document, "visibilityState") as? JsString)?.toString() == "visible"
 
 private fun onPushPageHidden(onHidden: () -> Unit): AutoCloseable {
-    val hide: (Event) -> Unit = { onHidden() }
-    val visibility: (Event) -> Unit = { if (!clearPageVisible()) onHidden() }
-    window.addEventListener("pagehide", hide)
-    document.addEventListener("visibilitychange", visibility)
+    val hideSub = addBrowserEventListener(window, "pagehide") { onHidden() }
+    val visibilitySub = try {
+        addBrowserEventListener(document, "visibilitychange") { if (!clearPageVisible()) onHidden() }
+    } catch (failure: Throwable) {
+        hideSub.dispose()
+        throw failure
+    }
     if (!clearPageVisible()) onHidden()
     return AutoCloseable {
-        window.removeEventListener("pagehide", hide)
-        document.removeEventListener("visibilitychange", visibility)
+        hideSub.dispose()
+        visibilitySub.dispose()
     }
 }
-
-@JsFun("() => globalThis.kodexBrowserAuth?.pushAdmitted?.() ?? false")
-private external fun pushAdmitted(): Boolean
-
-@JsFun("read => globalThis.kodexBrowserAuth?.registerQuestionWindowAction?.(read) ?? null")
-private external fun registerQuestionWindowAction(read: () -> String): (() -> Unit)?
-
-@JsFun("(key, fingerprint) => globalThis.kodexBrowserAuth.inspectBrowserPush(key, fingerprint)")
-private external fun inspectBrowserPush(key: String, fingerprint: String?): Promise<JsString>
-
-@JsFun("key => globalThis.kodexBrowserAuth.subscribeBrowserPush(key)")
-private external fun subscribeBrowserPush(key: String): Promise<JsString>
 
 private external interface QuestionTarget : JsAny {
     val root: Int
@@ -453,13 +444,32 @@ private external interface QuestionTarget : JsAny {
     val version: String
 }
 
-@JsFun("(a, b) => a === b")
-private external fun sameQuestionTarget(a: QuestionTarget, b: QuestionTarget): Boolean
+private fun pushAdmitted(): Boolean {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return false
+    return hasWebFn(auth, "pushAdmitted") && auth.pushAdmitted()
+}
 
-@JsFun("(open, refresh) => globalThis.kodexBrowserAuth?.watchBrowserPush?.(open, refresh) ?? null")
-private external fun watchBrowserPush(
-    open: (QuestionTarget, () -> Boolean, () -> Boolean) -> Unit, refresh: () -> Unit,
-): (() -> Unit)?
+private fun registerQuestionWindowAction(read: () -> String): (() -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    return if (hasWebFn(auth, "registerQuestionWindowAction")) auth.registerQuestionWindowAction(read) else null
+}
+
+private fun inspectBrowserPush(key: String, fingerprint: String?): Promise<JsString> =
+    requireBrowserAuth().inspectBrowserPush(key, fingerprint)
+
+private fun subscribeBrowserPush(key: String): Promise<JsString> =
+    requireBrowserAuth().subscribeBrowserPush(key)
+
+private fun sameQuestionTarget(a: QuestionTarget, b: QuestionTarget): Boolean =
+    WebObjectStatics.isSame(a, b)
+
+private fun watchBrowserPush(
+    open: (QuestionTarget, () -> Boolean, () -> Boolean) -> Unit,
+    refresh: () -> Unit,
+): (() -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    return if (hasWebFn(auth, "watchBrowserPush")) auth.watchBrowserPush(open, refresh) else null
+}
 
 @Composable
 private fun BrowserPushEffect(session: ActiveWorkspaceSession) {
@@ -616,17 +626,7 @@ private class ActiveWorkspaceSession(
      * static blocker reason and whether prior background local persistence failed (`saveFailure` /
      * `retrySaveRequired`); never collects editor text, secrets, or user content.
      */
-    fun evaluateAutoReloadSafety(rawSnapshotToken: String, signOutPending: Boolean): AutoReloadSafetyReport {
-        val snapshotToken = if (rawSnapshotToken.isNotEmpty()) {
-            rawSnapshotToken.toLongOrNull() ?: return AutoReloadSafetyReport(
-                safe = false,
-                reason = "invalid-snapshot-token",
-                saveFailure = true,
-                retrySaveRequired = true,
-            )
-        } else {
-            null
-        }
+    fun evaluateAutoReloadSafety(signOutPending: Boolean): AutoReloadSafetyReport {
         if (!isLive() || workspace.authenticationExpired.value != null) {
             return AutoReloadSafetyReport(safe = false, reason = "workspace-inactive")
         }
@@ -637,7 +637,7 @@ private class ActiveWorkspaceSession(
             return AutoReloadSafetyReport(safe = false, reason = "browser-data-clear-running")
         }
 
-        val persistenceBlock = if (snapshotToken == null) barrier.inspectAutoReloadBlock() else null
+        val persistenceBlock = barrier.inspectAutoReloadBlock()
         val saveFailure = persistenceBlock?.retrySaveRequired == true
         fun blocked(reason: String) = AutoReloadSafetyReport(
             safe = false,
@@ -709,16 +709,7 @@ private class ActiveWorkspaceSession(
             }
         }
 
-        if (snapshotToken != null) {
-            if (!barrier.matchesConfirmedSnapshot(snapshotToken)) {
-                return AutoReloadSafetyReport(
-                    safe = false,
-                    reason = "confirmed-snapshot-drifted",
-                    saveFailure = true,
-                    retrySaveRequired = true,
-                )
-            }
-        } else if (persistenceBlock != null) {
+        if (persistenceBlock != null) {
             return AutoReloadSafetyReport(
                 safe = false,
                 reason = persistenceBlock.reason,
@@ -781,17 +772,26 @@ private class ActiveWorkspaceSession(
 
     fun attachClearAction(): AutoCloseable {
         fun rotate() { action = ClearAction() }
-        val lostFocus: (Event) -> Unit = { rotate() }
-        val visibility: (Event) -> Unit = { if (!clearPageVisible()) rotate() }
-        window.addEventListener("blur", lostFocus)
-        window.addEventListener("pagehide", lostFocus)
-        document.addEventListener("visibilitychange", visibility)
+        val blurSub = addBrowserEventListener(window, "blur") { rotate() }
+        val pageHideSub = try {
+            addBrowserEventListener(window, "pagehide") { rotate() }
+        } catch (failure: Throwable) {
+            blurSub.dispose()
+            throw failure
+        }
+        val visibilitySub = try {
+            addBrowserEventListener(document, "visibilitychange") { if (!clearPageVisible()) rotate() }
+        } catch (failure: Throwable) {
+            blurSub.dispose()
+            pageHideSub.dispose()
+            throw failure
+        }
         rotate()
         return AutoCloseable {
             action = null
-            window.removeEventListener("blur", lostFocus)
-            window.removeEventListener("pagehide", lostFocus)
-            document.removeEventListener("visibilitychange", visibility)
+            blurSub.dispose()
+            pageHideSub.dispose()
+            visibilitySub.dispose()
         }
     }
 
@@ -877,17 +877,15 @@ internal fun openWebClientLocalStore(): ClientLocalStore = openClientLocalStore(
 
 public actual fun main(args: Array<String>) {
     val protocolVersion = GeneratedKodexApplicationVersion
-    registerBrowserProtocol(protocolVersion)
-    markBrowserAppAwaitingReady()
+    registerBrowserRuntime(protocolVersion)
     observeSkikoReadiness(
         promise = awaitSkiko,
         onReady = {
             var mounted = false
             val mount: () -> Unit = {
-                if (!mounted && isBrowserAuthAdmitted() && !isBrowserRendererUnrecoverable()) {
+                if (!mounted && !isBrowserRendererUnrecoverable()) {
                     mounted = true
                     val app = document.getElementById("kodex-app") as HTMLElement
-                    ensureBrowserRendererFailureListener()
                     markBootAppMounted()
                     ComposeViewport(app) {
                         val host = remember { BrowserCloudHost(protocolVersion) }
@@ -935,21 +933,19 @@ internal interface CloudBrowserHost {
     fun requestUpdateCheck(conflict: Boolean) {}
     fun acceptWorkspaceUpgrade(): Boolean = false
     fun reloadForUpdateNow() { window.location.reload() }
-    fun onWorkspaceActive(
-        active: Boolean,
-        onBfCacheSession: ((String, String) -> Unit)? = null,
-        onFlushPersistence: ((String, JsAny) -> Promise<JsString>)? = null,
-        onQueryAutoReloadSafety: ((String) -> String)? = null,
-        onWorkspaceUpgrade: (() -> Unit)? = null,
-    ) {}
+    fun bindWorkspace(
+        onSessionRevoked: (String, String) -> Unit,
+        onFlushPersistence: (String, () -> Boolean) -> Promise<BrowserFlushReceiptJs>,
+        onQueryReloadSafety: () -> AutoReloadSafetyReport,
+        onWorkspaceUpgrade: () -> Unit,
+    ): AutoCloseable = AutoCloseable {}
     fun isRendererUnrecoverable(): Boolean = false
-    fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
+    fun subscribeResume(onResume: () -> Unit): AutoCloseable = AutoCloseable {}
 }
 
 private fun browserOnlineWakeups(): Flow<Unit> = callbackFlow {
-    val listener: (Event) -> Unit = { trySend(Unit) }
-    window.addEventListener("online", listener)
-    awaitClose { window.removeEventListener("online", listener) }
+    val subscription = addBrowserEventListener(window, "online") { trySend(Unit) }
+    awaitClose { subscription.dispose() }
 }
 
 internal data class AutoReloadSafetyReport(
@@ -1042,7 +1038,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     private var lastSessionGeneration: Int = 0
 
     override suspend fun fetchSession(): CloudSessionStatus {
-        val result = takeBrowserHandoffSession() ?: fetchBrowserSession().await()
+        val result = acquireBrowserSession().await()
         lastSessionGeneration = result.generation
         if (result.releaseMismatch) {
             throw ReleaseMismatchSessionFailure(
@@ -1101,33 +1097,26 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         reloadBrowserForUpdateNow()
     }
 
-    override fun onWorkspaceActive(
-        active: Boolean,
-        onBfCacheSession: ((String, String) -> Unit)?,
-        onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
-        onQueryAutoReloadSafety: ((String) -> String)?,
-        onWorkspaceUpgrade: (() -> Unit)?,
-    ) {
-        if (active && onBfCacheSession != null) {
-            activateBrowserWorkspaceLifecycle(
-                onBfCacheSession,
-                onFlushPersistence,
-                onQueryAutoReloadSafety,
-                onWorkspaceUpgrade,
-            )
-        } else {
-            deactivateBrowserWorkspaceLifecycle()
-        }
+    override fun bindWorkspace(
+        onSessionRevoked: (String, String) -> Unit,
+        onFlushPersistence: (String, () -> Boolean) -> Promise<BrowserFlushReceiptJs>,
+        onQueryReloadSafety: () -> AutoReloadSafetyReport,
+        onWorkspaceUpgrade: () -> Unit,
+    ): AutoCloseable {
+        val unbind = bindBrowserWorkspace(
+            onSessionRevoked = onSessionRevoked,
+            onFlushPersistence = onFlushPersistence,
+            onQueryReloadSafety = onQueryReloadSafety,
+            onWorkspaceUpgrade = onWorkspaceUpgrade,
+        )
+        return AutoCloseable { unbind?.invoke() }
     }
 
     override fun isRendererUnrecoverable(): Boolean = isBrowserRendererUnrecoverable()
 
-    override fun setKotlinResumeHook(onResume: (() -> Unit)?) {
-        if (onResume != null) {
-            setBrowserKotlinResumeHook(onResume)
-        } else {
-            clearBrowserKotlinResumeHook()
-        }
+    override fun subscribeResume(onResume: () -> Unit): AutoCloseable {
+        val unregister = subscribeBrowserResume(onResume)
+        return AutoCloseable { unregister?.invoke() }
     }
 
     override fun resolveBackendAddress(): String? = try {
@@ -1280,7 +1269,7 @@ internal fun CloudBrowserApplication(
                 else -> "deliver"
             }
         }
-        host.setKotlinResumeHook {
+        val resumeSubscription = host.subscribeResume {
             if (phase == CloudAuthPhase.Unavailable) {
                 retryDelay = 1_000L
                 retry++
@@ -1288,7 +1277,7 @@ internal fun CloudBrowserApplication(
         }
         onDispose {
             unregister?.invoke()
-            host.setKotlinResumeHook(null)
+            resumeSubscription.close()
         }
     }
 
@@ -1345,7 +1334,6 @@ internal fun CloudBrowserApplication(
                 }
                 if (host.isRendererUnrecoverable()) {
                     tokenLabel = null
-                    host.onWorkspaceActive(false, null, null)
                     break
                 }
 
@@ -1456,6 +1444,7 @@ internal fun CloudBrowserApplication(
                             barrierOwnsStore = true
                             var barrierStarted = false
                             var passwordChangeBinding: AutoCloseable? = null
+                            var workspaceBinding: AutoCloseable? = null
                             var primaryFailure: Throwable? = null
                             var cleanupFailure: Throwable? = null
                             fun recordCleanupFailure(failure: Throwable) {
@@ -1525,22 +1514,24 @@ internal fun CloudBrowserApplication(
                                         barrier.start()
                                         barrierStarted = true
                                         retryDelay = 1_000L
-                                        host.onWorkspaceActive(true, { diagnostic, kind ->
-                                            if (kind == "role-changed") session.exit(WorkspaceExitReason.RoleChanged)
-                                            else session.expire(diagnostic)
-                                        }, barrier::flushForBrowser, { rawToken ->
-                                            encodeAutoReloadSafetyJson(
+                                        workspaceBinding = host.bindWorkspace(
+                                            onSessionRevoked = { diagnostic, kind ->
+                                                if (kind == "role-changed") session.exit(WorkspaceExitReason.RoleChanged)
+                                                else session.expire(diagnostic)
+                                            },
+                                            onFlushPersistence = barrier::flushForBrowser,
+                                            onQueryReloadSafety = {
                                                 session.evaluateAutoReloadSafety(
-                                                    rawSnapshotToken = rawToken,
                                                     signOutPending = signingOut || signOutRequest != null,
-                                                ),
-                                            )
-                                        }, {
-                                            if (activeWorkspace === session) {
-                                                app.quiesceForUpgrade()
-                                                session.push.requireUpgrade()
+                                                )
+                                            },
+                                            onWorkspaceUpgrade = {
+                                                if (activeWorkspace === session) {
+                                                    app.quiesceForUpgrade()
+                                                    session.push.requireUpgrade()
+                                                }
                                             }
-                                        })
+                                        )
                                         if (!exitSignal.isCompleted) activeWorkspace = session
                                         exitSignal.await()
                                     } finally {
@@ -1577,7 +1568,10 @@ internal fun CloudBrowserApplication(
                                     passwordChangeBinding?.close()
                                     passwordChangeBinding = null
                                 }
-                                cleanup { host.onWorkspaceActive(false, null, null) }
+                                cleanup {
+                                    workspaceBinding?.close()
+                                    workspaceBinding = null
+                                }
                                 unpublish(session)
                                 cleanup { finishExit = captureBrowserWorkspaceExit() }
                                 try {
@@ -1782,7 +1776,7 @@ internal fun CloudBrowserApplication(
             if (reload) {
                 host.onSessionRevoked()
             }
-            // Session conflicts and TemporaryBrowserSessionFailure already signalled in workspaceSession().
+            // Session conflicts and TemporaryBrowserSessionFailure already signalled in acquireSession().
             if (failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
                 host.requestUpdateCheck(conflict = true)
             } else if (failure.isConnectionOutage()) {
@@ -1982,180 +1976,299 @@ private external interface BrowserSessionResult : JsAny {
     val transientUnavailable: Boolean
 }
 
-@JsFun("""(promise, onReady, onError) => {
-    Promise.resolve(promise).then(
-        () => { onReady(); },
-        (error) => { onError(error); }
-    );
-}""")
-private external fun observeSkikoReadiness(
+@JsName("Object")
+private external class WebPlainObject : JsAny
+
+@JsName("Object")
+private external object WebObjectStatics : JsAny {
+    @JsName("is")
+    fun isSame(a: JsAny?, b: JsAny?): Boolean
+}
+
+@JsName("Reflect")
+private external object WebReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+private external class WebJsFunction : JsAny
+
+@JsName("String")
+private external fun webJsToString(value: JsAny?): String
+
+private external interface BrowserReloadSafetyJs : JsAny {
+    var safe: Boolean
+    var blocker: String
+}
+
+internal external interface BrowserFlushReceiptJs : JsAny {
+    var confirmed: Boolean
+    var reason: String
+    var matchesConfirmedSnapshot: (() -> Boolean)?
+}
+
+private external interface BrowserWorkspaceHooksJs : JsAny {
+    var onSessionRevoked: (String?, String?) -> Unit
+    var onWorkspaceUpgrade: () -> Unit
+    var queryReloadSafety: () -> BrowserReloadSafetyJs
+    var flushPersistence: (String?, () -> Boolean) -> Promise<BrowserFlushReceiptJs>
+}
+
+private external interface BrowserWorkspaceExitJs : JsAny {
+    var backendInstanceId: String
+    var userId: String
+    var tenantId: String
+    var role: String
+    var kind: String
+}
+
+private external interface WebBootGuardJs : JsAny {
+    fun markAppMounted()
+    fun markModuleFailure(diagnostic: String)
+}
+
+private external interface WebBrowserAuthJs : JsAny {
+    fun diagnosticText(text: String): String
+    fun registerRuntime(protocol: String)
+    fun registerAppMount(mount: () -> Unit): Boolean
+    fun reportModuleFailure(error: JsAny?)
+    fun acquireSession(): Promise<BrowserSessionResult>
+    fun isCurrentGeneration(generation: Int): Boolean
+    fun isRendererUnrecoverable(): Boolean
+    fun bindWorkspace(hooks: BrowserWorkspaceHooksJs): () -> Unit
+    fun onSignOutStarted()
+    fun onSessionRevoked(interrupted: Boolean, message: String?)
+    fun captureWorkspaceExit(): ((Boolean) -> Unit)?
+    fun commitNonWorkspaceUi()
+    fun signOutDiagnostic(): Promise<JsString?>
+    fun waitForSignIn(
+        reason: String?,
+        isError: Boolean,
+        clearNoticeIfAuthenticated: Boolean,
+        announceIfUnauthenticated: Boolean,
+        workspaceExit: JsAny?,
+    ): Promise<JsAny?>
+    fun registerWorkspaceFrame(setter: (((Boolean) -> Unit)?) -> Unit): () -> Unit
+    fun registerQuestionWindowAction(read: () -> String): () -> Unit
+    fun watchBrowserPush(
+        open: (QuestionTarget, () -> Boolean, () -> Boolean) -> Unit,
+        refresh: () -> Unit,
+    ): () -> Unit
+    fun inspectBrowserPush(publicKey: String, fingerprint: String?): Promise<JsString>
+    fun subscribeBrowserPush(publicKey: String): Promise<JsString>
+    fun pushAdmitted(): Boolean
+    fun subscribeResume(onResume: () -> Unit): () -> Unit
+    fun requestUpdateCheck(conflict: Boolean)
+    fun acceptWorkspaceUpgrade(): Boolean
+    fun reloadForUpdateNow()
+}
+
+@JsName("globalThis")
+private external object WebGlobalThis : JsAny {
+    val kodexBrowserAuth: WebBrowserAuthJs?
+    val __kodexBootGuard: WebBootGuardJs?
+}
+
+private fun hasWebFn(target: JsAny, name: String): Boolean =
+    WebReflect.get(target, name) is WebJsFunction
+
+private fun requireBrowserAuth(): WebBrowserAuthJs =
+    WebGlobalThis.kodexBrowserAuth ?: throw IllegalStateException("Browser auth gate is unavailable.")
+
+private fun observeSkikoReadiness(
     promise: Promise<JsAny?>,
     onReady: () -> Unit,
     onError: (JsAny?) -> Unit,
-)
+) {
+    Promise.resolve(promise).then(
+        onFulfilled = {
+            onReady()
+            null
+        },
+        onRejected = { error ->
+            onError(error)
+            null
+        },
+    )
+}
 
-@JsFun("(protocol) => { globalThis.kodexBrowserAuth?.registerProtocol?.(protocol); }")
-private external fun registerBrowserProtocol(protocol: String)
+private fun registerBrowserRuntime(protocol: String) {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return
+    if (hasWebFn(auth, "registerRuntime")) auth.registerRuntime(protocol)
+}
 
-@JsFun("(conflict) => { globalThis.kodexBrowserAuth?.requestUpdateCheck?.(conflict); }")
-private external fun requestBrowserUpdateCheck(conflict: Boolean)
+private fun requestBrowserUpdateCheck(conflict: Boolean) {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return
+    if (hasWebFn(auth, "requestUpdateCheck")) auth.requestUpdateCheck(conflict)
+}
 
-@JsFun("""() => {
-    try {
-        const accept = globalThis.kodexBrowserAuth?.acceptWorkspaceUpgrade;
-        if (typeof accept !== "function") return false;
-        return accept() === true;
-    } catch {
-        return false;
-    }
-}""")
-private external fun acceptBrowserWorkspaceUpgrade(): Boolean
+private fun acceptBrowserWorkspaceUpgrade(): Boolean = try {
+    val auth = WebGlobalThis.kodexBrowserAuth
+    auth != null && hasWebFn(auth, "acceptWorkspaceUpgrade") && auth.acceptWorkspaceUpgrade()
+} catch (_: Throwable) {
+    false
+}
 
-@JsFun("() => { if (typeof globalThis.kodexBrowserAuth?.reloadForUpdateNow === 'function') { globalThis.kodexBrowserAuth.reloadForUpdateNow(); } else { location.reload(); } }")
-private external fun reloadBrowserForUpdateNow()
+private fun reloadBrowserForUpdateNow() {
+    val auth = WebGlobalThis.kodexBrowserAuth
+    if (auth != null && hasWebFn(auth, "reloadForUpdateNow")) auth.reloadForUpdateNow() else window.location.reload()
+}
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.markAppAwaitingReady?.(); }")
-private external fun markBrowserAppAwaitingReady()
+private fun registerBrowserAppMount(mount: () -> Unit): Boolean {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return false
+    return hasWebFn(auth, "registerAppMount") && auth.registerAppMount(mount)
+}
 
-@JsFun("() => globalThis.kodexBrowserAuth?.isAuthAdmitted?.() ?? true")
-private external fun isBrowserAuthAdmitted(): Boolean
+private fun registerBrowserWorkspaceFrame(setter: (((Boolean) -> Unit)?) -> Unit): (() -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    return if (hasWebFn(auth, "registerWorkspaceFrame")) auth.registerWorkspaceFrame(setter) else null
+}
 
-@JsFun("""(mount) => {
-    const register = globalThis.kodexBrowserAuth?.registerAppMount;
-    if (typeof register !== "function") return false;
-    return Boolean(register(mount));
-}""")
-private external fun registerBrowserAppMount(mount: () -> Unit): Boolean
-
-@JsFun("""(setter) => {
-    const register = globalThis.kodexBrowserAuth?.registerWorkspaceFrame;
-    if (typeof register !== "function") return null;
-    const unregister = register(setter);
-    return typeof unregister === "function" ? unregister : null;
-}""")
-private external fun registerBrowserWorkspaceFrame(
-    setter: (((Boolean) -> Unit)?) -> Unit,
-): (() -> Unit)?
-
-@JsFun("""(error) => {
-    const auth = globalThis.kodexBrowserAuth;
-    if (typeof auth?.reportModuleFailure === "function") {
-        auth.reportModuleFailure(error);
+private fun reportBrowserSkikoFailure(error: JsAny?) {
+    val auth = WebGlobalThis.kodexBrowserAuth
+    if (auth != null && hasWebFn(auth, "reportModuleFailure")) {
+        auth.reportModuleFailure(error)
     } else {
-        globalThis.__kodexBootGuard?.markModuleFailure?.(String(error ?? "Skiko runtime failed."));
+        val guard = WebGlobalThis.__kodexBootGuard ?: return
+        if (hasWebFn(guard, "markModuleFailure")) {
+            guard.markModuleFailure(if (error != null) webJsToString(error) else "Skiko runtime failed.")
+        }
     }
-}""")
-private external fun reportBrowserSkikoFailure(error: JsAny?)
+}
 
-@JsFun("() => { globalThis.__kodexBootGuard?.markAppMounted?.(); }")
-private external fun markBootAppMounted()
+private fun markBootAppMounted() {
+    val guard = WebGlobalThis.__kodexBootGuard ?: return
+    if (hasWebFn(guard, "markAppMounted")) guard.markAppMounted()
+}
 
-@JsFun("() => globalThis.kodexBrowserAuth?.takeHandoffSession?.() ?? null")
-private external fun takeBrowserHandoffSession(): BrowserSessionResult?
+private fun acquireBrowserSession(): Promise<BrowserSessionResult> =
+    requireBrowserAuth().acquireSession()
 
-@JsFun("() => globalThis.kodexBrowserAuth.workspaceSession()")
-private external fun fetchBrowserSession(): Promise<BrowserSessionResult>
+private fun isBrowserSessionGenerationCurrent(generation: Int): Boolean {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return true
+    return if (hasWebFn(auth, "isCurrentGeneration")) auth.isCurrentGeneration(generation) else true
+}
 
-@JsFun("(generation) => globalThis.kodexBrowserAuth?.isCurrentGeneration?.(generation) ?? true")
-private external fun isBrowserSessionGenerationCurrent(generation: Int): Boolean
+private fun notifyBrowserSignOutStarted() {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return
+    if (hasWebFn(auth, "onSignOutStarted")) auth.onSignOutStarted()
+}
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutStarted?.(); }")
-private external fun notifyBrowserSignOutStarted()
+private fun revokeBrowserSessionUi(interruptedBeforeMount: Boolean, message: String?) {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return
+    if (hasWebFn(auth, "onSessionRevoked")) auth.onSessionRevoked(interruptedBeforeMount, message)
+}
 
-@JsFun("(interrupted, message) => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(interrupted, message); }")
-private external fun revokeBrowserSessionUi(interruptedBeforeMount: Boolean, message: String?)
+private fun captureBrowserWorkspaceExit(): ((Boolean) -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    return if (hasWebFn(auth, "captureWorkspaceExit")) auth.captureWorkspaceExit() else null
+}
 
-@JsFun("() => globalThis.kodexBrowserAuth?.captureWorkspaceExit?.() ?? null")
-private external fun captureBrowserWorkspaceExit(): ((Boolean) -> Unit)?
+private fun commitBrowserNonWorkspaceUi() {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return
+    if (hasWebFn(auth, "commitNonWorkspaceUi")) auth.commitNonWorkspaceUi()
+}
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.commitNonWorkspaceUi?.(); }")
-private external fun commitBrowserNonWorkspaceUi()
+private fun isBrowserRendererUnrecoverable(): Boolean {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return false
+    return hasWebFn(auth, "isRendererUnrecoverable") && auth.isRendererUnrecoverable()
+}
 
-@JsFun("(current) => current() === true")
-private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
+private fun makeReloadSafetyJs(safe: Boolean, blocker: String): BrowserReloadSafetyJs {
+    val out = WebPlainObject().unsafeCast<BrowserReloadSafetyJs>()
+    out.safe = safe
+    out.blocker = blocker
+    return out
+}
 
-@JsFun("""(onBfCacheSession, onFlushPersistence, onQueryAutoReloadSafety, onWorkspaceUpgrade) => {
-    globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
-        onBfCacheSession: (diagnostic, kind) => onBfCacheSession(
-            String(diagnostic ?? "Session expired."), typeof kind === "string" ? kind : "unknown"
-        ),
-        onWorkspaceUpgrade: typeof onWorkspaceUpgrade === "function" ? () => onWorkspaceUpgrade() : null,
-        flushPersistence: typeof onFlushPersistence === "function"
-            ? (intent, current) => {
-                const mappedIntent = intent === false ? "normal"
-                    : intent === true ? "verify"
-                    : intent === "retry-save" ? "retry-save"
-                    : "invalid";
-                return Promise.resolve(onFlushPersistence(mappedIntent, current)).then((raw) => {
-                    try {
-                        return JSON.parse(String(raw ?? "{}"));
-                    } catch {
-                        return { confirmed: false, reason: "invalid-flush-receipt" };
-                    }
-                });
-            }
-            : null,
-        queryAutoReloadSafety: typeof onQueryAutoReloadSafety === "function"
-            ? (options) => {
+private fun encodeReloadSafetyJs(report: AutoReloadSafetyReport): BrowserReloadSafetyJs =
+    makeReloadSafetyJs(
+        safe = report.safe,
+        blocker = when {
+            report.safe -> "none"
+            report.saveFailure || report.retrySaveRequired -> "save-failure"
+            else -> report.reason?.takeIf { it.isNotEmpty() && it != "none" && it != "save-failure" } ?: "workspace-unsafe"
+        },
+    )
+
+private fun makeFlushReceiptJs(
+    confirmed: Boolean,
+    reason: String,
+    matchesConfirmedSnapshot: (() -> Boolean)? = null,
+): BrowserFlushReceiptJs {
+    val receipt = WebPlainObject().unsafeCast<BrowserFlushReceiptJs>()
+    receipt.confirmed = confirmed
+    receipt.reason = reason
+    if (matchesConfirmedSnapshot != null) {
+        receipt.matchesConfirmedSnapshot = matchesConfirmedSnapshot
+    }
+    return receipt
+}
+
+private fun bindBrowserWorkspace(
+    onSessionRevoked: (String, String) -> Unit,
+    onFlushPersistence: (String, () -> Boolean) -> Promise<BrowserFlushReceiptJs>,
+    onQueryReloadSafety: () -> AutoReloadSafetyReport,
+    onWorkspaceUpgrade: () -> Unit,
+): (() -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    if (!hasWebFn(auth, "bindWorkspace")) return null
+    val hooks = WebPlainObject().unsafeCast<BrowserWorkspaceHooksJs>()
+    hooks.onSessionRevoked = { diagnostic, kind ->
+        onSessionRevoked(diagnostic ?: "Session expired.", kind ?: "unknown")
+    }
+    hooks.onWorkspaceUpgrade = onWorkspaceUpgrade
+    hooks.queryReloadSafety = {
+        try {
+            encodeReloadSafetyJs(onQueryReloadSafety())
+        } catch (_: Throwable) {
+            makeReloadSafetyJs(safe = false, blocker = "safety-query-error")
+        }
+    }
+    hooks.flushPersistence = { rawIntent, isCurrent ->
+        try {
+            onFlushPersistence(rawIntent ?: "") {
                 try {
-                    const token = typeof options?.confirmedSnapshotToken === "string"
-                        ? options.confirmedSnapshotToken
-                        : "";
-                    const raw = String(onQueryAutoReloadSafety(token) ?? "");
-                    if (raw.length === 0) {
-                        return { safe: true, reasons: [], saveFailure: false, retrySaveRequired: false };
-                    }
-                    if (raw.startsWith("{")) {
-                        const parsed = JSON.parse(raw);
-                        const safe = parsed?.safe === true;
-                        const reason = typeof parsed?.reason === "string" && parsed.reason.length > 0
-                            ? parsed.reason
-                            : null;
-                        return {
-                            safe,
-                            reasons: safe ? [] : (reason ? [reason] : ["workspace-unsafe"]),
-                            saveFailure: parsed?.saveFailure === true,
-                            retrySaveRequired: parsed?.retrySaveRequired === true,
-                        };
-                    }
-                    return { safe: false, reasons: [raw], saveFailure: false, retrySaveRequired: false };
-                } catch {
-                    return { safe: false, reasons: ["safety-query-error"], saveFailure: false, retrySaveRequired: false };
+                    isCurrent()
+                } catch (_: Throwable) {
+                    false
                 }
             }
-            : null,
-    });
-}""")
-private external fun activateBrowserWorkspaceLifecycle(
-    onBfCacheSession: (String, String) -> Unit,
-    onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
-    onQueryAutoReloadSafety: ((String) -> String)?,
-    onWorkspaceUpgrade: (() -> Unit)?,
-)
+        } catch (_: Throwable) {
+            Promise.resolve(makeFlushReceiptJs(confirmed = false, reason = "flush-threw"))
+        }
+    }
+    return auth.bindWorkspace(hooks)
+}
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")
-private external fun deactivateBrowserWorkspaceLifecycle()
-
-@JsFun("() => Boolean(globalThis.kodexBrowserAuth?.isRendererUnrecoverable?.())")
-private external fun isBrowserRendererUnrecoverable(): Boolean
-
-@JsFun("() => { globalThis.kodexBrowserAuth?.ensureRendererFailureListener?.(); }")
-private external fun ensureBrowserRendererFailureListener()
-
-@JsFun("(executor) => new Promise((resolve) => { executor(resolve); })")
-private external fun createFlushReceiptPromise(executor: ((JsString) -> Unit) -> Unit): Promise<JsString>
-
-private fun BrowserLocalPersistenceBarrier.flushForBrowser(rawIntent: String, current: JsAny): Promise<JsString> =
-    createFlushReceiptPromise { resolveJson ->
-        fun finish(result: BrowserPersistenceFlushResult) = resolveJson(encodeFlushReceiptJson(result).toJsString())
+private fun BrowserLocalPersistenceBarrier.flushForBrowser(
+    rawIntent: String,
+    isCurrent: () -> Boolean,
+): Promise<BrowserFlushReceiptJs> =
+    Promise { resolve, _ ->
+        fun finish(result: BrowserPersistenceFlushResult) {
+            val token = result.snapshotToken
+            val matcher: (() -> Boolean)? = if (result.confirmed && token != null) {
+                {
+                    try {
+                        matchesConfirmedSnapshot(token)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            } else {
+                null
+            }
+            resolve(makeFlushReceiptJs(result.confirmed, result.reason, matcher))
+        }
         val intent = when (rawIntent) {
             "normal" -> BrowserSaveIntent.Normal
             "verify" -> BrowserSaveIntent.Verify
             "retry-save" -> BrowserSaveIntent.RetrySave
-            else -> return@createFlushReceiptPromise finish(BrowserPersistenceFlushResult(false, "invalid-save-intent"))
+            else -> return@Promise finish(BrowserPersistenceFlushResult(false, "invalid-save-intent"))
         }
-        val deferred = launchFlushForRecovery(intent) { isCurrentWorkspaceSave(current) }
-            ?: return@createFlushReceiptPromise finish(BrowserPersistenceFlushResult(false, "persistence-unregistered"))
+        val deferred = launchFlushForRecovery(intent, isCurrent)
+            ?: return@Promise finish(BrowserPersistenceFlushResult(false, "persistence-unregistered"))
         deferred.invokeOnCompletion { error ->
             if (error != null || deferred.isCancelled) {
                 finish(BrowserPersistenceFlushResult(false, "flush-cancelled"))
@@ -2170,41 +2283,45 @@ private fun BrowserLocalPersistenceBarrier.flushForBrowser(rawIntent: String, cu
         }
     }
 
-private fun encodeFlushReceiptJson(result: BrowserPersistenceFlushResult): String = buildJsonObject {
-    put("confirmed", result.confirmed)
-    put("reason", result.reason)
-    result.snapshotToken?.let { put("snapshotToken", it.toString()) }
-}.toString()
+private fun subscribeBrowserResume(onResume: () -> Unit): (() -> Unit)? {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return null
+    return if (hasWebFn(auth, "subscribeResume")) auth.subscribeResume(onResume) else null
+}
 
-private fun encodeAutoReloadSafetyJson(report: AutoReloadSafetyReport): String = buildJsonObject {
-    put("safe", report.safe)
-    report.reason?.let { put("reason", it) }
-    if (report.saveFailure) put("saveFailure", true)
-    if (report.retrySaveRequired) put("retrySaveRequired", true)
-}.toString()
+internal fun protectBrowserDiagnostic(text: String): String {
+    val auth = WebGlobalThis.kodexBrowserAuth ?: return text
+    return if (hasWebFn(auth, "diagnosticText")) auth.diagnosticText(text) else text
+}
 
-@JsFun("(onResume) => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(onResume); }")
-private external fun setBrowserKotlinResumeHook(onResume: () -> Unit)
+private fun signOutBrowserSession(): Promise<JsString?> =
+    requireBrowserAuth().signOutDiagnostic()
 
-@JsFun("() => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(null); }")
-private external fun clearBrowserKotlinResumeHook()
+private fun browserWorkspaceExit(
+    backendInstanceId: String,
+    userId: String,
+    tenantId: String,
+    role: String,
+    kind: String,
+): JsAny {
+    val exit = WebPlainObject().unsafeCast<BrowserWorkspaceExitJs>()
+    exit.backendInstanceId = backendInstanceId
+    exit.userId = userId
+    exit.tenantId = tenantId
+    exit.role = role
+    exit.kind = kind
+    return exit
+}
 
-@JsFun("(text) => globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text")
-internal external fun protectBrowserDiagnostic(text: String): String
-
-@JsFun("() => globalThis.kodexBrowserAuth.signOutDiagnostic()")
-private external fun signOutBrowserSession(): Promise<JsString?>
-
-@JsFun("(backendInstanceId, userId, tenantId, role, kind) => ({ backendInstanceId, userId, tenantId, role, kind })")
-private external fun browserWorkspaceExit(
-    backendInstanceId: String, userId: String, tenantId: String, role: String, kind: String,
-): JsAny
-
-@JsFun("(reason, isError, clearNoticeIfAuthenticated, announceIfUnauthenticated, workspaceExit) => globalThis.kodexBrowserAuth.waitForSignIn(reason, isError, clearNoticeIfAuthenticated, announceIfUnauthenticated, workspaceExit)")
-private external fun waitForBrowserSignIn(
+private fun waitForBrowserSignIn(
     reason: String?,
     isError: Boolean,
     clearNoticeIfAuthenticated: Boolean,
     announceIfUnauthenticated: Boolean,
     workspaceExit: JsAny?,
-): Promise<JsAny?>
+): Promise<JsAny?> = requireBrowserAuth().waitForSignIn(
+    reason = reason,
+    isError = isError,
+    clearNoticeIfAuthenticated = clearNoticeIfAuthenticated,
+    announceIfUnauthenticated = announceIfUnauthenticated,
+    workspaceExit = workspaceExit,
+)

@@ -15,8 +15,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.FontLoadResult
 import androidx.compose.ui.text.platform.PreparedTypeface
 import io.github.stream29.kodex.app.ui.browser.resources.Res
+import io.github.stream29.kodex.utils.browser.BrowserStreamLimitExceededException
+import io.github.stream29.kodex.utils.browser.abortBrowserController
+import io.github.stream29.kodex.utils.browser.browserAbortSignal
+import io.github.stream29.kodex.utils.browser.browserArrayBufferLength
+import io.github.stream29.kodex.utils.browser.createBrowserAbortController
+import io.github.stream29.kodex.utils.browser.isBrowserAbortSignalAborted
+import io.github.stream29.kodex.utils.browser.readBoundedBrowserStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
@@ -29,8 +37,27 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.FontMgr
+import org.khronos.webgl.ArrayBuffer
+import org.khronos.webgl.Uint8Array
+import org.w3c.dom.CustomEvent
+import org.w3c.dom.CustomEventInit
+import org.w3c.dom.Document
+import org.w3c.dom.Location
+import org.w3c.dom.Window
+import org.w3c.dom.events.Event
+import org.w3c.dom.url.URL
+import org.w3c.fetch.RELOAD
+import org.w3c.fetch.RequestCache
+import org.w3c.fetch.Response
 import kotlin.js.JsAny
+import kotlin.js.JsBoolean
+import kotlin.js.JsName
+import kotlin.js.JsNumber
+import kotlin.js.JsString
 import kotlin.js.Promise
+import kotlin.js.toBoolean
+import kotlin.js.toDouble
+import kotlin.js.unsafeCast
 import kotlin.math.abs
 import org.jetbrains.skia.FontVariation as SkFontVariation
 import org.jetbrains.skia.Typeface as SkTypeface
@@ -212,7 +239,7 @@ internal class PreparedBrowserFontSet private constructor(
             fallbackScope.launch {
                 try {
                     val spec = font.resolve()
-                    val bytes = fetchSupplementalFont(spec).await<JsAny>()
+                    val bytes = fetchSupplementalFontDeferred(spec).await()
                     if (closed) return@launch
                     val face = parseFace(bytes, arrayBufferByteLengthJs(bytes))
                     fallbackFaces[font] = "kodex-pf-o$ownerId-${font.name}" to face
@@ -495,8 +522,8 @@ internal interface DomFontOps {
 }
 
 internal object BrowserDomFontOps : DomFontOps {
-    override fun isDomFontApiAvailable(): Boolean = isDomFontApiAvailableJs()
-    override fun hasLoadedFontFamily(family: String): Boolean = hasLoadedDomFontFamilyJs(family)
+    override fun isDomFontApiAvailable(): Boolean = isDomFontApiAvailableImpl()
+    override fun hasLoadedFontFamily(family: String): Boolean = hasLoadedDomFontFamilyImpl(family)
     override fun loadAndAddFontFace(
         family: String,
         buffer: JsAny,
@@ -505,7 +532,7 @@ internal object BrowserDomFontOps : DomFontOps {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        loadAndAddDomFontFaceJs(family, buffer, weightDescriptor, digest, onSuccess, onError)
+        loadAndAddDomFontFace(family, buffer, weightDescriptor, digest, onSuccess, onError)
     }
 
     override fun fetchAndLoadFontFace(
@@ -517,10 +544,17 @@ internal object BrowserDomFontOps : DomFontOps {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        val request = fetchSupplementalFont(url, expectedBytes, strictBytes)
-        onFontBufferJs(request, { buffer ->
-            loadAndAddFontFace(family, buffer, null, digest, onSuccess, onError)
-        }, onError)
+        val request = fetchSupplementalFontDeferred(url, expectedBytes, strictBytes)
+        supplementalFontScope.launch {
+            try {
+                val buffer = request.await()
+                loadAndAddFontFace(family, buffer, null, digest, onSuccess, onError)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                onError(failure.message ?: failure.toString())
+            }
+        }
     }
 }
 
@@ -651,7 +685,7 @@ internal object LiveBrowserFontPlatformOps : BrowserFontPlatformOps {
     override fun takeSpeculativeStartupFonts(
         specs: Map<StartupFontKind, ResolvedFontAssetSpec>,
     ): SpeculativeStartupFontsSlot? {
-        val raw = takeSpeculativeStartupFontsStateJs() ?: return null
+        val raw = takeSpeculativeStartupFontsState() ?: return null
         val rawBuffers = raw.buffers
         if (raw.ready && rawBuffers != null) {
             val extracted = extractSpeculativeBuffers(rawBuffers, specs) ?: return null
@@ -681,17 +715,17 @@ internal object LiveBrowserFontPlatformOps : BrowserFontPlatformOps {
         registerController: (JsAny) -> Unit,
         onReceivedBytes: (Int) -> Unit,
     ): ValidatedFontBuffer {
-        val controller = newAbortControllerJs()
+        val controller = createBrowserAbortController()
         registerController(controller)
         try {
-            val buffer = fetchFontArrayBufferJs(
+            val buffer = fetchFontArrayBuffer(
                 url = spec.url,
                 controller = controller,
                 expectedDecodedBytes = spec.expectedBytes,
                 strictExpectedBytes = spec.strictBytes,
                 cacheReload = cacheReload,
                 onReceivedBytes = onReceivedBytes,
-            ).await<JsAny>()
+            )
             val actualLen = arrayBufferByteLengthJs(buffer)
             check(actualLen > 0) { "Empty font buffer received for ${spec.logicalPath}." }
             if (spec.strictBytes) {
@@ -701,36 +735,29 @@ internal object LiveBrowserFontPlatformOps : BrowserFontPlatformOps {
             }
             return ValidatedFontBuffer(buffer = buffer, byteLength = actualLen, digest = spec.digest)
         } finally {
-            abortControllerJs(controller)
+            abortBrowserController(controller)
         }
     }
 
     override fun abortController(controller: JsAny) {
-        abortControllerJs(controller)
+        abortBrowserController(controller)
     }
 
     override fun donateStartupFontBuffer(logicalPath: String, buffer: JsAny) {
-        donateStartupFontBufferJs(logicalPath, buffer)
+        donateStartupFontBufferImpl(logicalPath, buffer)
     }
 
-    override suspend fun repairAsset(logicalPath: String): AssetRepairOutcome {
-        val res = repairBrowserAssetJs(logicalPath).await<BrowserAssetRepairResultJs>()
-        return AssetRepairOutcome(
-            ok = res.ok,
-            repaired = res.repaired,
-            reloadDirect = res.reloadDirect,
-            reason = res.reason,
-        )
-    }
+    override suspend fun repairAsset(logicalPath: String): AssetRepairOutcome =
+        repairBrowserAsset(logicalPath)
 
     override fun notifyFontLoadFailed() {
-        notifyFontLoadFailedJs()
+        notifyFontLoadFailedImpl()
     }
 
-    override fun scheduleFrame(callback: () -> Unit): Int = scheduleAnimationFrameJs(callback)
+    override fun scheduleFrame(callback: () -> Unit): Int = scheduleAnimationFrame(callback)
 
     override fun cancelFrame(id: Int) {
-        cancelAnimationFrameJs(id)
+        cancelAnimationFrame(id)
     }
 }
 
@@ -739,7 +766,7 @@ internal fun resolveFontAssetSpec(
     logicalPath: String,
     fallbackBytes: Int,
 ): ResolvedFontAssetSpec {
-    val meta = resolveBrowserAssetMetaJs(logicalPath)
+    val meta = resolveBrowserAssetMeta(logicalPath)
     if (meta != null && meta.bytes > 0 && meta.url.isNotEmpty()) {
         return ResolvedFontAssetSpec(
             logicalPath = logicalPath,
@@ -1243,377 +1270,535 @@ internal class DocumentBrowserFontOwner(
 
 internal val defaultDocumentBrowserFontOwner: DocumentBrowserFontOwner = DocumentBrowserFontOwner()
 
-@JsFun("(fallback) => globalThis.__kodexBootGuard?.remainingProgressDelayMs?.() ?? fallback")
-private external fun remainingBootProgressDelayMs(fallback: Double): Double
-
-private external interface BrowserAssetMetaJs : JsAny {
-    val path: String
-    val url: String
-    val sha256: String
-    val bytes: Int
-    val role: String
-    val mime: String
+@JsName("globalThis")
+internal external object ThemeGlobalThis : JsAny {
+    val window: Window?
+    val document: Document?
+    val location: Location?
+    val kodexBrowserAuth: ThemeBrowserAuthJs?
+    val __kodexBootGuard: ThemeBootGuardJs?
+    fun fetch(input: String, init: JsAny?): Promise<Response>
+    fun requestAnimationFrame(callback: (Double) -> Unit): Int
+    fun cancelAnimationFrame(handle: Int)
+    fun setTimeout(handler: () -> JsAny?, timeout: Int): Int
+    fun clearTimeout(handle: Int)
 }
 
-private external interface SpeculativeStartupFontsStateJs : JsAny {
-    val ready: Boolean
-    val buffers: JsAny?
-    val promise: Promise<JsAny?>?
+internal external interface ThemeBrowserAuthJs : JsAny {
+    fun diagnosticText(text: String): JsAny?
+    fun resolveAssetMeta(path: String): JsAny?
+    fun takeSpeculativeStartupFontsState(): JsAny?
+    fun submitStartupFontBuffer(path: String, buffer: JsAny)
+    fun onFontLoadFailed()
+    fun repairAsset(path: String): Promise<JsAny?>
+    fun fetchFontBytes(
+        url: String,
+        expectedDecodedBytes: Int,
+        strictExpectedBytes: Boolean,
+        cacheReload: Boolean,
+        signal: JsAny,
+        onReceivedBytes: (Int) -> Unit,
+    ): Promise<JsAny?>?
 }
 
-private external interface BrowserAssetRepairResultJs : JsAny {
-    val ok: Boolean
-    val repaired: Boolean
-    val reloadDirect: Boolean
-    val reason: String?
+internal external interface ThemeBootGuardJs : JsAny {
+    fun remainingProgressDelayMs(): JsAny?
 }
 
-@JsFun("""(api, bytes, ptr, n) => {
-    const mem = api?._?.memory;
-    const start = ptr >>> 0;
-    if (!mem || !(bytes instanceof ArrayBuffer) || bytes.byteLength !== n ||
-        !start || start + n > mem.buffer.byteLength) {
-        throw new RangeError("Invalid font span");
+@JsName("Object")
+private external class ThemePlainObject : JsAny
+
+@JsName("Reflect")
+internal external object ThemeReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+internal external class ThemeJsFunction : JsAny
+
+@JsName("String")
+private external fun themeJsToString(value: JsAny?): String
+
+private external interface SkikoLoadedWasmJs : JsAny { @JsName("_") val internal: SkikoInternalJs? }
+private external interface SkikoInternalJs : JsAny { val memory: SkikoMemoryJs? }
+private external interface SkikoMemoryJs : JsAny { val buffer: JsAny? }
+private external interface JsArrayBufferSize : JsAny { val byteLength: Double }
+
+@JsName("Uint8Array")
+private external class LargeOffsetUint8Array(buffer: ArrayBuffer, byteOffset: Double, length: Int) : JsAny {
+    fun set(array: Uint8Array)
+}
+
+private external interface SliceableUint8Array : JsAny { fun slice(start: Int, end: Int): Uint8Array }
+private external interface ThemeFetchInitJs : JsAny { var signal: JsAny; var cache: RequestCache }
+private external interface JsFontFaceDescriptors : JsAny { var weight: String }
+
+@JsName("FontFace")
+private external class BrowserFontFace : JsAny {
+    constructor(family: String, source: JsAny)
+    constructor(family: String, source: JsAny, descriptors: JsFontFaceDescriptors)
+    fun load(): Promise<BrowserFontFace>
+}
+
+private external interface JsFontFaceSet : JsAny {
+    fun add(face: BrowserFontFace)
+    fun values(): JsFontFaceIterator?
+    fun forEach(callback: (JsAny?) -> Unit)
+}
+private external interface JsFontFaceIterator : JsAny { fun next(): JsFontFaceIteratorResult }
+private external interface JsFontFaceIteratorResult : JsAny { val done: JsBoolean?; val value: JsAny? }
+private external interface DomFontsUpdatedDetailJs : JsAny { var family: String; var digest: String }
+
+internal data class BrowserAssetMeta(
+    val path: String,
+    val url: String,
+    val sha256: String,
+    val bytes: Int,
+    val role: String,
+    val mime: String,
+)
+
+private data class SpeculativeStartupFontsRawState(
+    val ready: Boolean,
+    val buffers: JsAny?,
+    val promise: Promise<JsAny?>?,
+)
+
+private fun remainingBootProgressDelayMs(fallback: Double): Double {
+    val guard = ThemeGlobalThis.__kodexBootGuard ?: return fallback
+    if (ThemeReflect.get(guard, "remainingProgressDelayMs") !is ThemeJsFunction) return fallback
+    val value = runCatching { (guard.remainingProgressDelayMs() as? JsNumber)?.toDouble() }.getOrNull()
+    return if (value != null && value.isFinite()) value else fallback
+}
+
+private fun skikoMemoryBufferOrNull(api: JsAny?): ArrayBuffer? =
+    runCatching { api?.unsafeCast<SkikoLoadedWasmJs>()?.internal?.memory?.buffer as? ArrayBuffer }.getOrNull()
+
+private fun copyFont(api: JsAny, bytes: JsAny, ptr: Int, n: Int) {
+    val memBuffer = skikoMemoryBufferOrNull(api)
+    val sourceBuffer = bytes as? ArrayBuffer
+    val sourceLen = browserArrayBufferLength(bytes)
+    val start = ptr.toUInt().toDouble()
+    val memByteLength = memBuffer?.unsafeCast<JsArrayBufferSize>()?.byteLength ?: 0.0
+    if (memBuffer == null || sourceBuffer == null || n <= 0 || sourceLen != n ||
+        start <= 0.0 || !memByteLength.isFinite() || start + n.toDouble() > memByteLength
+    ) {
+        throw IllegalArgumentException("Invalid font span")
     }
-    new Uint8Array(mem.buffer, start, n).set(new Uint8Array(bytes));
-}""")
-private external fun copyFont(api: JsAny, bytes: JsAny, ptr: Int, n: Int)
+    LargeOffsetUint8Array(memBuffer, start, n).set(Uint8Array(sourceBuffer))
+}
 
-@JsFun("""(api) => Boolean(api && api._ && api._.memory && api._.memory.buffer instanceof ArrayBuffer)""")
-internal external fun isSkikoReadySyncJs(api: JsAny): Boolean
+internal fun isSkikoReadySyncJs(api: JsAny): Boolean =
+    skikoMemoryBufferOrNull(api) != null
 
-@JsFun("""(api) => (api?._?.memory?.buffer instanceof ArrayBuffer) ? (api._.memory.buffer.byteLength | 0) : 0""")
-internal external fun skikoMemoryByteLengthJs(api: JsAny): Int
+internal fun skikoMemoryByteLengthJs(api: JsAny): Int =
+    skikoMemoryBufferOrNull(api)?.byteLength ?: 0
 
-@JsFun("""(path) => {
-    const meta = globalThis.kodexBrowserAuth?.resolveAssetMeta?.(path);
-    if (!meta || typeof meta.url !== "string" || typeof meta.sha256 !== "string" || typeof meta.bytes !== "number") {
-        return null;
+internal fun resolveBrowserAssetMeta(path: String): BrowserAssetMeta? {
+    val auth = ThemeGlobalThis.kodexBrowserAuth ?: return null
+    if (ThemeReflect.get(auth, "resolveAssetMeta") !is ThemeJsFunction) return null
+    val raw = runCatching { auth.resolveAssetMeta(path) }.getOrNull() ?: return null
+    val url = (ThemeReflect.get(raw, "url") as? JsString)?.toString() ?: return null
+    val sha256 = (ThemeReflect.get(raw, "sha256") as? JsString)?.toString() ?: return null
+    val bytesNum = (ThemeReflect.get(raw, "bytes") as? JsNumber)?.toDouble() ?: return null
+    if (!bytesNum.isFinite() || bytesNum < 0.0 || bytesNum > Int.MAX_VALUE.toDouble()) return null
+    val resolvedPath = (ThemeReflect.get(raw, "path") as? JsString)?.toString() ?: path
+    val role = (ThemeReflect.get(raw, "role") as? JsString)?.toString().orEmpty()
+    val mime = (ThemeReflect.get(raw, "mime") as? JsString)?.toString().orEmpty()
+    return BrowserAssetMeta(resolvedPath, url, sha256, bytesNum.toInt(), role, mime)
+}
+
+private fun takeSpeculativeStartupFontsState(): SpeculativeStartupFontsRawState? {
+    val auth = ThemeGlobalThis.kodexBrowserAuth ?: return null
+    if (ThemeReflect.get(auth, "takeSpeculativeStartupFontsState") !is ThemeJsFunction) return null
+    val state = runCatching { auth.takeSpeculativeStartupFontsState() }.getOrNull() ?: return null
+    val ready = (ThemeReflect.get(state, "ready") as? JsBoolean)?.toBoolean() == true
+    val buffers = ThemeReflect.get(state, "buffers")
+    val rawPromise = ThemeReflect.get(state, "promise")
+    val promise = if (rawPromise is Promise<*>) rawPromise.unsafeCast<Promise<JsAny?>>() else null
+    return SpeculativeStartupFontsRawState(ready = ready, buffers = buffers, promise = promise)
+}
+
+internal fun getBufferFromMapJs(buffers: JsAny?, key: String): JsAny? =
+    if (buffers == null) null else runCatching { ThemeReflect.get(buffers, key) as? ArrayBuffer }.getOrNull()
+
+internal fun arrayBufferByteLengthJs(buffer: JsAny?): Int =
+    browserArrayBufferLength(buffer)
+
+internal fun resolveDomResourceUriJs(uri: String): String {
+    val locationHref = ThemeGlobalThis.location?.href
+    val relative = if (locationHref != null && uri.startsWith(locationHref)) uri.substring(locationHref.length) else uri
+    val baseUri = ThemeGlobalThis.document?.baseURI ?: locationHref ?: return uri
+    return URL(relative, baseUri).href
+}
+
+private fun donateStartupFontBufferImpl(path: String, buffer: JsAny) {
+    val auth = ThemeGlobalThis.kodexBrowserAuth ?: return
+    if (ThemeReflect.get(auth, "submitStartupFontBuffer") !is ThemeJsFunction) return
+    runCatching { auth.submitStartupFontBuffer(path, buffer) }
+}
+
+private fun notifyFontLoadFailedImpl() {
+    val auth = ThemeGlobalThis.kodexBrowserAuth ?: return
+    if (ThemeReflect.get(auth, "onFontLoadFailed") is ThemeJsFunction) runCatching { auth.onFontLoadFailed() }
+}
+
+private suspend fun repairBrowserAsset(path: String): AssetRepairOutcome {
+    val auth = ThemeGlobalThis.kodexBrowserAuth
+    if (auth == null || ThemeReflect.get(auth, "repairAsset") !is ThemeJsFunction) {
+        return AssetRepairOutcome(ok = false, repaired = false, reloadDirect = false, reason = "repair-unavailable")
     }
-    return {
-        path: String(meta.path ?? path),
-        url: meta.url,
-        sha256: meta.sha256,
-        bytes: meta.bytes | 0,
-        role: String(meta.role ?? ""),
-        mime: String(meta.mime ?? "")
-    };
-}""")
-private external fun resolveBrowserAssetMetaJs(path: String): BrowserAssetMetaJs?
-
-@JsFun("""() => {
-    const auth = globalThis.kodexBrowserAuth;
-    if (!auth) return null;
-    if (typeof auth.takeSpeculativeStartupFontsState === "function") {
-        const state = auth.takeSpeculativeStartupFontsState();
-        if (!state) return null;
-        return {
-            ready: Boolean(state.ready),
-            buffers: state.buffers ?? null,
-            promise: state.promise ?? null
-        };
-    }
-    if (typeof auth.takeSpeculativeStartupFonts === "function") {
-        const promise = auth.takeSpeculativeStartupFonts();
-        if (!promise) return null;
-        return { ready: false, buffers: null, promise };
-    }
-    return null;
-}""")
-private external fun takeSpeculativeStartupFontsStateJs(): SpeculativeStartupFontsStateJs?
-
-@JsFun("""(buffers, key) => {
-    if (!buffers || typeof buffers !== "object") return null;
-    const value = buffers[key];
-    return value instanceof ArrayBuffer ? value : null;
-}""")
-internal external fun getBufferFromMapJs(buffers: JsAny?, key: String): JsAny?
-
-@JsFun("""(buffer) => (buffer instanceof ArrayBuffer) ? (buffer.byteLength | 0) : -1""")
-internal external fun arrayBufferByteLengthJs(buffer: JsAny?): Int
-
-@JsFun("""(uri) => new URL(uri.startsWith(location.href) ? uri.slice(location.href.length) : uri, document.baseURI).href""")
-internal external fun resolveDomResourceUriJs(uri: String): String
-
-@JsFun("() => new AbortController()")
-private external fun newAbortControllerJs(): JsAny
-
-@JsFun("(controller) => { try { controller.abort(); } catch {} }")
-private external fun abortControllerJs(controller: JsAny)
-
-@JsFun("""(path, buffer) => {
-    try {
-        globalThis.kodexBrowserAuth?.submitStartupFontBuffer?.(path, buffer);
-    } catch {}
-}""")
-private external fun donateStartupFontBufferJs(path: String, buffer: JsAny)
-
-@JsFun("""() => {
-    const auth = globalThis.kodexBrowserAuth;
-    if (typeof auth?.onFontLoadFailed === "function") {
-        auth.onFontLoadFailed();
-    } else if (typeof auth?.invalidateHandoff === "function") {
-        auth.invalidateHandoff();
-    }
-}""")
-private external fun notifyFontLoadFailedJs()
-
-@JsFun("""(path) => {
-    const repair = globalThis.kodexBrowserAuth?.repairAsset;
-    if (typeof repair !== "function") {
-        return Promise.resolve({ ok: false, repaired: false, reloadDirect: false, reason: "repair-unavailable" });
-    }
-    return Promise.resolve(repair(path)).then(
-        (res) => ({
-            ok: Boolean(res?.ok),
-            repaired: Boolean(res?.repaired),
-            reloadDirect: Boolean(res?.reloadDirect),
-            reason: typeof res?.reason === "string" ? res.reason : null
-        }),
-        (err) => ({
-            ok: false,
-            repaired: false,
-            reloadDirect: false,
-            reason: String(err?.message ?? err ?? "repair-failed")
-        })
-    );
-}""")
-private external fun repairBrowserAssetJs(path: String): Promise<BrowserAssetRepairResultJs>
-
-@JsFun("""(cb) => (typeof requestAnimationFrame === "function") ? requestAnimationFrame(() => cb()) : setTimeout(() => cb(), 16)""")
-private external fun scheduleAnimationFrameJs(cb: () -> Unit): Int
-
-@JsFun("""(id) => {
-    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
-    else clearTimeout(id);
-}""")
-private external fun cancelAnimationFrameJs(id: Int)
-
-@JsFun("""(url, controller, expectedDecodedBytes, strictExpectedBytes, cacheReload, onReceivedBytes) => (async () => {
-    const signal = controller.signal;
-    const auth = globalThis.kodexBrowserAuth;
-    const controlled = auth?.isControlledByShellSw?.() === true;
-    if (strictExpectedBytes && !controlled && auth?.manifest?.isProduction) {
-        return auth.fetchVerifiedAssetBytes(url, {
-            signal, cache: cacheReload ? "reload" : "default", onReceivedBytes
-        });
-    }
-
-    // Hot cache hit fast path: read-only ArrayBuffer from our SW object cache when controlled.
-    if (!cacheReload) {
-        try {
-            const objCacheName = auth?.shellCacheNames?.objects;
-            if (objCacheName && controlled && typeof globalThis.caches?.has === "function") {
-                if (await globalThis.caches.has(objCacheName)) {
-                    const objCache = await globalThis.caches.open(objCacheName);
-                    const cached = await objCache.match(url);
-                    if (cached) {
-                        const buf = await cached.arrayBuffer();
-                        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-                        if (buf.byteLength <= 0) throw new RangeError(url + ": Empty cached font response.");
-                        if (strictExpectedBytes && expectedDecodedBytes > 0 && buf.byteLength !== expectedDecodedBytes) {
-                            throw new RangeError(
-                                url + ": Cached font length mismatch (expected " + expectedDecodedBytes + ", got " + buf.byteLength + ")."
-                            );
-                        }
-                        onReceivedBytes(buf.byteLength | 0);
-                        return buf;
-                    }
-                }
-            }
-        } catch (err) {
-            if (err?.name === "AbortError" || err instanceof RangeError) throw err;
-            // CacheStorage unavailable or threw: fall through to network fetch.
+    return try {
+        val raw = auth.repairAsset(path).await<JsAny?>()
+        if (raw == null) {
+            AssetRepairOutcome(ok = false, repaired = false, reloadDirect = false, reason = "repair-empty")
+        } else {
+            AssetRepairOutcome(
+                ok = (ThemeReflect.get(raw, "ok") as? JsBoolean)?.toBoolean() == true,
+                repaired = (ThemeReflect.get(raw, "repaired") as? JsBoolean)?.toBoolean() == true,
+                reloadDirect = (ThemeReflect.get(raw, "reloadDirect") as? JsBoolean)?.toBoolean() == true,
+                reason = (ThemeReflect.get(raw, "reason") as? JsString)?.toString(),
+            )
         }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Throwable) {
+        AssetRepairOutcome(
+            ok = false,
+            repaired = false,
+            reloadDirect = false,
+            reason = failure.message ?: failure.toString(),
+        )
     }
+}
 
-    const fetchOptions = cacheReload ? { signal, cache: "reload" } : { signal };
-    const response = await fetch(url, fetchOptions);
-    if (!response.ok) {
-        const requestId = response.headers.get("X-Request-Id");
-        const summary = url + ": HTTP " + response.status +
-            (response.statusText ? " " + response.statusText : "") +
-            (requestId ? "; requestId: " + requestId : "");
-        let detail = "";
-        try {
-            detail = await response.text();
-        } catch (cause) {
-            throw new Error(summary + ": Could not read response.", { cause });
-        }
-        throw new Error(detail.trim() ? summary + ": " + detail : summary);
+private fun scheduleAnimationFrame(cb: () -> Unit): Int {
+    if (ThemeReflect.get(ThemeGlobalThis, "requestAnimationFrame") is ThemeJsFunction) {
+        return ThemeGlobalThis.requestAnimationFrame { cb() }
     }
+    return ThemeGlobalThis.setTimeout({ cb(); null }, 16)
+}
 
-    if (!response.body || typeof response.body.getReader !== "function") {
-        const buf = await response.arrayBuffer();
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        if (buf.byteLength <= 0) throw new RangeError(url + ": Empty font response.");
-        if (strictExpectedBytes && expectedDecodedBytes > 0 && buf.byteLength !== expectedDecodedBytes) {
-            throw new RangeError(
-                url + ": Font length mismatch (expected " + expectedDecodedBytes + ", got " + buf.byteLength + ")."
-            );
-        }
-        onReceivedBytes(buf.byteLength | 0);
-        return buf;
+private fun cancelAnimationFrame(id: Int) {
+    if (ThemeReflect.get(ThemeGlobalThis, "cancelAnimationFrame") is ThemeJsFunction) {
+        ThemeGlobalThis.cancelAnimationFrame(id)
+    } else {
+        ThemeGlobalThis.clearTimeout(id)
     }
+}
 
-    // Cold streaming read: allocate a single Uint8Array of the decoded target length and copy
-    // chunks directly via .set() without accumulating chunk arrays. Never let compressed
-    // Content-Length overwrite the decoded expected length.
-    const encoding = (response.headers.get("Content-Encoding") || "").trim().toLowerCase();
-    const isIdentity = !encoding || encoding === "identity";
-    const headerLen = isIdentity ? parseInt(response.headers.get("Content-Length") || "0", 10) : 0;
-    const identityLen = Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 0;
-    const initialAlloc = strictExpectedBytes && expectedDecodedBytes > 0
-        ? expectedDecodedBytes
-        : (identityLen > 0 ? identityLen : (expectedDecodedBytes > 0 ? expectedDecodedBytes : 0));
-
-    const reader = response.body.getReader();
-    let target = initialAlloc > 0 ? new Uint8Array(initialAlloc) : null;
-    let received = 0;
-    try {
-        while (true) {
-            const step = await reader.read();
-            if (step.done) break;
-            const chunk = step.value;
-            if (!chunk || chunk.byteLength === 0) continue;
-            const nextSize = received + chunk.byteLength;
-            if (strictExpectedBytes && expectedDecodedBytes > 0 && nextSize > expectedDecodedBytes) {
-                throw new RangeError(url + ": Font stream exceeded expected decoded length " + expectedDecodedBytes + ".");
-            }
-            if (!target) {
-                target = new Uint8Array(Math.max(65536, nextSize));
-            } else if (nextSize > target.byteLength) {
-                let cap = target.byteLength;
-                while (cap < nextSize) cap = Math.max(cap * 2, nextSize);
-                const grown = new Uint8Array(cap);
-                grown.set(target.subarray(0, received), 0);
-                target = grown;
-            }
-            target.set(chunk, received);
-            received = nextSize;
-            if (!signal.aborted) onReceivedBytes(received | 0);
-        }
-    } catch (err) {
-        try { await reader.cancel(); } catch {}
-        throw err;
-    } finally {
-        reader.releaseLock();
+private fun validateFontArrayBufferLength(
+    url: String,
+    buffer: ArrayBuffer,
+    expectedDecodedBytes: Int,
+    strictExpectedBytes: Boolean,
+): Int {
+    val len = browserArrayBufferLength(buffer)
+    if (len <= 0) throw IllegalArgumentException("$url: Empty font response.")
+    if (strictExpectedBytes && expectedDecodedBytes > 0 && len != expectedDecodedBytes) {
+        throw IllegalArgumentException("$url: Font length mismatch (expected $expectedDecodedBytes, got $len).")
     }
+    return len
+}
 
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-    if (!target || received <= 0) throw new RangeError(url + ": Empty font response.");
-    if (strictExpectedBytes && expectedDecodedBytes > 0 && received !== expectedDecodedBytes) {
-        throw new RangeError(
-            url + ": Font length mismatch (expected " + expectedDecodedBytes + ", got " + received + ")."
-        );
-    }
-
-    const exact = (target.byteOffset === 0 && target.byteLength === received && target.buffer.byteLength === received)
-        ? target
-        : target.slice(0, received);
-    if (exact.byteOffset !== 0 || exact.byteLength !== received || exact.buffer.byteLength !== received) {
-        throw new RangeError(url + ": Font buffer span mismatch.");
-    }
-    return exact.buffer;
-})()""")
-private external fun fetchFontArrayBufferJs(
+private suspend fun fetchFontArrayBuffer(
     url: String,
     controller: JsAny,
     expectedDecodedBytes: Int,
     strictExpectedBytes: Boolean,
     cacheReload: Boolean,
     onReceivedBytes: (Int) -> Unit,
-): Promise<JsAny>
+): ArrayBuffer {
+    currentCoroutineContext().ensureActive()
+    val signal = browserAbortSignal(controller)
 
-@JsFun("""() => Boolean(typeof FontFace === "function" && typeof document !== "undefined" && document.fonts && typeof document.fonts.add === "function")""")
-private external fun isDomFontApiAvailableJs(): Boolean
-
-@JsFun("""(family) => {
-    try {
-        const fontSet = typeof document !== "undefined" ? document.fonts : null;
-        if (!fontSet) return false;
-        const normalized = family.replace(/^["']|["']$/g, "");
-        for (const face of fontSet) {
-            const faceFamily = String(face?.family ?? "").replace(/^["']|["']$/g, "");
-            if (faceFamily === normalized && face.status === "loaded") return true;
+    val auth = ThemeGlobalThis.kodexBrowserAuth
+    if (auth != null && ThemeReflect.get(auth, "fetchFontBytes") is ThemeJsFunction) {
+        val gatePromise = auth.fetchFontBytes(
+            url, expectedDecodedBytes, strictExpectedBytes, cacheReload, signal, onReceivedBytes,
+        )
+        if (gatePromise != null) {
+            val raw = gatePromise.await<JsAny?>()
+            currentCoroutineContext().ensureActive()
+            val buf = raw as? ArrayBuffer
+                ?: throw IllegalStateException("$url: Gate font adapter did not return an ArrayBuffer.")
+            validateFontArrayBufferLength(url, buf, expectedDecodedBytes, strictExpectedBytes)
+            return buf
         }
-    } catch {}
-    return false;
-}""")
-private external fun hasLoadedDomFontFamilyJs(family: String): Boolean
-
-@JsFun("""(family, buffer, weightDescriptor, digest, onSuccess, onError) => {
-    let face;
-    try {
-        const options = weightDescriptor ? { weight: weightDescriptor } : undefined;
-        face = options ? new FontFace(family, buffer, options) : new FontFace(family, buffer);
-        buffer = null;
-    } catch (cause) {
-        buffer = null;
-        onError(String(cause?.message ?? cause ?? ("Could not construct FontFace " + family)));
-        return;
     }
-    face.load().then(
-        (loaded) => {
-            face = null;
-            try {
-                const fontSet = typeof document !== "undefined" ? document.fonts : null;
-                if (!fontSet || typeof fontSet.add !== "function") {
-                    onError("document.fonts is unavailable.");
-                    return;
+
+    val init = ThemePlainObject().unsafeCast<ThemeFetchInitJs>()
+    init.signal = signal
+    if (cacheReload) init.cache = RequestCache.RELOAD
+    val response = ThemeGlobalThis.fetch(url, init).await()
+    currentCoroutineContext().ensureActive()
+    if (!response.ok) {
+        val requestId = response.headers.get("X-Request-Id")
+        val summary = buildString {
+            append(url)
+            append(": HTTP ")
+            append(response.status.toInt() and 0xFFFF)
+            if (response.statusText.isNotEmpty()) {
+                append(' ')
+                append(response.statusText)
+            }
+            if (!requestId.isNullOrEmpty()) {
+                append("; requestId: ")
+                append(requestId)
+            }
+        }
+        val detail = try {
+            response.text().await().toString()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (cause: Throwable) {
+            throw IllegalStateException("$summary: Could not read response.", cause)
+        }
+        throw IllegalStateException(if (detail.trim().isNotEmpty()) "$summary: $detail" else summary)
+    }
+
+    val body = response.body
+    if (body == null || ThemeReflect.get(body, "getReader") !is ThemeJsFunction) {
+        val buf = response.arrayBuffer().await()
+        currentCoroutineContext().ensureActive()
+        if (isBrowserAbortSignalAborted(signal)) throw IllegalStateException("$url: Aborted.")
+        val len = validateFontArrayBufferLength(url, buf, expectedDecodedBytes, strictExpectedBytes)
+        onReceivedBytes(len)
+        return buf
+    }
+
+    // Cold streaming read via :utils-browser: allocate a single Uint8Array of the decoded target
+    // length and copy chunks via .set() without accumulating chunk arrays. Never let compressed
+    // Content-Length overwrite the decoded expected length.
+    val encoding = response.headers.get("Content-Encoding").orEmpty().trim().lowercase()
+    val isIdentity = encoding.isEmpty() || encoding == "identity"
+    val headerLen = if (isIdentity) {
+        response.headers.get("Content-Length")?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 0
+    } else {
+        0
+    }
+    val initialAlloc = when {
+        strictExpectedBytes && expectedDecodedBytes > 0 -> expectedDecodedBytes
+        headerLen > 0 -> headerLen
+        expectedDecodedBytes > 0 -> expectedDecodedBytes
+        else -> 0
+    }
+    val maxBytes = if (strictExpectedBytes && expectedDecodedBytes > 0) {
+        expectedDecodedBytes
+    } else {
+        Int.MAX_VALUE
+    }
+    var target: Uint8Array? = if (initialAlloc > 0) Uint8Array(initialAlloc) else null
+    var received = 0
+    try {
+        readBoundedBrowserStream(
+            stream = body,
+            maxBytes = maxBytes,
+            abortController = controller,
+        ) { chunk, _, nextSize ->
+            val chunkView = chunk.unsafeCast<Uint8Array>()
+            var currentTarget = target
+            if (currentTarget == null) {
+                currentTarget = Uint8Array(maxOf(65_536, nextSize))
+                target = currentTarget
+            } else if (nextSize > currentTarget.byteLength) {
+                var cap = currentTarget.byteLength.toLong().coerceAtLeast(1L)
+                while (cap < nextSize.toLong()) {
+                    cap = maxOf(cap * 2L, nextSize.toLong()).coerceAtMost(Int.MAX_VALUE.toLong())
                 }
-                const normalized = family.replace(/^["']|["']$/g, "");
-                let alreadyRegistered = false;
-                if (typeof fontSet[Symbol.iterator] === "function") {
-                    for (const existing of fontSet) {
-                        const existingFamily = String(existing?.family ?? "").replace(/^["']|["']$/g, "");
-                        if (existingFamily === normalized && existing.status === "loaded") {
-                            alreadyRegistered = true;
-                            break;
-                        }
+                val grown = Uint8Array(cap.toInt())
+                grown.set(currentTarget.subarray(0, received), 0)
+                currentTarget = grown
+                target = currentTarget
+            }
+            currentTarget.set(chunkView, received)
+            received = nextSize
+            if (!isBrowserAbortSignalAborted(signal)) {
+                onReceivedBytes(received)
+            }
+        }
+    } catch (overflow: BrowserStreamLimitExceededException) {
+        throw IllegalArgumentException(
+            "$url: Font stream exceeded expected decoded length $expectedDecodedBytes.",
+            overflow,
+        )
+    }
+
+    currentCoroutineContext().ensureActive()
+    if (isBrowserAbortSignalAborted(signal)) throw IllegalStateException("$url: Aborted.")
+    val finalTarget = target
+    if (finalTarget == null || received <= 0) {
+        throw IllegalArgumentException("$url: Empty font response.")
+    }
+    if (strictExpectedBytes && expectedDecodedBytes > 0 && received != expectedDecodedBytes) {
+        throw IllegalArgumentException(
+            "$url: Font length mismatch (expected $expectedDecodedBytes, got $received).",
+        )
+    }
+    val exact = if (
+        finalTarget.byteOffset == 0 &&
+        finalTarget.byteLength == received &&
+        browserArrayBufferLength(finalTarget.buffer) == received
+    ) {
+        finalTarget
+    } else {
+        finalTarget.unsafeCast<SliceableUint8Array>().slice(0, received)
+    }
+    if (
+        exact.byteOffset != 0 ||
+        exact.byteLength != received ||
+        browserArrayBufferLength(exact.buffer) != received
+    ) {
+        throw IllegalArgumentException("$url: Font buffer span mismatch.")
+    }
+    return exact.buffer
+}
+
+private fun documentFontsOrNull(): JsFontFaceSet? =
+    ThemeGlobalThis.document?.let { doc -> runCatching { ThemeReflect.get(doc, "fonts") }.getOrNull() }
+        ?.unsafeCast<JsFontFaceSet>()
+
+private fun normalizeFontFamilyName(raw: String): String {
+    var start = 0
+    var end = raw.length
+    if (start < end && (raw[start] == '"' || raw[start] == '\'')) start++
+    if (end > start && (raw[end - 1] == '"' || raw[end - 1] == '\'')) end--
+    return if (start == 0 && end == raw.length) raw else raw.substring(start, end)
+}
+
+private fun isDomFontApiAvailableImpl(): Boolean {
+    if (ThemeReflect.get(ThemeGlobalThis, "FontFace") !is ThemeJsFunction) return false
+    val fontSet = documentFontsOrNull() ?: return false
+    return ThemeReflect.get(fontSet, "add") is ThemeJsFunction
+}
+
+private fun isMatchingLoadedFontFace(face: JsAny?, normalizedFamily: String): Boolean {
+    if (face == null) return false
+    val faceFamily = normalizeFontFamilyName((ThemeReflect.get(face, "family") as? JsString)?.toString().orEmpty())
+    return faceFamily == normalizedFamily && (ThemeReflect.get(face, "status") as? JsString)?.toString() == "loaded"
+}
+
+private fun hasLoadedDomFontFamilyImpl(family: String): Boolean = try {
+    val fontSet = documentFontsOrNull()
+    if (fontSet == null) {
+        false
+    } else {
+        val normalized = normalizeFontFamilyName(family)
+        var found = false
+        if (ThemeReflect.get(fontSet, "values") is ThemeJsFunction) {
+            val iterator = fontSet.values()
+            if (iterator != null) {
+                while (true) {
+                    val step = iterator.next()
+                    if (step.done?.toBoolean() == true) break
+                    if (isMatchingLoadedFontFace(step.value, normalized)) {
+                        found = true
+                        break
                     }
                 }
-                if (!alreadyRegistered) {
-                    fontSet.add(loaded);
-                }
-                if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-                    const evt = typeof CustomEvent === "function"
-                        ? new CustomEvent("kodex-dom-fonts-updated", { detail: { family, digest } })
-                        : new Event("kodex-dom-fonts-updated");
-                    window.dispatchEvent(evt);
-                }
-                onSuccess();
-            } catch (cause) {
-                onError(String(cause?.message ?? cause ?? ("Could not register FontFace " + family)));
             }
-        },
-        (cause) => {
-            face = null;
-            onError(String(cause?.message ?? cause ?? ("Could not load FontFace " + family)));
+        } else if (ThemeReflect.get(fontSet, "forEach") is ThemeJsFunction) {
+            fontSet.forEach { face ->
+                if (!found && isMatchingLoadedFontFace(face, normalized)) found = true
+            }
         }
-    );
-}""")
-private external fun loadAndAddDomFontFaceJs(
+        found
+    }
+} catch (_: Throwable) {
+    false
+}
+
+private fun jsErrorMessage(cause: JsAny?, fallback: String): String {
+    if (cause == null) return fallback
+    if (cause is JsString) return cause.toString().ifEmpty { fallback }
+    val message = runCatching { (ThemeReflect.get(cause, "message") as? JsString)?.toString() }.getOrNull()
+    if (!message.isNullOrEmpty()) return message
+    return runCatching { themeJsToString(cause).ifEmpty { fallback } }.getOrDefault(fallback)
+}
+
+private fun loadAndAddDomFontFace(
     family: String,
     buffer: JsAny,
     weightDescriptor: String?,
     digest: String,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
-)
+) {
+    val loadPromise: Promise<BrowserFontFace> = try {
+        val face = if (weightDescriptor != null) {
+            val options = ThemePlainObject().unsafeCast<JsFontFaceDescriptors>()
+            options.weight = weightDescriptor
+            BrowserFontFace(family, buffer, options)
+        } else {
+            BrowserFontFace(family, buffer)
+        }
+        face.load()
+    } catch (cause: Throwable) {
+        onError(cause.message ?: "Could not construct FontFace $family")
+        return
+    }
+    loadPromise.then(
+        onFulfilled = { loaded ->
+            try {
+                val fontSet = documentFontsOrNull()
+                if (fontSet == null || ThemeReflect.get(fontSet, "add") !is ThemeJsFunction) {
+                    onError("document.fonts is unavailable.")
+                    return@then null
+                }
+                if (!hasLoadedDomFontFamilyImpl(family)) {
+                    fontSet.add(loaded)
+                }
+                val win = ThemeGlobalThis.window
+                if (win != null && ThemeReflect.get(win, "dispatchEvent") is ThemeJsFunction) {
+                    val evt = if (ThemeReflect.get(ThemeGlobalThis, "CustomEvent") is ThemeJsFunction) {
+                        val detail = ThemePlainObject().unsafeCast<DomFontsUpdatedDetailJs>()
+                        detail.family = family
+                        detail.digest = digest
+                        CustomEvent(BROWSER_DOM_FONTS_UPDATED_EVENT, CustomEventInit(detail = detail))
+                    } else {
+                        Event(BROWSER_DOM_FONTS_UPDATED_EVENT)
+                    }
+                    win.dispatchEvent(evt)
+                }
+                onSuccess()
+            } catch (cause: Throwable) {
+                onError(cause.message ?: "Could not register FontFace $family")
+            }
+            null
+        },
+        onRejected = { cause ->
+            onError(jsErrorMessage(cause, "Could not load FontFace $family"))
+            null
+        },
+    )
+}
 
 // Math is requested independently by the DOM and Skia. Share the in-flight bytes only.
-private val pendingFonts = mutableMapOf<String, Promise<JsAny>>()
+private val supplementalFontScope = MainScope()
+private val pendingFonts = mutableMapOf<String, Deferred<ArrayBuffer>>()
 
-private fun fetchSupplementalFont(spec: ResolvedFontAssetSpec): Promise<JsAny> =
-    fetchSupplementalFont(spec.url, spec.expectedBytes, spec.strictBytes)
+private fun fetchSupplementalFontDeferred(spec: ResolvedFontAssetSpec): Deferred<ArrayBuffer> =
+    fetchSupplementalFontDeferred(spec.url, spec.expectedBytes, spec.strictBytes)
 
-private fun fetchSupplementalFont(url: String, bytes: Int, strict: Boolean): Promise<JsAny> =
+private fun fetchSupplementalFontDeferred(url: String, bytes: Int, strict: Boolean): Deferred<ArrayBuffer> =
     pendingFonts.getOrPut(url) {
-        val request = fetchFontArrayBufferJs(url, newAbortControllerJs(), bytes, strict, false) {}
-        onFontBufferJs(request, { pendingFonts.remove(url) }, { pendingFonts.remove(url) })
-        request
+        val deferred = supplementalFontScope.async {
+            val controller = createBrowserAbortController()
+            try {
+                fetchFontArrayBuffer(
+                    url = url,
+                    controller = controller,
+                    expectedDecodedBytes = bytes,
+                    strictExpectedBytes = strict,
+                    cacheReload = false,
+                    onReceivedBytes = {},
+                )
+            } finally {
+                abortBrowserController(controller)
+            }
+        }
+        deferred.invokeOnCompletion {
+            if (pendingFonts[url] === deferred) pendingFonts.remove(url)
+        }
+        deferred
     }
-
-@JsFun("""(request, success, failure) => { request.then(success, e => failure(String(e))); }""")
-private external fun onFontBufferJs(request: Promise<JsAny>, success: (JsAny) -> Unit, failure: (String) -> Unit)

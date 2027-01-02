@@ -35,6 +35,7 @@ class ArchitecturePlugin : Plugin<Project> {
     }
 
     private fun Project.aggregate() {
+        configureJsNodeCommand()
         val incoming = configurations.create("architectureManifests") {
             isCanBeConsumed = false
             isTransitive = false
@@ -94,6 +95,8 @@ class ArchitecturePlugin : Plugin<Project> {
                 val kind = when {
                     bucket.contains("test") -> "test"
                     name == "webDistribution" || name == "adminWebDistribution" || name == "sqliteWebAssets" ||
+                        name == "browserBootAssets" || name == "browserGateAssets" || name == "browserWorkerAssets" ||
+                        name == "diagramAssets" || name == "previewHeadAssets" || name == "sqliteWorkerAssets" ||
                         name.startsWith("cliRelease") -> "asset"
                     listOf("api", "implementation", "compileonly", "runtimeonly").any(bucket::endsWith) -> "production"
                     else -> null

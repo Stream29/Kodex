@@ -16,6 +16,8 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as Dialog
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserGlobal
+import io.github.stream29.kodex.app.web.renderer.ui.JsFunctionClass
 import io.github.stream29.kodex.app.web.renderer.ui.WithSettingsEditorHost
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -42,6 +44,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.js.JsAny
 
 internal val LocalSettingsVisualScope = staticCompositionLocalOf { false }
 
@@ -134,16 +137,27 @@ internal fun rememberBrowserIdCopy(
     }
 }
 
-@JsFun(
-    """(value, done, onUnavailable) => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(value).then(() => done(true), () => done(false));
-            } else { done(onUnavailable()); }
-        } catch (_) { done(false); }
-    }""",
-)
-internal external fun copyWebClipboard(value: String, done: (Boolean) -> Unit, onUnavailable: () -> Boolean)
+internal fun copyWebClipboard(value: String, done: (Boolean) -> Unit, onUnavailable: () -> Boolean) {
+    try {
+        val clipboard = BrowserGlobal.navigator?.clipboard
+        if (clipboard != null && clipboard.writeTextRef is JsFunctionClass) {
+            clipboard.writeText(value).then<JsAny?>(
+                onFulfilled = {
+                    done(true)
+                    null
+                },
+                onRejected = {
+                    done(false)
+                    null
+                },
+            )
+        } else {
+            done(onUnavailable())
+        }
+    } catch (_: Throwable) {
+        done(false)
+    }
+}
 
 @Composable
 internal fun BrowserSignOutConfirmation(signOut: BrowserSignOutAction) {

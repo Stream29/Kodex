@@ -92,7 +92,11 @@ internal object HtmlPreviewBundler {
         require(maxAssets >= 0 && maxBytes in 0..Int.MAX_VALUE.toLong())
         val context = BundleContext(environmentId, htmlBundleRoot, port, maxAssets, maxBytes)
         val processed = context.rewriteHtml(htmlPath, htmlText)
-        return HtmlPreviewBundle(injectPreviewPolicy(processed), context.warnings(), context.warningsTruncated)
+        return HtmlPreviewBundle(
+            injectPreviewPolicy(processed) { port.htmlHeadRestoreScript },
+            context.warnings(),
+            context.warningsTruncated,
+        )
     }
 
     private class BundleContext(
@@ -961,7 +965,24 @@ internal object HtmlPreviewBundler {
         }
     }
 
-    private fun injectPreviewPolicy(processed: String): String {
+    internal fun validateHeadRestoreScript(script: String): String {
+        require(script.isNotBlank()) { "HTML preview head restore script must not be blank." }
+        require('\u0000' !in script) { "HTML preview head restore script contains forbidden NUL byte." }
+        require('\r' !in script) { "HTML preview head restore script contains forbidden CR character." }
+        require(!script.contains("</script", ignoreCase = true)) {
+            "HTML preview head restore script contains forbidden '</script' sequence."
+        }
+        require("<!--" !in script) { "HTML preview head restore script contains forbidden '<!--' sequence." }
+        require(!script.trimStart().startsWith("<script", ignoreCase = true)) {
+            "HTML preview head restore script must be a tag-free script body."
+        }
+        return script
+    }
+
+    internal fun injectPreviewPolicy(
+        processed: String,
+        headRestoreScript: () -> String,
+    ): String {
         var cursor = skipPrologueTrivia(processed, if (processed.startsWith('\uFEFF')) 1 else 0)
         val doctypeEnd = skipDoctype(processed, cursor)
         if (doctypeEnd != null) {
@@ -978,7 +999,8 @@ internal object HtmlPreviewBundler {
         if (htmlHoisted.isEmpty() && headHoisted.isEmpty()) {
             return processed.substring(0, prefixEnd) + Meta + processed.substring(prefixEnd)
         }
-        return buildString(processed.length + Meta.length + HeadAttributeRestoreScript.length + 64) {
+        val restoreScriptBody = if (headHoisted.isNotEmpty()) validateHeadRestoreScript(headRestoreScript()) else null
+        return buildString(processed.length + Meta.length + (restoreScriptBody?.length ?: 0) + 80) {
             var copyCursor = 0
             if (htmlTag != null && htmlHoisted.isNotEmpty()) {
                 append(processed, copyCursor, htmlTag.start)
@@ -995,19 +1017,14 @@ internal object HtmlPreviewBundler {
             if (htmlHoisted.isNotEmpty()) {
                 append("<html").append(htmlHoisted).append('>')
             }
-            if (headHoisted.isNotEmpty()) {
+            if (restoreScriptBody != null) {
                 append("<template><div").append(headHoisted).append("></div></template>")
-                append(HeadAttributeRestoreScript)
+                append("<script>").append(restoreScriptBody).append("</script>")
             }
             append(processed, prefixEnd, processed.length)
         }
     }
 
-    private const val HeadAttributeRestoreScript =
-        "<script>(function(){var s=document.currentScript,t=s&&s.previousElementSibling,h=s&&s.parentNode;" +
-            "var e=t&&t.content&&t.content.firstElementChild;if(h&&e){var a=e.attributes;" +
-            "while(a.length){var n=a[0];e.removeAttributeNode(n);h.setAttributeNode(n);}}" +
-            "if(t)t.remove();if(s)s.remove();})();</script>"
     private val htmlSpace = Regex("""[\t\n\f\r ]+""")
     private const val Attributes = """(?:[^<>"']|"[^"]*"|'[^']*')*"""
     private val htmlTokens = Regex(

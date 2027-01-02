@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.web.renderer.ui
 
 import io.github.stream29.kodex.app.ui.compose.SceneFocusScope
-import kotlin.js.js
 
 internal object BrowserWorkspaceInteractionTracker {
     private val activeCompositions = mutableSetOf<Any>()
@@ -47,5 +46,7 @@ internal object BrowserWorkspaceInteractionTracker {
 public actual fun readBrowserWorkspaceInteractionSnapshot(): BrowserWorkspaceInteractionSnapshot =
     BrowserWorkspaceInteractionTracker.snapshot()
 
-private fun browserMonotonicNowMs(): Double =
-    js("(typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now()")
+private fun browserMonotonicNowMs(): Double {
+    val perf = BrowserGlobal.performance
+    return if (perf != null && perf.nowRef is JsFunctionClass) perf.now() else JsDateGlobal.now()
+}

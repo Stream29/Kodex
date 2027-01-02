@@ -16,12 +16,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.web.renderer.ui.BrowserFocusHost
 import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.ActiveElementRoot
+import io.github.stream29.kodex.app.web.renderer.ui.MessagePortErrorExt
+import io.github.stream29.kodex.app.web.renderer.ui.deepActiveElement
+import io.github.stream29.kodex.app.web.renderer.ui.jsObj
+import io.github.stream29.kodex.app.web.renderer.ui.randomBase64Nonce24
+import io.github.stream29.kodex.app.web.renderer.ui.randomPositive52BitDouble
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.web.renderer.ui.isDarkSurface
 import kotlin.js.JsAny
+import kotlin.js.JsArray
+import kotlin.js.JsBoolean
+import kotlin.js.JsNumber
+import kotlin.js.JsString
+import kotlin.js.get
+import kotlin.js.set
+import kotlin.js.toBoolean
+import kotlin.js.toDouble
+import kotlin.js.unsafeCast
+import kotlinx.browser.document
+import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
+import org.w3c.dom.HTMLCanvasElement
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLIFrameElement
+import org.w3c.dom.MessageChannel
+import org.w3c.dom.MessageEvent
+import org.w3c.dom.MessagePort
+import org.w3c.dom.PageTransitionEvent
+import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
 
 /** Source and origin are snapshots of one fence, independent of cache entries and drawer layout. */
@@ -141,7 +164,7 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
         val port = remember {
             lateinit var mounted: MermaidViewerPort
             fun active() = viewer.bridge === mounted && viewer.error == null
-            mounted = createMermaidViewerPort(MermaidViewerDocument, background, {
+            mounted = createMermaidViewerPort(::buildMermaidViewerSrcdoc, background, {
                 if (active() && visible && viewer.diagramVisible && viewer.placement.bounds() != null) latestClose()
             }, { code ->
                 if (active()) viewer.rendered(code)
@@ -188,7 +211,7 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
     }
 }
 
-internal external interface MermaidViewerPort : JsAny {
+internal interface MermaidViewerPort {
     val frame: HTMLIFrameElement
     fun begin(background: String): Double
     fun display(sequence: Double, svg: String)
@@ -197,145 +220,317 @@ internal external interface MermaidViewerPort : JsAny {
     fun close()
 }
 
+private external interface ViewerAttachMsg : JsAny {
+    var type: String
+    var viewerGen: Double
+    var renderSeq: Double
+    var themeBg: String
+    var minScale: Double
+    var maxScale: Double
+    var stepFactor: Double
+    var wheelDecay: Double
+    var minUsableViewportCssPx: Double
+    var wheelLinePx: Double
+}
+
+private external interface ViewerSetVisibleMsg : JsAny {
+    var type: String
+    var viewerGen: Double
+    var renderSeq: Double
+    var themeBg: String
+    var visible: Boolean
+    var showId: Double
+}
+
+private external interface ViewerDisplayMsg : JsAny {
+    var type: String
+    var viewerGen: Double
+    var renderSeq: Double
+    var themeBg: String
+    var svg: String
+}
+
+private external interface ViewerActionMsg : JsAny {
+    var type: String
+    var viewerGen: Double
+    var renderSeq: Double
+    var themeBg: String
+    var action: String
+}
+
+private external interface ViewerReplyJs : JsAny {
+    val type: JsAny?
+    val viewerGen: JsAny?
+    val renderSeq: JsAny?
+    val themeBg: JsAny?
+    val showId: JsAny?
+    val usable: JsAny?
+    val scale: JsAny?
+}
+
 // One port per mounting. A newer render invalidates a pending display but not Escape on the old picture.
-@JsFun("""(template, background, requestClose, result, viewport) => {
-    const frame = document.createElement('iframe');
-    frame.setAttribute('sandbox', 'allow-scripts');
-    frame.setAttribute('data-kodex-mermaid', 'viewer');
-    frame.setAttribute('referrerpolicy','no-referrer');
-    frame.title = 'Mermaid diagram';
-    frame.style.cssText = 'display:block;width:100%;height:100%;border:0;visibility:hidden';
-    frame.style.backgroundColor = background;
-    frame.tabIndex = -1;
-    const random = crypto.getRandomValues(new Uint32Array(2));
-    const viewerGen = (random[0] & 0xfffff) * 4294967296 + random[1] + 1;
-    const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))));
-    let port, ready = false, closed = false, visible = false, pending, displayed = 0, timer, frozen = false;
-    let sequence = 0, showId = 0;
-    let version = {viewerGen, renderSeq:1, themeBg:background};
-    function close() {
-        closed = true;
-        pending = null;
-        clearTimeout(timer);
-        frame.onload = null;
-        port?.close();
-        removeEventListener('pagehide', hide);
-        removeEventListener('pageshow', show);
-    }
-    function hide(event) {
-        if (!event.persisted) return close();
-        // Both ends of the channel survive in bfcache. Suspend only the outstanding deadline.
-        frozen = true;
-        clearTimeout(timer);
-    }
-    function show(event) {
-        if (!event.persisted || !frozen) return;
-        frozen = false;
-        if (timer != null) timeout();
-    }
-    function fail(code) {
-        if (closed) return;
-        close();
-        result(code);
-    }
-    function cancelTimeout() {
-        clearTimeout(timer);
-        timer = null;
-    }
-    function timeout() {
-        clearTimeout(timer);
-        timer = frozen ? 0 : setTimeout(() => fail('TIMEOUT'), 10000);
-    }
-    function flush() {
-        if (!ready || closed) return;
-        port.postMessage({...version, type:'setVisible', visible, showId});
-        if (pending) {
-            timeout();
-            port.postMessage({...version, type:'display', svg:pending});
-            pending = null;
-        }
-    }
-    frame.onload = () => {
-        if (closed) return;
-        if (port) return fail('BOOT');
-        const channel = new MessageChannel();
-        port = channel.port1;
-        port.onmessageerror = () => fail('INVALID_OUTPUT');
-        port.onmessage = ({data}) => {
-            if (closed || data?.viewerGen !== viewerGen) return;
-            if (!ready && data.type === 'viewerReady') {
-                cancelTimeout();
-                ready = true;
-                return flush();
-            }
-            if (!ready) return;
-            if (data.type === 'requestClose') {
-                if (visible && frame.isConnected && frame.getRootNode().activeElement === frame) requestClose();
-                return;
-            }
-            if (data.renderSeq !== version.renderSeq || data.themeBg !== version.themeBg) return;
-            if (data.type === 'viewerError') return fail('INVALID_OUTPUT');
-            if (data.type === 'viewport' && visible && data.showId === showId &&
-                displayed > 0 && displayed === sequence && typeof data.usable === 'boolean') {
-                return viewport(data.usable);
-            }
-            if (data.type === 'displayed' && Number.isFinite(data.scale) && data.scale > 0) {
-                cancelTimeout();
-                displayed = data.renderSeq;
-                result(null);
-            }
-        };
-        frame.contentWindow.postMessage({...version, type:'attach'}, '*', [channel.port2]);
-    };
-    frame.srcdoc = template.replaceAll('__NONCE__', nonce);
-    return {
-        frame, close,
-        begin(themeBg) {
-            if (closed) return 0;
-            if (!sequence) {
-                addEventListener('pagehide', hide);
-                addEventListener('pageshow', show);
-                if (!ready) timeout();
-            }
-            if (ready) cancelTimeout();
-            pending = null;
-            version = {viewerGen, renderSeq:++sequence, themeBg};
-            return sequence;
-        },
-        display(seq, svg) {
-            if (closed || seq !== sequence || seq <= displayed) return;
-            pending = svg;
-            flush();
-        },
-        setVisible(value) {
-            if (closed || value === visible) return;
-            visible = value;
-            if (visible) ++showId;
-            else viewport(false);
-            flush();
-        },
-        view(action) {
-            if (!closed && ready && visible && frame.isConnected && displayed > 0 && displayed === sequence) {
-                port.postMessage({...version, type:'view', action});
-            }
-        }
-    };
-}""")
-internal external fun createMermaidViewerPort(
-    template: String,
+internal fun createMermaidViewerPort(
+    buildSrcdoc: (String) -> String,
     background: String,
     requestClose: () -> Unit,
     result: (String?) -> Unit,
     viewport: (Boolean) -> Unit,
-): MermaidViewerPort
+): MermaidViewerPort = BrowserMermaidViewerPort(buildSrcdoc, background, requestClose, result, viewport)
 
-@JsFun("(event) => event.composedPath()[0] instanceof HTMLCanvasElement")
-internal external fun isEnvironmentCanvasKey(event: KeyboardEvent): Boolean
+private class BrowserMermaidViewerPort(
+    buildSrcdoc: (String) -> String,
+    initialBackground: String,
+    private val requestClose: () -> Unit,
+    private val result: (String?) -> Unit,
+    private val viewport: (Boolean) -> Unit,
+) : MermaidViewerPort {
+    override val frame: HTMLIFrameElement = (document.createElement("iframe") as HTMLIFrameElement).apply {
+        setAttribute("sandbox", "allow-scripts")
+        setAttribute("data-kodex-mermaid", "viewer")
+        setAttribute("referrerpolicy", "no-referrer")
+        title = "Mermaid diagram"
+        style.cssText = "display:block;width:100%;height:100%;border:0;visibility:hidden"
+        style.backgroundColor = initialBackground
+        tabIndex = -1
+    }
 
-@JsFun("""() => {
-    if (!document.hasFocus()) return null;
-    let focused = document.activeElement;
-    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
-    return focused === document.body || focused instanceof HTMLCanvasElement ? focused : null;
-}""")
-internal external fun environmentFocusHost(): HTMLElement?
+    private val viewerGen: Double = randomPositive52BitDouble()
+    private var port: MessagePort? = null
+    private var ready: Boolean = false
+    private var closed: Boolean = false
+    private var visible: Boolean = false
+    private var pending: String? = null
+    private var displayed: Double = 0.0
+    private var timer: Int? = null
+    private var deadlineActive: Boolean = false
+    private var frozen: Boolean = false
+    private var sequence: Double = 0.0
+    private var showId: Double = 0.0
+    private var versionRenderSeq: Double = 1.0
+    private var versionThemeBg: String = initialBackground
+    private var lifecycleListening: Boolean = false
+
+    private val onHide: (Event) -> Unit = { event ->
+        val persisted = (event as? PageTransitionEvent)?.persisted == true
+        if (!persisted) {
+            close()
+        } else {
+            // Both ends of the channel survive in bfcache. Suspend only the outstanding deadline.
+            frozen = true
+            timer?.let(window::clearTimeout)
+            timer = null
+        }
+    }
+
+    private val onShow: (Event) -> Unit = { event ->
+        val persisted = (event as? PageTransitionEvent)?.persisted == true
+        if (persisted && frozen) {
+            frozen = false
+            if (deadlineActive) scheduleTimeout()
+        }
+    }
+
+    init {
+        val nonce = randomBase64Nonce24()
+        frame.onload = {
+            if (!closed) {
+                if (port != null) {
+                    fail("BOOT")
+                } else {
+                    val channel = MessageChannel()
+                    val p1 = channel.port1
+                    port = p1
+                    p1.unsafeCast<MessagePortErrorExt>().onmessageerror = { fail("INVALID_OUTPUT") }
+                    p1.onmessage = onMessage@{ event: MessageEvent ->
+                        if (closed) return@onMessage
+                        val rawData = event.data ?: return@onMessage
+                        val data = rawData.unsafeCast<ViewerReplyJs>()
+                        val replyGen = (data.viewerGen as? JsNumber)?.toDouble()
+                        if (replyGen != viewerGen) return@onMessage
+                        val msgType = (data.type as? JsString)?.toString()
+                        if (!ready && msgType == "viewerReady") {
+                            cancelTimeout()
+                            ready = true
+                            flush()
+                            return@onMessage
+                        }
+                        if (!ready) return@onMessage
+                        if (msgType == "requestClose") {
+                            if (visible && frame.isConnected && frame.getRootNode().unsafeCast<ActiveElementRoot>().activeElement === frame) {
+                                requestClose()
+                            }
+                            return@onMessage
+                        }
+                        val replySeq = (data.renderSeq as? JsNumber)?.toDouble()
+                        val replyBg = (data.themeBg as? JsString)?.toString()
+                        if (replySeq != versionRenderSeq || replyBg != versionThemeBg) return@onMessage
+                        if (msgType == "viewerError") {
+                            fail("INVALID_OUTPUT")
+                            return@onMessage
+                        }
+                        if (msgType == "viewport" && visible &&
+                            (data.showId as? JsNumber)?.toDouble() == showId &&
+                            displayed > 0.0 && displayed == sequence
+                        ) {
+                            val usable = (data.usable as? JsBoolean)?.toBoolean()
+                            if (usable != null) viewport(usable)
+                            return@onMessage
+                        }
+                        val scale = (data.scale as? JsNumber)?.toDouble()
+                        if (msgType == "displayed" && scale != null && scale.isFinite() && scale > 0.0) {
+                            cancelTimeout()
+                            displayed = versionRenderSeq
+                            result(null)
+                        }
+                    }
+                    val contentWindow = frame.contentWindow
+                    if (contentWindow == null) {
+                        fail("BOOT")
+                    } else {
+                        val transfer = JsArray<JsAny>()
+                        transfer[0] = channel.port2
+                        contentWindow.postMessage(
+                            jsObj<ViewerAttachMsg> { msg ->
+                                msg.type = "attach"
+                                msg.viewerGen = viewerGen
+                                msg.renderSeq = versionRenderSeq
+                                msg.themeBg = versionThemeBg
+                                msg.minScale = MediaViewportConstants.MinScale
+                                msg.maxScale = MediaViewportConstants.MaxScale
+                                msg.stepFactor = MediaViewportConstants.StepFactor
+                                msg.wheelDecay = MediaViewportConstants.WheelDecay
+                                msg.minUsableViewportCssPx = MediaViewportConstants.MinUsableViewportCssPx
+                                msg.wheelLinePx = MediaViewportConstants.WheelLinePx
+                            },
+                            "*",
+                            transfer,
+                        )
+                    }
+                }
+            }
+        }
+        frame.srcdoc = buildSrcdoc(nonce)
+    }
+
+    private fun cancelTimeout() {
+        timer?.let(window::clearTimeout)
+        timer = null
+        deadlineActive = false
+    }
+
+    private fun scheduleTimeout() {
+        timer?.let(window::clearTimeout)
+        timer = null
+        deadlineActive = true
+        if (!frozen) {
+            timer = window.setTimeout({
+                fail("TIMEOUT")
+                null
+            }, 10_000)
+        }
+    }
+
+    private fun fail(code: String) {
+        if (closed) return
+        close()
+        result(code)
+    }
+
+    private fun flush() {
+        val activePort = port
+        if (!ready || closed || activePort == null) return
+        activePort.postMessage(
+            jsObj<ViewerSetVisibleMsg> { msg ->
+                msg.type = "setVisible"
+                msg.viewerGen = viewerGen
+                msg.renderSeq = versionRenderSeq
+                msg.themeBg = versionThemeBg
+                msg.visible = visible
+                msg.showId = showId
+            },
+        )
+        val pendingSvg = pending
+        if (pendingSvg != null) {
+            scheduleTimeout()
+            activePort.postMessage(
+                jsObj<ViewerDisplayMsg> { msg ->
+                    msg.type = "display"
+                    msg.viewerGen = viewerGen
+                    msg.renderSeq = versionRenderSeq
+                    msg.themeBg = versionThemeBg
+                    msg.svg = pendingSvg
+                },
+            )
+            pending = null
+        }
+    }
+
+    override fun begin(background: String): Double {
+        if (closed) return 0.0
+        if (sequence == 0.0) {
+            window.addEventListener("pagehide", onHide)
+            window.addEventListener("pageshow", onShow)
+            lifecycleListening = true
+            if (!ready) scheduleTimeout()
+        }
+        if (ready) cancelTimeout()
+        pending = null
+        sequence += 1.0
+        versionRenderSeq = sequence
+        versionThemeBg = background
+        return sequence
+    }
+
+    override fun display(sequence: Double, svg: String) {
+        if (closed || sequence != this.sequence || sequence <= displayed) return
+        pending = svg
+        flush()
+    }
+
+    override fun setVisible(visible: Boolean) {
+        if (closed || visible == this.visible) return
+        this.visible = visible
+        if (visible) showId += 1.0
+        else viewport(false)
+        flush()
+    }
+
+    override fun view(action: String) {
+        val activePort = port
+        if (!closed && ready && visible && frame.isConnected && displayed > 0.0 && displayed == sequence && activePort != null) {
+            activePort.postMessage(
+                jsObj<ViewerActionMsg> { msg ->
+                    msg.type = "view"
+                    msg.viewerGen = viewerGen
+                    msg.renderSeq = versionRenderSeq
+                    msg.themeBg = versionThemeBg
+                    msg.action = action
+                },
+            )
+        }
+    }
+
+    override fun close() {
+        closed = true
+        pending = null
+        cancelTimeout()
+        frame.onload = null
+        port?.close()
+        if (lifecycleListening) {
+            window.removeEventListener("pagehide", onHide)
+            window.removeEventListener("pageshow", onShow)
+            lifecycleListening = false
+        }
+    }
+}
+
+internal fun isEnvironmentCanvasKey(event: KeyboardEvent): Boolean {
+    val path = event.composedPath()
+    return path.length > 0 && path[0] is HTMLCanvasElement
+}
+
+internal fun environmentFocusHost(): HTMLElement? {
+    if (!document.hasFocus()) return null
+    val focused = deepActiveElement() ?: return null
+    return if (focused === document.body || focused is HTMLCanvasElement) focused else null
+}

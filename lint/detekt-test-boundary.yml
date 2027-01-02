@@ -26,10 +26,15 @@ spec-api:
       # Application hosts, executables, and UI renderers.
       - 'app/admin-backend/'
       - 'app/admin-web/'
+      - 'app/browser-boot/'
       - 'app/cloud-backend/'
       - 'app/web/'
+      - 'app/web/diagram/'
+      - 'app/web/gate/'
+      - 'app/web/preview-head/'
       - 'app/web/renderer/'
       - 'app/web/theme/'
+      - 'app/web/worker/'
       - 'app/cli/'
       # Real database, Redis, and persistence host adapters.
       - 'agent-core/storage/postgres/'

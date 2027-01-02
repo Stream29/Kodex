@@ -14,11 +14,13 @@ import org.gradle.api.attributes.Usage
 import org.gradle.api.file.ArchiveOperations
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
@@ -51,6 +53,11 @@ dependencies {
     add(sqliteWebAssets.name, project(path = ":utils-sqlite", configuration = "sqliteWebAssetsElements"))
 }
 
+val browserBootAssets = registerAssetConsumer("browserBootAssets", ":app-browser-boot", "browserBootAssetsElements")
+val browserGateAssets = registerAssetConsumer("browserGateAssets", ":app-web-gate", "browserGateAssetsElements")
+val browserWorkerAssets = registerAssetConsumer("browserWorkerAssets", ":app-web-worker", "browserWorkerAssetsElements")
+val previewHeadAssets = registerAssetConsumer("previewHeadAssets", ":app-web-preview-head", "previewHeadAssetsElements")
+
 val prepareMermaidAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidAssets") {
     destination.set(layout.buildDirectory.dir("generated/web-mermaid"))
 }
@@ -63,9 +70,13 @@ kotlin {
     }
     sourceSets {
         wasmJsMain {
+            resources.exclude("index.html", "browser-auth.js", "sw.js")
             resources.srcDir(sqliteWebAssets)
             resources.srcDir(prepareMermaidAssets.flatMap { it.destination })
-            dependencies { implementation(project(":utils-local-storage")) }
+            dependencies {
+                implementation(project(":utils-browser"))
+                implementation(project(":utils-local-storage"))
+            }
         }
         commonMain.dependencies {
             implementation(project(":frontend-component-application-viewmodel"))
@@ -90,8 +101,31 @@ val generateWebVersion = tasks.register<GenerateKodexVersion>("generateWebVersio
     packageName.set("io.github.stream29.kodex.app.web")
     outputFile.set(layout.buildDirectory.file("generated/version/WebVersion.kt"))
 }
+val generateEmbeddedPreviewHeadScript = tasks.register<GenerateEmbeddedJsSourceTask>("generateEmbeddedPreviewHeadScript") {
+    scriptFile.set(layout.file(previewHeadAssets.flatMap { it.elements }.map { files -> files.single().asFile }))
+    packageName.set("io.github.stream29.kodex.app.web")
+    propertyName.set("EmbeddedPreviewHeadScript")
+    mode.set("inline-html-script")
+    outputFile.set(layout.buildDirectory.file("generated/preview-head/EmbeddedPreviewHeadScript.kt"))
+}
 kotlin.sourceSets.named("wasmJsMain") {
     kotlin.srcDir(generateWebVersion.map { it.outputFile.get().asFile.parentFile })
+    kotlin.srcDir(generateEmbeddedPreviewHeadScript.map { it.outputFile.get().asFile.parentFile })
+}
+
+val injectWebBootTemplate = tasks.register<InjectInlineBootScriptTask>("injectWebBootTemplate") {
+    templateFile.set(layout.projectDirectory.file("src/wasmJsMain/resources/index.html"))
+    bootScriptFile.set(layout.file(browserBootAssets.flatMap { it.elements }.map { files -> files.single().asFile }))
+    slotAnchor.set(WEB_BOOT_GUARD_SLOT_ANCHOR)
+    outputFile.set(layout.buildDirectory.file("generated/web-boot-template/index.html"))
+}
+
+tasks.named<Copy>("wasmJsProcessResources") {
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    from(injectWebBootTemplate.flatMap { it.outputFile })
+    from(browserGateAssets) {
+        rename { "browser-auth.js" }
+    }
 }
 
 val webVersion = tasks.register("webVersion") {
@@ -304,20 +338,18 @@ object WebShellBuildSupport {
     }
 
     const val ManifestSchemaVersion: Int = 1
-    const val RendererVersion: String = "1"
+    const val RendererVersion: String = "2"
     const val FontFingerprintAlgorithmVersion: String = "sha256-v1"
     const val ThemeFontPrefix: String = "composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/"
     const val KatexFontPrefix: String = "composeResources/com.hrm.latex.fonts.katex.resources/font/"
 
     val SqliteFileNames: List<String> = listOf(
-        "kodex-sqlite-client.js",
         "kodex-sqlite-runtime.js",
         "kodex-sqlite.worker.js",
         "sqlite3.wasm",
     )
 
     val SqliteRoleByFileName: Map<String, String> = mapOf(
-        "kodex-sqlite-client.js" to "sqlite-client",
         "kodex-sqlite-runtime.js" to "sqlite-runtime",
         "kodex-sqlite.worker.js" to "sqlite-worker",
         "sqlite3.wasm" to "sqlite-wasm",
@@ -355,7 +387,6 @@ object WebShellBuildSupport {
         "mermaid-engine",
         "service-worker",
         "skiko-wasm",
-        "sqlite-client",
         "sqlite-runtime",
         "sqlite-wasm",
         "sqlite-worker",
@@ -568,16 +599,25 @@ object WebShellBuildSupport {
     }
 
     fun verifySqliteRelativeClosure(sqliteDir: File) {
-        val client = sqliteDir.resolve("kodex-sqlite-client.js").readText(Charsets.UTF_8)
-        check(client.contains("./kodex-sqlite.worker.js") && client.contains("import.meta.url")) {
-            "SQLite client must resolve ./kodex-sqlite.worker.js relative to import.meta.url"
-        }
-        check(!client.contains("'/kodex-sqlite") && !client.contains("\"/kodex-sqlite")) {
-            "SQLite client must not hardcode root-absolute SQLite URLs"
+        val actualFiles = sqliteDir.walkTopDown()
+            .filter { it.isFile }
+            .map { it.relativeTo(sqliteDir).invariantSeparatorsPath }
+            .sorted()
+            .toList()
+        check(actualFiles == SqliteFileNames.sorted()) {
+            "Expected exact SQLite 3-file closure ${SqliteFileNames.sorted()} in $sqliteDir, found: $actualFiles"
         }
         val worker = sqliteDir.resolve("kodex-sqlite.worker.js").readText(Charsets.UTF_8)
-        check(worker.contains("./kodex-sqlite-runtime.js")) {
-            "SQLite worker must import ./kodex-sqlite-runtime.js relatively"
+        check(
+            Regex("""\bimport\s+[A-Za-z_${'$'}][\w${'$'}]*\s+from\s*["']\./kodex-sqlite-runtime\.js["']""").containsMatchIn(worker),
+        ) {
+            "SQLite worker must default-import ./kodex-sqlite-runtime.js relatively"
+        }
+        check(
+            !worker.contains("'/kodex-sqlite") && !worker.contains("\"/kodex-sqlite") &&
+                !worker.contains("'/sqlite/") && !worker.contains("\"/sqlite/"),
+        ) {
+            "SQLite worker must not hardcode root-absolute SQLite URLs"
         }
         val runtime = sqliteDir.resolve("kodex-sqlite-runtime.js").readText(Charsets.UTF_8)
         check(runtime.contains("sqlite3.wasm") && runtime.contains("import.meta.url")) {
@@ -919,6 +959,10 @@ abstract class AssembleWebShellTask : DefaultTask() {
 
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
+    abstract val gateSource: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
     abstract val workerSource: RegularFileProperty
 
     @get:Input
@@ -944,18 +988,46 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val protocol = application
 
         val templateBytes = indexTemplate.get().asFile.readBytes()
-        val templateText = templateBytes.toString(Charsets.UTF_8)
+        val templateText = templateBytes.decodeToString(throwOnInvalidSequence = true)
+        check("<script id=\"kodex-boot-guard\">" in templateText && WEB_BOOT_GUARD_SLOT_ANCHOR !in templateText) {
+            "indexTemplate must be the generated Boot-inlined HTML template"
+        }
         val templateHash = WebShellBuildSupport.sha256Hex(templateBytes)
 
-        val workerBytes = workerSource.get().asFile.readBytes()
+        val expectedGateFile = gateSource.get().asFile
+        check(expectedGateFile.name == "browser-auth.js") { "Expected gateSource named browser-auth.js, got ${expectedGateFile.name}" }
+        val expectedGateBytes = expectedGateFile.readBytes()
+        check(expectedGateBytes.isNotEmpty()) { "browser-auth.js must not be empty" }
+        expectedGateBytes.decodeToString(throwOnInvalidSequence = true)
+
+        val expectedWorkerFile = workerSource.get().asFile
+        check(expectedWorkerFile.name == "sw.js") { "Expected workerSource named sw.js, got ${expectedWorkerFile.name}" }
+        val workerBytes = expectedWorkerFile.readBytes()
         check(workerBytes.isNotEmpty()) { "sw.js must not be empty" }
+        workerBytes.decodeToString(throwOnInvalidSequence = true)
         val workerHash = WebShellBuildSupport.sha256Hex(workerBytes)
 
         val rawFiles = rawRoot.walkTopDown()
             .filter { it.isFile }
             .associateBy { it.relativeTo(rawRoot).invariantSeparatorsPath }
+        check("sw.js" !in rawFiles) {
+            "Unexpected sw.js in raw web distribution; sw.js must come solely from browserWorkerAssets"
+        }
+        check("kodex-sqlite-client.js" !in rawFiles) {
+            "Retired kodex-sqlite-client.js must not appear in raw web distribution"
+        }
+        val rawIndexBytes = rawFiles["index.html"]?.readBytes()
+            ?: error("Missing generated index.html in raw web distribution")
+        check(rawIndexBytes.contentEquals(templateBytes)) {
+            "Raw web distribution index.html differs from generated Boot-inlined indexTemplate"
+        }
+        val rawGateBytes = rawFiles["browser-auth.js"]?.readBytes()
+            ?: error("Missing compiled browser-auth.js in raw web distribution")
+        check(rawGateBytes.contentEquals(expectedGateBytes)) {
+            "Raw web distribution browser-auth.js differs from compiled browserGateAssets artifact"
+        }
 
-        // Ensure all four SQLite source files are present in raw, then compute atomic group digest g.
+        // Ensure all three SQLite source files are present in raw, then compute atomic group digest g.
         val sqliteBytesByName = linkedMapOf<String, Pair<ByteArray, String>>()
         for (name in WebShellBuildSupport.SqliteFileNames) {
             val file = rawFiles[name] ?: error("Missing SQLite asset in raw distribution: $name")
@@ -1184,7 +1256,10 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val gateScript = byRole.getValue("gate-script").single()
         val gateStyle = byRole.getValue("gate-style").single()
         val appScript = byRole.getValue("app-script").single()
-        val sqliteClient = byRole.getValue("sqlite-client").single()
+        val sqliteWorker = byRole.getValue("sqlite-worker").single()
+        check(sqliteWorker.path.matches(Regex("^sqlite/[0-9a-f]{64}/kodex-sqlite\\.worker\\.js$"))) {
+            "Unexpected production sqlite-worker path: ${sqliteWorker.path}"
+        }
 
         val embeddedManifestJson = WebShellBuildSupport.encodeEmbeddedManifest(release, canonicalModelJson)
         var renderedHtml = WebShellBuildSupport.replaceExactOnce(
@@ -1205,7 +1280,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
         renderedHtml = WebShellBuildSupport.replaceExactOnce(
             renderedHtml,
             """<div id="kodex-app" hidden data-module="./kodex-web.js"></div>""",
-            """<div id="kodex-app" hidden data-module="./${appScript.url}" data-sqlite-client="./${sqliteClient.url}"></div>""",
+            """<div id="kodex-app" hidden data-module="./${appScript.url}" data-sqlite-worker="./${sqliteWorker.url}"></div>""",
             "kodex-app root",
         )
         renderedHtml = WebShellBuildSupport.replaceExactOnce(
@@ -1319,7 +1394,7 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         }
 
         // 2. Verify no root-level SQLite duplicates and no intermediate webpack role map leak.
-        for (forbidden in WebShellBuildSupport.SqliteFileNames + listOf("wasm-roles.json")) {
+        for (forbidden in WebShellBuildSupport.SqliteFileNames + listOf("kodex-sqlite-client.js", "wasm-roles.json")) {
             check(!root.resolve(forbidden).exists()) {
                 "Forbidden file present at web distribution root: $forbidden"
             }
@@ -1354,13 +1429,19 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
             "Manifest release digest mismatch: expected $recomputedRelease, got $release"
         }
 
-        // 4. Verify index.html digest, embedded manifest, SRI, module URL, and SQLite client URL.
+        // 4. Verify index.html digest, embedded manifest, SRI, module URL, and SQLite worker URL.
         val indexFile = root.resolve("index.html")
         val indexBytes = indexFile.readBytes()
+        check(indexBytes.size <= 256 * 1024) {
+            "Production index.html exceeds 256 KiB budget: ${indexBytes.size} bytes"
+        }
         check(WebShellBuildSupport.sha256Hex(indexBytes) == indexSha256) {
             "index.html SHA-256 does not match asset-manifest.json indexSha256"
         }
         val indexText = indexBytes.toString(Charsets.UTF_8)
+        check("<script id=\"kodex-boot-guard\">" in indexText && WEB_BOOT_GUARD_SLOT_ANCHOR !in indexText) {
+            "Production index.html is missing inline Boot guard or retains unreplaced slot anchor"
+        }
         val embeddedPrefix = """<script id="kodex-shell-manifest" type="application/json">"""
         val start = indexText.indexOf(embeddedPrefix)
         check(start >= 0) { "index.html is missing kodex-shell-manifest script tag" }
@@ -1388,6 +1469,13 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
             .associateBy { it.relativeTo(root).invariantSeparatorsPath }
         val expectedAssetPaths = model.assets.map { it.path }.toSet()
         val actualNonMetaPaths = distFiles.keys - setOf("index.html", "asset-manifest.json")
+        check(distFiles.keys.none { it.endsWith("/kodex-sqlite-client.js") || it == "kodex-sqlite-client.js" }) {
+            "Retired kodex-sqlite-client.js must not appear in production web distribution"
+        }
+        val unexpectedMaps = distFiles.keys.filter { it.endsWith(".map") && it != "kodex-web.js.map" }.sorted()
+        check(unexpectedMaps.isEmpty()) {
+            "Unexpected source maps in production web distribution: $unexpectedMaps"
+        }
         check(expectedAssetPaths == actualNonMetaPaths) {
             val extra = (actualNonMetaPaths - expectedAssetPaths).sorted()
             val missing = (expectedAssetPaths - actualNonMetaPaths).sorted()
@@ -1451,6 +1539,9 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
             "Invalid kodex-web.js.map metadata"
         }
         val swAsset = byRole.getValue("service-worker").single()
+        check(swAsset.path == "sw.js" && swAsset.url == "sw.js" && swAsset.policy == "entry") {
+            "Unexpected service-worker manifest entry: $swAsset"
+        }
         check(swAsset.sha256 == model.workerHash) { "sw.js SHA-256 does not match model.workerHash" }
 
         val versionTextAsset = byRole.getValue("version-text").single()
@@ -1468,8 +1559,15 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
             "version.txt content does not match expected protocol '${expectedProtocolVersion.get()}' plus LF"
         }
 
-        val sqliteClient = byRole.getValue("sqlite-client").single()
-        val sqliteDir = root.resolve(sqliteClient.path).parentFile
+        val sqliteWorker = byRole.getValue("sqlite-worker").single()
+        check(
+            sqliteWorker.path == sqliteWorker.url &&
+                sqliteWorker.policy == "immutable-http" &&
+                sqliteWorker.path.matches(Regex("^sqlite/[0-9a-f]{64}/kodex-sqlite\\.worker\\.js$")),
+        ) {
+            "Unexpected sqlite-worker manifest entry: $sqliteWorker"
+        }
+        val sqliteDir = root.resolve(sqliteWorker.path).parentFile
         WebShellBuildSupport.verifySqliteRelativeClosure(sqliteDir)
 
         val gateScript = byRole.getValue("gate-script").single()
@@ -1481,8 +1579,11 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         check(indexText.contains("""src="./${gateScript.url}" integrity="${WebShellBuildSupport.sriSha256(root.resolve(gateScript.path).readBytes())}"""")) {
             "index.html is missing fingerprinted gate-script tag or SRI"
         }
-        check(indexText.contains("""data-module="./${appScript.url}" data-sqlite-client="./${sqliteClient.url}"""")) {
-            "index.html is missing fingerprinted data-module or data-sqlite-client attributes"
+        check(indexText.contains("""data-module="./${appScript.url}" data-sqlite-worker="./${sqliteWorker.url}"""")) {
+            "index.html is missing fingerprinted data-module or data-sqlite-worker attributes"
+        }
+        check("data-sqlite-client" !in indexText) {
+            "Retired data-sqlite-client attribute must not appear in production index.html"
         }
 
         verificationReport.get().asFile.apply {
@@ -1539,8 +1640,9 @@ val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") 
     wasmRolesFile.set(webpackRolesFile)
     themeFontFingerprints.set(fingerprintThemeFonts.flatMap { it.outputFile })
     katexFontFingerprints.set(fingerprintKatexFonts.flatMap { it.outputFile })
-    indexTemplate.set(layout.projectDirectory.file("src/wasmJsMain/resources/index.html"))
-    workerSource.set(layout.projectDirectory.file("src/wasmJsMain/resources/sw.js"))
+    indexTemplate.set(injectWebBootTemplate.flatMap { it.outputFile })
+    gateSource.set(layout.file(browserGateAssets.flatMap { it.elements }.map { files -> files.single().asFile }))
+    workerSource.set(layout.file(browserWorkerAssets.flatMap { it.elements }.map { files -> files.single().asFile }))
     applicationVersion.set(releaseVersion)
     rendererVersion.set(WebShellBuildSupport.RendererVersion)
     outputDirectory.set(layout.buildDirectory.dir("dist/wasmJs/productionExecutable"))

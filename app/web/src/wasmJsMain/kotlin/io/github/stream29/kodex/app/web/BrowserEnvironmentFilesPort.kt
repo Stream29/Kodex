@@ -13,6 +13,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
+import org.w3c.dom.url.URL
 
 internal class BrowserEnvironmentFilesPort(
     private val global: GlobalBusiness,
@@ -51,12 +52,13 @@ internal class BrowserEnvironmentFilesPort(
     ): EnvironmentFileOpenLocalResult = global.openEnvironmentFileLocally(environmentId, EnvironmentFileQuery(path, workingDirectory))
 
     override fun htmlModuleAddress(htmlPath: String, reference: String): String =
-        resolveModuleAddress("/" + htmlPath.replace('\\', '/').replace("%", "%25"), reference)
-}
+        URL(
+            url = reference,
+            base = URL("https://preview.invalid/").apply {
+                pathname = "/" + htmlPath.replace('\\', '/').replace("%", "%25")
+            }.href,
+        ).href
 
-@JsFun("""(basePath, reference) => {
-    const base = new URL('https://preview.invalid/');
-    base.pathname = basePath;
-    return new URL(reference, base).href;
-}""")
-private external fun resolveModuleAddress(basePath: String, reference: String): String
+    override val htmlHeadRestoreScript: String
+        get() = EmbeddedPreviewHeadScript
+}

@@ -9,6 +9,8 @@ internal fun parseSqliteDoubleString(raw: String): Double = when (raw) {
     else -> normalizeSqliteZero(raw.toDouble())
 }
 
+internal fun parseSqliteLongString(raw: String): Long = raw.trim().toLong()
+
 internal fun resolveMigrationPlan(
     currentVersion: Int,
     schema: SqliteSchema,

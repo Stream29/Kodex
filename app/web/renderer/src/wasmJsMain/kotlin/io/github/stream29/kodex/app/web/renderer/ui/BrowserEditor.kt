@@ -61,14 +61,18 @@ import io.github.stream29.kodex.app.ui.compose.allowsFocusProjection
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.browser.document
 import kotlinx.browser.window
+import org.w3c.dom.Element
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLInputElement
 import org.w3c.dom.HTMLTextAreaElement
 import org.w3c.dom.Node
+import org.w3c.dom.ParentNode
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
+import kotlin.js.JsBoolean
+import kotlin.js.toBoolean
+import kotlin.js.unsafeCast
 import kotlin.math.roundToInt
-import kotlin.js.js
 
 internal val LocalBrowserEditorSendHint = compositionLocalOf { false }
 internal const val BrowserDomFontsUpdatedEvent: String = "kodex-dom-fonts-updated"
@@ -1313,7 +1317,7 @@ internal fun shouldBridgeVerticalFocus(
 }
 
 internal fun editorCssWidth(input: HTMLTextAreaElement): Double =
-    js("input.getBoundingClientRect().width")
+    input.getBoundingClientRect().width
 
 internal fun adaptiveOverflowY(scrollHeight: Int, maxHeight: Int): String =
     if (scrollHeight > maxHeight) "auto" else "hidden"
@@ -1343,76 +1347,81 @@ internal fun measureAdaptiveEditorHeight(
     return height.coerceIn(24.0, 24.0 * maximumLines)
 }
 
-internal fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget? = js(
-    """(typeof document !== "undefined" && document.fonts && typeof document.fonts.addEventListener === "function") ? document.fonts : null""",
-)
+internal fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget? {
+    if (BrowserGlobal.document == null) return null
+    val fonts = document.unsafeCast<BrowserDocumentExt>().fonts ?: return null
+    return if (fonts.unsafeCast<EventTargetAddExt>().addEventListenerRef is JsFunctionClass) fonts else null
+}
 
-internal fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
-    if (document.getElementById("kodex-browser-editor-style")) return;
-    const style = document.createElement("style");
-    style.id = "kodex-browser-editor-style";
+internal fun ensureBrowserEditorSelectionStyle() {
+    if (document.getElementById("kodex-browser-editor-style") != null) return
+    val style = document.createElement("style")
+    style.id = "kodex-browser-editor-style"
     style.textContent = ".kodex-browser-editor::selection { background: var(--kodex-sel-bg); color: var(--kodex-sel-fg); }" +
-        ".kodex-browser-editor::placeholder { color: var(--kodex-placeholder-fg); opacity: 1; }";
-    (document.head || document.documentElement).appendChild(style);
-}""")
+        ".kodex-browser-editor::placeholder { color: var(--kodex-placeholder-fg); opacity: 1; }"
+    (document.head ?: document.documentElement)?.appendChild(style)
+}
 
-internal fun measureEditorHeight(input: HTMLTextAreaElement, cssWidth: Double): Double = js("""{
+internal fun measureEditorHeight(input: HTMLTextAreaElement, cssWidth: Double): Double {
     // Textarea scrollHeight can include glyph ink beyond the last line box (e.g. 145px for six
     // 24px lines with the browser font fallback). Size and cap the editor by line boxes instead.
-    const mirror = input.ownerDocument.createElement("div");
-    mirror.style.cssText = input.style.cssText;
-    mirror.style.setProperty("position", "fixed");
-    mirror.style.setProperty("visibility", "hidden");
-    mirror.style.setProperty("pointer-events", "none");
-    mirror.style.setProperty("width", cssWidth + "px");
-    mirror.style.setProperty("height", "auto");
-    mirror.style.setProperty("overflow", "hidden");
-    mirror.setAttribute("aria-hidden", "true");
-    const text = input.value;
+    val ownerDoc = input.ownerDocument ?: document
+    val mirror = ownerDoc.createElement("div") as HTMLElement
+    mirror.style.cssText = input.style.cssText
+    mirror.style.setProperty("position", "fixed")
+    mirror.style.setProperty("visibility", "hidden")
+    mirror.style.setProperty("pointer-events", "none")
+    mirror.style.setProperty("width", "${cssWidth}px")
+    mirror.style.setProperty("height", "auto")
+    mirror.style.setProperty("overflow", "hidden")
+    mirror.setAttribute("aria-hidden", "true")
+    val text = input.value
     // Keep a final empty line without adding a break opportunity to a nonempty final line.
-    mirror.textContent = !text || text.endsWith("\n") ? text + "\u200b" : text;
-    input.parentElement.appendChild(mirror);
-    const height = mirror.getBoundingClientRect().height;
-    mirror.remove();
-    return height;
-}""")
+    mirror.textContent = if (text.isEmpty() || text.endsWith("\n")) "$text\u200b" else text
+    val host = input.parentElement ?: ownerDoc.body ?: return 0.0
+    host.appendChild(mirror)
+    val height = mirror.getBoundingClientRect().height
+    mirror.remove()
+    return height
+}
 
 internal fun isComposingInputEvent(event: Event): Boolean =
-    js("event != null && event.isComposing === true")
+    (event.unsafeCast<ComposingEventExt>().isComposing as? JsBoolean)?.toBoolean() == true
 
 internal fun HTMLElement.nativeFocused(): Boolean = nativeInputFocused(this)
 
-private fun editorMicrotask(action: () -> Unit): Unit = js("queueMicrotask(action)")
+private fun editorMicrotask(action: () -> Unit) {
+    browserQueueMicrotask(action)
+}
 
 private fun nativeInputFocused(input: HTMLElement): Boolean =
-    js("input.getRootNode().activeElement === input")
+    input.getRootNode().unsafeCast<ActiveElementRoot>().activeElement === input
 
 internal fun HTMLElement.focusCanvas() {
     if (document.hasFocus()) editorCanvas(this)?.let(::focusWithoutScroll)
 }
 
-private fun editorCanvas(input: HTMLElement): HTMLElement? = js("""{
-    const find = root => {
-        const direct = root.querySelector("canvas");
-        if (direct) return direct;
-        if (root.shadowRoot) {
-            const own = find(root.shadowRoot);
-            if (own) return own;
-        }
-        for (const node of root.querySelectorAll("*")) {
-            if (node.shadowRoot) {
-                const nested = find(node.shadowRoot);
-                if (nested) return nested;
-            }
-        }
-        return null;
-    };
-    for (let root = input.parentElement; root; root = root.parentElement) {
-        const canvas = find(root);
-        if (canvas) return canvas;
+private fun findCanvasUnder(root: ParentNode): HTMLElement? {
+    (root.querySelector("canvas") as? HTMLElement)?.let { return it }
+    if (root is Element) {
+        root.shadowRoot?.let { findCanvasUnder(it)?.let { canvas -> return canvas } }
     }
-    return null;
-}""")
+    val descendants = root.querySelectorAll("*")
+    for (i in 0 until descendants.length) {
+        val shadow = (descendants.item(i) as? Element)?.shadowRoot ?: continue
+        findCanvasUnder(shadow)?.let { return it }
+    }
+    return null
+}
+
+private fun editorCanvas(input: HTMLElement): HTMLElement? {
+    var root: Element? = input.parentElement
+    while (root != null) {
+        findCanvasUnder(root)?.let { return it }
+        root = root.parentElement
+    }
+    return null
+}
 
 private fun SceneFocusScope?.canReleaseEditor(revocation: Long?): Boolean =
     this != null && isTop && enabled && host.revocationGeneration == revocation && host.browser?.viewportReady == true
@@ -1432,11 +1441,9 @@ internal fun Color.css(): String =
 
 private var nextBrowserEditorErrorId: Int = 0
 
-private fun errorDescriptionContainer(input: HTMLElement): Node? = js("""
-    (() => {
-        const root = input.getRootNode ? input.getRootNode() : null;
-        if (root && root.nodeType === 11) return root;
-        if (input.ownerDocument && input.ownerDocument.body) return input.ownerDocument.body;
-        return input.parentElement && input.parentElement.parentElement ? input.parentElement.parentElement : null;
-    })()
-""")
+private fun errorDescriptionContainer(input: HTMLElement): Node? {
+    val root = input.getRootNode()
+    if (root.nodeType.toInt() == 11) return root
+    input.ownerDocument?.body?.let { return it }
+    return input.parentElement?.parentElement
+}

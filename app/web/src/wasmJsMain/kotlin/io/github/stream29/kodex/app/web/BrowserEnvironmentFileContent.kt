@@ -12,8 +12,13 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.contrac
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileWriteResult
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FileReadCondition
 import io.github.stream29.kodex.backend.http.*
-import io.github.stream29.kodex.rpc.browser.copyBrowserBytes
 import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
+import io.github.stream29.kodex.utils.browser.abortBrowserController
+import io.github.stream29.kodex.utils.browser.browserAbortSignal
+import io.github.stream29.kodex.utils.browser.browserUint8ArrayFromByteArray
+import io.github.stream29.kodex.utils.browser.copyBrowserBytes
+import io.github.stream29.kodex.utils.browser.createBrowserAbortController
+import io.github.stream29.kodex.utils.browser.readBoundedBrowserStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
 import kotlinx.coroutines.currentCoroutineContext
@@ -21,7 +26,22 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.kotlincrypto.hash.sha2.SHA256
+import org.w3c.fetch.ERROR
+import org.w3c.fetch.Headers
+import org.w3c.fetch.NO_STORE
+import org.w3c.fetch.RequestCache
+import org.w3c.fetch.RequestCredentials
+import org.w3c.fetch.RequestMode
+import org.w3c.fetch.RequestRedirect
+import org.w3c.fetch.SAME_ORIGIN
+import org.w3c.files.Blob
+import org.w3c.files.BlobPropertyBag
+import kotlin.js.JsAny
+import kotlin.js.JsArray
+import kotlin.js.JsName
 import kotlin.js.Promise
+import kotlin.js.set
+import kotlin.js.unsafeCast
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -66,7 +86,7 @@ internal class BrowserEnvironmentFileContent(
             (ifVersion?.let { "&$EnvironmentFileIfVersionParameter=${encodeParam(it)}" } ?: "")
         activeReadCount++
         return try {
-            exchange(url, null) { response ->
+            exchange(url, null) { response, controller ->
             val status = status(response)
             val size = header(response, EnvironmentFileSizeHeader)?.toLongOrNull()
             val rawPathHeader = header(response, EnvironmentFilePathHeader)
@@ -112,7 +132,7 @@ internal class BrowserEnvironmentFileContent(
                     currentCoroutineContext().ensureActive()
                     throw EnvironmentFileProtocolException(reason)
                 }
-                val error = readBusinessError(response)
+                val error = readBusinessError(response, controller)
                 val reason = when {
                     error.code == BusinessErrorCode.NOT_FOUND -> EnvironmentFileConflictReason.NotFound
                     error.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY &&
@@ -138,9 +158,7 @@ internal class BrowserEnvironmentFileContent(
                 else -> version
             }
             // A matching byte count is not EOF. The backend can still reset the stream on digest mismatch.
-            val raw = readBytes(response, verifiedSize.toInt()).await()
-            val bytes = ByteArray(verifiedSize.toInt())
-            copyBrowserBytes(raw, 0, bytes, 0, bytes.size)
+            val bytes = readExactBytes(response, verifiedSize.toInt(), controller)
             val preview = environmentFilePreview(verifiedName, bytes, verifiedLimit).let {
                 if (it.kind == EnvironmentFileKind.Text || it.kind == EnvironmentFileKind.Markdown) {
                     it.copy(contentSha256 = SHA256().digest(bytes).toHexString())
@@ -172,17 +190,16 @@ internal class BrowserEnvironmentFileContent(
             return EnvironmentFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
         }
         val url = contentUrl(environmentId, path) + "&expectedSha256=$expectedSha256"
-        val body = newBytes(bytes.size)
-        for (i in bytes.indices) putByte(body, i, bytes[i].toInt() and 0xff)
+        val body = browserUint8ArrayFromByteArray(bytes)
         activeWriteCount++
         return try {
-            exchange(url, body) { response ->
+            exchange(url, body) { response, controller ->
                 check(responseMediaType(response) == BusinessJsonContentType)
                 if (status(response) == 200) {
-                    val written = decodeJson(response, EnvironmentFileWrittenWire.serializer())
+                    val written = decodeJson(response, controller, EnvironmentFileWrittenWire.serializer())
                     EnvironmentFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
                 } else {
-                    val error = readBusinessError(response)
+                    val error = readBusinessError(response, controller)
                     if (error.code == BusinessErrorCode.ENVIRONMENT_FILE_CONFLICT && error.effect == BusinessEffect.NotApplied) {
                         val details = error.details
                             ?: throw EnvironmentFileProtocolException("Missing environment file conflict details.")
@@ -215,19 +232,19 @@ internal class BrowserEnvironmentFileContent(
     private suspend fun <T> exchange(
         url: String,
         body: JsAny?,
-        receive: suspend (JsAny) -> T,
+        receive: suspend (JsAny, JsAny) -> T,
     ): T {
         currentCoroutineContext().ensureActive()
-        val controller = newController()
+        val controller = createBrowserAbortController()
         var invokedFetch = false
         try {
             val resolvedUrl = resolveBrowserBackendUrl(url)
-            val request = fileRequest(
+            val request = buildFileRequest(
                 resolvedUrl, controller, BinaryType, body, BusinessProtocolHeader, protocol, Uuid.random().toString(),
                 BusinessCommandNonceHeader, body?.let { "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" },
             )
             invokedFetch = true
-            return receive(fetch(request).await())
+            return receive(fetch(request).await(), controller)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (unavailable: EnvironmentFileUnavailableException) {
@@ -249,12 +266,12 @@ internal class BrowserEnvironmentFileContent(
             observer(error)
             throw error
         } finally {
-            abort(controller)
+            abortBrowserController(controller)
         }
     }
 
-    private suspend fun readBusinessError(response: JsAny): BusinessError {
-        val error = decodeJson(response, BusinessError.serializer())
+    private suspend fun readBusinessError(response: JsAny, controller: JsAny): BusinessError {
+        val error = decodeJson(response, controller, BusinessError.serializer())
         protocolCheck(error.code.status == status(response)) {
             "Environment file error status ${status(response)} does not match ${error.code}."
         }
@@ -265,8 +282,11 @@ internal class BrowserEnvironmentFileContent(
 private fun responseMediaType(response: JsAny): String? =
     header(response, "Content-Type")?.substringBefore(';')
 
-private suspend fun <T> decodeJson(response: JsAny, serializer: kotlinx.serialization.KSerializer<T>): T =
-    BusinessJson.decode(serializer, readJson(response).await().toString())
+private suspend fun <T> decodeJson(
+    response: JsAny,
+    controller: JsAny,
+    serializer: kotlinx.serialization.KSerializer<T>,
+): T = BusinessJson.decode(serializer, readBoundedUtf8Text(response, controller))
 
 private fun BusinessError.asCallException(writing: Boolean = false): BusinessCallException =
     BusinessCallException(
@@ -309,68 +329,151 @@ private fun EnvironmentFileStatWire.toPort(): EnvironmentFileStat {
 }
 
 private const val BinaryType = "application/octet-stream"
+private const val MaxErrorJsonBytes: Int = 65_536
 
-@JsFun("(s) => encodeURIComponent(s)")
-private external fun encodeParam(value: String): String
-@JsFun("(s) => decodeURIComponent(s)")
-private external fun decodePath(value: String): String
-@JsFun("() => new AbortController()")
-private external fun newController(): JsAny
-@JsFun("(c) => c.abort()")
-private external fun abort(controller: JsAny)
-@JsFun("(size) => new Uint8Array(size)")
-private external fun newBytes(size: Int): JsAny
-@JsFun("(bytes, index, value) => { bytes[index] = value; }")
-private external fun putByte(bytes: JsAny, index: Int, value: Int)
-@JsFun("""(url, controller, type, bytes, versionKey, version, id, nonceKey, nonce) => {
-    const headers = { [versionKey]: version, 'X-Request-ID': id, Accept: type + ', application/json' };
-    if (bytes !== null) {
-        headers[nonceKey] = nonce;
-        headers['Content-Type'] = type;
+@JsName("globalThis")
+private external object FileContentGlobalThis : JsAny {
+    fun encodeURIComponent(value: String): String
+    fun decodeURIComponent(value: String): String
+    fun fetch(request: JsAny): Promise<JsAny>
+}
+
+@JsName("Object")
+private external class FilePlainObject : JsAny
+
+@JsName("Reflect")
+private external object FileContentReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+private external class FileContentJsFunction : JsAny
+
+private external interface FileRequestInitJs : JsAny {
+    var method: String?
+    var headers: JsAny?
+    var body: JsAny?
+    var signal: JsAny?
+    var mode: RequestMode?
+    var credentials: RequestCredentials?
+    var cache: RequestCache?
+    var redirect: RequestRedirect?
+}
+
+@JsName("Request")
+private external class FileRequestJs(input: String, init: FileRequestInitJs) : JsAny
+
+private external interface FileHeadersJs : JsAny {
+    fun get(name: String): String?
+}
+
+private external interface FileResponseJs : JsAny {
+    val status: Int
+    val headers: FileHeadersJs
+    val body: JsAny?
+}
+
+private external interface FileTextDecoderOptionsJs : JsAny {
+    var fatal: Boolean?
+}
+
+private external interface FileTextDecodeOptionsJs : JsAny {
+    var stream: Boolean?
+}
+
+@JsName("TextDecoder")
+private external class FileTextDecoder(
+    label: String,
+    options: FileTextDecoderOptionsJs,
+) : JsAny {
+    fun decode(): String
+    fun decode(input: JsAny, options: FileTextDecodeOptionsJs): String
+}
+
+private fun encodeParam(value: String): String = FileContentGlobalThis.encodeURIComponent(value)
+
+private fun decodePath(value: String): String = FileContentGlobalThis.decodeURIComponent(value)
+
+private fun fetchFile(request: JsAny): Promise<JsAny> = FileContentGlobalThis.fetch(request)
+
+private fun status(response: JsAny): Int = response.unsafeCast<FileResponseJs>().status
+
+private fun header(response: JsAny, key: String): String? = response.unsafeCast<FileResponseJs>().headers.get(key)
+
+private fun buildFileRequest(
+    url: String,
+    controller: JsAny,
+    type: String,
+    bytes: JsAny?,
+    versionKey: String,
+    version: String,
+    id: String,
+    nonceKey: String,
+    nonce: String?,
+): JsAny {
+    val headers = Headers()
+    headers.set(versionKey, version)
+    headers.set("X-Request-ID", id)
+    headers.set("Accept", "$type, application/json")
+    val init = FilePlainObject().unsafeCast<FileRequestInitJs>()
+    init.method = if (bytes == null) "GET" else "PUT"
+    init.headers = headers
+    init.signal = browserAbortSignal(controller)
+    if (bytes != null) {
+        if (nonce != null) headers.set(nonceKey, nonce)
+        headers.set("Content-Type", type)
+        val parts = JsArray<JsAny?>()
+        parts[0] = bytes
+        init.body = Blob(parts, BlobPropertyBag(type = type))
     }
-    return new Request(url, {
-        method: bytes === null ? 'GET' : 'PUT', headers, signal: controller.signal,
-        body: bytes === null ? null : new Blob([bytes], {type}),
-        mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error'
-    });
-}""")
-private external fun fileRequest(
-    url: String, controller: JsAny, type: String, bytes: JsAny?, versionKey: String, version: String,
-    id: String, nonceKey: String, nonce: String?,
-): JsAny
-@JsFun("(request) => fetch(request)")
-private external fun fetchFile(request: JsAny): Promise<JsAny>
-@JsFun("(r) => r.status")
-private external fun status(response: JsAny): Int
-@JsFun("(r, key) => r.headers.get(key)")
-private external fun header(response: JsAny, key: String): String?
-@JsFun("""(response, size) => (async () => {
-    const reader = response.body.getReader();
-    const bytes = new Uint8Array(size);
-    let cursor = 0;
-    try {
-        for (;;) {
-            const {done, value} = await reader.read();
-            if (done) break;
-            bytes.set(value, cursor);
-            cursor += value.byteLength;
-        }
-        if (cursor !== size) throw new Error('Incomplete environment file');
-        return bytes;
-    } finally { reader.releaseLock(); }
-})()""")
-private external fun readBytes(response: JsAny, size: Int): Promise<JsAny>
-@JsFun("""(response) => (async () => {
-    const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', {fatal:true});
-    let remaining = 65536, text = '';
-    try {
-        for (;;) {
-            const {value, done} = await reader.read();
-            if (done) return text + decoder.decode();
-            remaining -= value.byteLength;
-            if (remaining < 0) throw new Error('Oversized file error');
-            text += decoder.decode(value, {stream:true});
-        }
-    } finally { reader.releaseLock(); }
-})()""")
-private external fun readJson(response: JsAny): Promise<JsString>
+    init.mode = RequestMode.SAME_ORIGIN
+    init.credentials = RequestCredentials.SAME_ORIGIN
+    init.cache = RequestCache.NO_STORE
+    init.redirect = RequestRedirect.ERROR
+    return FileRequestJs(url, init)
+}
+
+private fun requireResponseStream(response: JsAny, label: String): JsAny {
+    val stream = response.unsafeCast<FileResponseJs>().body
+    if (stream == null || FileContentReflect.get(stream, "getReader") !is FileContentJsFunction) {
+        throw IllegalStateException("Missing $label response stream.")
+    }
+    return stream
+}
+
+private suspend fun readExactBytes(response: JsAny, expectedSize: Int, controller: JsAny): ByteArray {
+    val stream = requireResponseStream(response, "environment file")
+    val bytes = ByteArray(expectedSize)
+    var cursor = 0
+    val received = readBoundedBrowserStream(
+        stream = stream,
+        maxBytes = expectedSize,
+        abortController = controller,
+    ) { chunk, chunkLen, _ ->
+        copyBrowserBytes(chunk, 0, bytes, cursor, chunkLen)
+        cursor += chunkLen
+    }
+    if (received != expectedSize) {
+        throw IllegalStateException("Incomplete environment file")
+    }
+    return bytes
+}
+
+private suspend fun readBoundedUtf8Text(response: JsAny, controller: JsAny): String {
+    val stream = requireResponseStream(response, "environment file JSON")
+    val decoderOpts = FilePlainObject().unsafeCast<FileTextDecoderOptionsJs>()
+    decoderOpts.fatal = true
+    val decoder = FileTextDecoder("utf-8", decoderOpts)
+    val streamOpts = FilePlainObject().unsafeCast<FileTextDecodeOptionsJs>()
+    streamOpts.stream = true
+    val text = StringBuilder()
+    readBoundedBrowserStream(
+        stream = stream,
+        maxBytes = MaxErrorJsonBytes,
+        abortController = controller,
+    ) { chunk, _, _ ->
+        text.append(decoder.decode(chunk, streamOpts))
+    }
+    text.append(decoder.decode())
+    return text.toString()
+}

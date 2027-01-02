@@ -57,9 +57,16 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.utils.browser.BrowserStreamLimitExceededException
+import io.github.stream29.kodex.utils.browser.abortBrowserController
+import io.github.stream29.kodex.utils.browser.browserAbortSignal
+import io.github.stream29.kodex.utils.browser.createBrowserAbortController
+import io.github.stream29.kodex.utils.browser.readBoundedBrowserStream
 import kotlin.js.JsAny
-import kotlin.js.JsString
+import kotlin.js.JsName
 import kotlin.js.Promise
+import kotlin.js.toJsString
+import kotlin.js.unsafeCast
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -68,6 +75,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.w3c.fetch.ERROR
+import org.w3c.fetch.Headers
+import org.w3c.fetch.NO_STORE
+import org.w3c.fetch.RequestCache
+import org.w3c.fetch.RequestCredentials
+import org.w3c.fetch.RequestMode
+import org.w3c.fetch.RequestRedirect
+import org.w3c.fetch.Response
+import org.w3c.fetch.SAME_ORIGIN
 
 internal val AdminWireJson: Json = Json {
     encodeDefaults = true
@@ -409,13 +425,12 @@ internal class AdminApiClient(
         responseSerializer: KSerializer<R>,
         notifyUnauth: Boolean = true,
     ): R {
-        val controller = newAbortControllerJs()
+        val controller = createBrowserAbortController()
         val requestSessionEpoch = currentSessionEpoch()
         try {
-            val (status, text) = try {
-                val raw = fetchAdminJsonJs(path, method, bodyJson, controller).await<AdminFetchResultJs>()
-                raw.status to raw.body
-            } catch (failure: Exception) {
+            val response = try {
+                fetchAdminResponse(path, method, bodyJson, controller)
+            } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
                 if (failure is CancellationException) throw failure
                 throw AdminApiException(
@@ -426,7 +441,37 @@ internal class AdminApiClient(
                 )
             }
             currentCoroutineContext().ensureActive()
+            val status = response.status.toInt() and 0xFFFF
             if (status in 200..299) {
+                val text = try {
+                    readAdminResponseText(response, AdminMaxSuccessResponseBytes, controller)
+                } catch (failure: AdminUtf8DecodeException) {
+                    throw AdminApiException(
+                        status = status,
+                        error = null,
+                        message = "已收到服务端响应（HTTP $status），但响应体解码失败：${failure.message ?: "无效的 UTF-8 编码"}",
+                        decodeFailed = true,
+                        cause = failure,
+                    )
+                } catch (failure: BrowserStreamLimitExceededException) {
+                    throw AdminApiException(
+                        status = status,
+                        error = null,
+                        message = "已收到服务端响应（HTTP $status），但响应体解码失败：响应体积超出上限",
+                        decodeFailed = true,
+                        cause = failure,
+                    )
+                } catch (failure: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    if (failure is CancellationException) throw failure
+                    throw AdminApiException(
+                        status = 0,
+                        error = null,
+                        message = "网络请求失败：${failure.message ?: "请检查连接"}",
+                        cause = failure,
+                    )
+                }
+                currentCoroutineContext().ensureActive()
                 return try {
                     AdminWireJson.decodeFromString(responseSerializer, text)
                 } catch (failure: Exception) {
@@ -440,9 +485,28 @@ internal class AdminApiClient(
                     )
                 }
             }
-            val parsedError = runCatching {
-                AdminWireJson.decodeFromString(AdminErrorResponse.serializer(), text)
-            }.getOrNull()
+            val errorText = try {
+                readAdminResponseText(response, AdminMaxErrorResponseBytes, controller)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: AdminUtf8DecodeException) {
+                null
+            } catch (_: BrowserStreamLimitExceededException) {
+                null
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                throw AdminApiException(
+                    status = 0,
+                    error = null,
+                    message = "网络请求失败：${failure.message ?: "请检查连接"}",
+                    cause = failure,
+                )
+            }
+            val parsedError = errorText?.let { raw ->
+                runCatching {
+                    AdminWireJson.decodeFromString(AdminErrorResponse.serializer(), raw)
+                }.getOrNull()
+            }
             val message = parsedError?.message?.takeIf(String::isNotBlank)
                 ?: "请求失败（HTTP $status）"
             val exception = AdminApiException(status, parsedError, message)
@@ -452,7 +516,7 @@ internal class AdminApiClient(
             }
             throw exception
         } finally {
-            abortControllerJs(controller)
+            abortBrowserController(controller)
         }
     }
 }
@@ -472,50 +536,128 @@ private fun buildQuery(base: String, params: List<Pair<String, String>>): String
     }
 }
 
-internal fun encodeSegment(value: String): String = encodeURIComponentJs(value)
+internal fun encodeSegment(value: String): String = encodeUriComponentNative(value)
 
-internal suspend fun copyTextToClipboard(text: String): Boolean =
-    runCatching { copyToClipboardJs(text).await<JsAny?>(); true }.getOrDefault(false)
-
-private external interface AdminFetchResultJs : JsAny {
-    val status: Int
-    val body: String
+internal suspend fun copyTextToClipboard(text: String): Boolean {
+    val clipboard = AdminApiGlobalThis.navigator?.clipboard ?: return false
+    if (AdminApiReflect.get(clipboard, "writeText") !is AdminApiJsFunction) return false
+    return try {
+        clipboard.writeText(text).await<JsAny?>()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        false
+    }
 }
 
-@JsFun("() => new AbortController()")
-private external fun newAbortControllerJs(): JsAny
+private const val AdminMaxErrorResponseBytes: Int = 65_536
+private const val AdminMaxSuccessResponseBytes: Int = 16 * 1024 * 1024
 
-@JsFun("(controller) => { try { controller.abort(); } catch {} }")
-private external fun abortControllerJs(controller: JsAny)
+private class AdminUtf8DecodeException(cause: Throwable) : IllegalStateException(cause)
 
-@JsFun("(value) => encodeURIComponent(value)")
-private external fun encodeURIComponentJs(value: String): String
+@JsName("globalThis")
+private external object AdminApiGlobalThis : JsAny {
+    val navigator: AdminNavigatorJs?
+    fun fetch(input: String, init: JsAny?): Promise<Response>
+}
 
-@JsFun("""(text) => {
-    if (navigator?.clipboard?.writeText) return navigator.clipboard.writeText(text);
-    return Promise.reject(new Error('Clipboard unavailable'));
-}""")
-private external fun copyToClipboardJs(text: String): Promise<JsString?>
+private external interface AdminNavigatorJs : JsAny {
+    val clipboard: AdminClipboardJs?
+}
 
-@JsFun("""(url, method, body, controller) => (async () => {
-    const headers = { Accept: 'application/json' };
-    if (body !== null) headers['Content-Type'] = 'application/json';
-    const response = await fetch(url, {
-        method,
-        headers,
-        body,
-        mode: 'same-origin',
-        credentials: 'same-origin',
-        redirect: 'error',
-        cache: 'no-store',
-        signal: controller.signal,
-    });
-    const text = await response.text();
-    return { status: response.status | 0, body: text };
-})()""")
-private external fun fetchAdminJsonJs(
+private external interface AdminClipboardJs : JsAny {
+    fun writeText(text: String): Promise<JsAny?>
+}
+
+@JsName("Object")
+private external class AdminApiPlainObject : JsAny
+
+@JsName("Reflect")
+private external object AdminApiReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+private external class AdminApiJsFunction : JsAny
+
+@JsName("encodeURIComponent")
+private external fun encodeUriComponentNative(value: String): String
+
+private external interface AdminFetchInitJs : JsAny {
+    var method: String
+    var headers: JsAny
+    var body: JsAny
+    var mode: RequestMode
+    var credentials: RequestCredentials
+    var redirect: RequestRedirect
+    var cache: RequestCache
+    var signal: JsAny
+}
+
+private external interface AdminTextDecoderOptionsJs : JsAny { var fatal: Boolean }
+private external interface AdminTextDecodeOptionsJs : JsAny { var stream: Boolean }
+
+@JsName("TextDecoder")
+private external class AdminTextDecoder(label: String, options: AdminTextDecoderOptionsJs) : JsAny {
+    fun decode(): String
+    fun decode(input: JsAny, options: AdminTextDecodeOptionsJs): String
+}
+
+private suspend fun fetchAdminResponse(
     url: String,
     method: String,
     body: String?,
     controller: JsAny,
-): Promise<AdminFetchResultJs>
+): Response {
+    val headers = Headers()
+    headers.set("Accept", "application/json")
+    if (body != null) headers.set("Content-Type", "application/json")
+    val init = AdminApiPlainObject().unsafeCast<AdminFetchInitJs>().apply {
+        this.method = method
+        this.headers = headers
+        if (body != null) this.body = body.toJsString()
+        this.mode = RequestMode.SAME_ORIGIN
+        this.credentials = RequestCredentials.SAME_ORIGIN
+        this.redirect = RequestRedirect.ERROR
+        this.cache = RequestCache.NO_STORE
+        this.signal = browserAbortSignal(controller)
+    }
+    return AdminApiGlobalThis.fetch(url, init).await()
+}
+
+private suspend fun readAdminResponseText(
+    response: Response,
+    maxBytes: Int,
+    controller: JsAny,
+): String {
+    val body = response.body ?: return ""
+    if (AdminApiReflect.get(body, "getReader") !is AdminApiJsFunction) {
+        val text = response.text().await().toString()
+        if (text.length > maxBytes) {
+            throw BrowserStreamLimitExceededException(maxBytes, text.length.toLong())
+        }
+        return text
+    }
+    val decoderOpts = AdminApiPlainObject().unsafeCast<AdminTextDecoderOptionsJs>().apply { fatal = true }
+    val decoder = AdminTextDecoder("utf-8", decoderOpts)
+    val streamOpts = AdminApiPlainObject().unsafeCast<AdminTextDecodeOptionsJs>().apply { stream = true }
+    val raw = StringBuilder()
+    readBoundedBrowserStream(
+        stream = body,
+        maxBytes = maxBytes,
+        abortController = controller,
+    ) { chunk, _, _ ->
+        try {
+            raw.append(decoder.decode(chunk, streamOpts))
+        } catch (cause: Throwable) {
+            throw AdminUtf8DecodeException(cause)
+        }
+    }
+    try {
+        raw.append(decoder.decode())
+    } catch (cause: Throwable) {
+        throw AdminUtf8DecodeException(cause)
+    }
+    return raw.toString()
+}

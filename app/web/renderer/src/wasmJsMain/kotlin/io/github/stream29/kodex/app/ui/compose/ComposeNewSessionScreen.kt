@@ -34,7 +34,6 @@ import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
 import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import org.w3c.dom.HTMLTextAreaElement
-import kotlin.js.js
 
 private fun List<EnvironmentDescriptor>.hasOnlineEnvironment(): Boolean =
     any { it.status == EnvironmentStatus.Online }
@@ -236,4 +235,4 @@ internal fun copyRegistrationFallback(
     }
 }
 
-private fun copySelection(): Boolean = js("document.execCommand('copy')")
+private fun copySelection(): Boolean = document.execCommand("copy")

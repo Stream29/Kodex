@@ -17,6 +17,9 @@ kotlin {
             implementation(compose.components.resources)
             implementation(compose.material3)
         }
+        wasmJsMain.dependencies {
+            implementation(project(":utils-browser"))
+        }
     }
 }
 

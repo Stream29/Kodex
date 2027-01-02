@@ -10,6 +10,8 @@ plugins {
     id("kodex.kmp-tests")
 }
 
+val sqliteWorkerAssets = registerAssetConsumer("sqliteWorkerAssets", ":utils-sqlite-worker", "sqliteWorkerAssetsElements")
+
 kotlin {
     applyHierarchyTemplate(KotlinHierarchyTemplate.default) {
         common {
@@ -33,6 +35,10 @@ kotlin {
         nativeMain {
             dependsOn(sqlx4kMain.get())
         }
+        wasmJsMain.dependencies {
+            implementation(project(":utils-browser"))
+            implementation(libs.kotlinx.browser)
+        }
     }
 }
 
@@ -46,12 +52,12 @@ val sqliteWasmArchive = tasks.register<DownloadSqliteWasm>("downloadSqliteWasm")
 val sqliteWasmContents = tarTree(resources.gzip(sqliteWasmArchive.flatMap { it.archive }))
 val webAssets = tasks.register<Sync>("sqliteWebAssets") {
     dependsOn(sqliteWasmArchive)
+    from(sqliteWorkerAssets)
     from(sqliteWasmContents) {
         include("package/dist/index.mjs", "package/dist/sqlite3.wasm")
         eachFile { path = if (name == "index.mjs") "kodex-sqlite-runtime.js" else name }
         includeEmptyDirs = false
     }
-    from("src/wasmJsMain/resources")
     into(layout.buildDirectory.dir("sqlite/web"))
 }
 

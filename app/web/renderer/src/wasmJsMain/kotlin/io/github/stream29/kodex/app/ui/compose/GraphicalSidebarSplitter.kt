@@ -28,11 +28,13 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.app.web.renderer.ui.PointerCoordsExt
 import kotlinx.browser.window
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
 import org.w3c.dom.pointerevents.PointerEvent as BrowserPointerEvent
+import kotlin.js.unsafeCast
 import kotlin.math.roundToInt
 
 internal val GraphicalSidebarHitWidth = 20.dp
@@ -285,10 +287,16 @@ private fun captureSplitterPointer(
     }
 }
 
-private fun tryCapture(target: HTMLElement, id: Int): Boolean =
-    js("{ try { target.setPointerCapture(id); return target.hasPointerCapture(id); } catch (_) { return false; } }")
+private fun tryCapture(target: HTMLElement, id: Int): Boolean = try {
+    target.setPointerCapture(id)
+    target.hasPointerCapture(id)
+} catch (_: Throwable) {
+    false
+}
 
-private fun releaseCapture(target: HTMLElement, id: Int): Unit =
-    js("{ if (target.hasPointerCapture(id)) target.releasePointerCapture(id); }")
+private fun releaseCapture(target: HTMLElement, id: Int) {
+    if (target.hasPointerCapture(id)) target.releasePointerCapture(id)
+}
 
-private fun viewportX(event: BrowserPointerEvent): Float = js("event.clientX")
+private fun viewportX(event: BrowserPointerEvent): Float =
+    event.unsafeCast<PointerCoordsExt>().clientX.toFloat()

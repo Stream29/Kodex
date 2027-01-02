@@ -61,6 +61,9 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.browser.copyBrowserBytes
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserAbortController
+import io.github.stream29.kodex.app.web.renderer.ui.browserFetch
+import io.github.stream29.kodex.app.web.renderer.ui.jsObj
 import io.github.stream29.kodex.utils.imageinspection.detectImageInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +86,10 @@ import kotlin.coroutines.coroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.js.JsAny
 import kotlin.js.Promise
+import kotlin.js.unsafeCast
+import org.khronos.webgl.Uint8Array
+import org.w3c.dom.url.URL
+import org.w3c.fetch.Response
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
@@ -1515,90 +1522,86 @@ private fun decodeBoundedImage(bytes: ByteArray, expectedMime: String? = null): 
 }
 
 private suspend fun readExternalImage(url: String): ByteArray {
-    val abort = externalImageAbortController()
+    val abort = BrowserAbortController()
     try {
         val parsedUrl = parseAnonymousHttpsImageUrl(url) ?: error("Invalid image URL")
-        val result = fetchExternalImage(parsedUrl, abort, InlineImageMaxBytes).await()
+        val response = browserFetch(
+            parsedUrl,
+            jsObj { init ->
+                init.mode = "cors"
+                init.credentials = "omit"
+                init.referrerPolicy = "no-referrer"
+                init.redirect = "error"
+                init.signal = abort.signal
+            },
+        ).await<Response>()
         coroutineContext.ensureActive()
-        val bytes = ByteArray(externalImageLength(result))
-        var start = bytes.size
-        while (true) {
-            val chunk = popExternalImageChunk(result) ?: break
-            val length = externalImageLength(chunk)
-            start -= length
-            copyBrowserBytes(chunk, 0, bytes, start, length)
+        val declaredLen = response.headers.get("Content-Length")?.trim()?.toDoubleOrNull()
+        val body = response.body?.unsafeCast<ReadableStreamExt>()
+        if (!response.ok || body == null || (declaredLen != null && declaredLen.isFinite() && declaredLen > InlineImageMaxBytes.toDouble())) {
+            error("Image unavailable")
         }
-        check(start == 0) { "External image length mismatch." }
+        val reader = body.getReader()
+        val chunks = mutableListOf<Uint8Array>()
+        var total = 0
+        try {
+            while (true) {
+                val step = reader.read().await<ReadableStreamReadResultExt>()
+                if (step.done) break
+                val value = step.value as? Uint8Array ?: error("Image unavailable")
+                val length = value.byteLength
+                if (length > InlineImageMaxBytes - total) error("Image is too large")
+                total += length
+                chunks.add(value)
+            }
+        } finally {
+            reader.releaseLock()
+        }
+        coroutineContext.ensureActive()
+        val bytes = ByteArray(total)
+        var offset = 0
+        for (chunk in chunks) {
+            val length = chunk.byteLength
+            if (length > 0) copyBrowserBytes(chunk, 0, bytes, offset, length)
+            offset += length
+        }
+        check(offset == total) { "External image length mismatch." }
         return bytes
     } catch (cancelled: kotlinx.coroutines.CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         error("External image unavailable. Open the original link to view it.")
     } finally {
-        abortExternalImage(abort)
+        abort.abort()
     }
 }
 
-@JsFun("() => new AbortController()")
-private external fun externalImageAbortController(): JsAny
+private external interface ReadableStreamExt : JsAny {
+    fun getReader(): ReadableStreamReaderExt
+}
 
-@JsFun("(controller) => controller.abort()")
-private external fun abortExternalImage(controller: JsAny)
+private external interface ReadableStreamReaderExt : JsAny {
+    fun read(): Promise<ReadableStreamReadResultExt>
+    fun releaseLock()
+}
 
-@JsFun("(view) => view.byteLength")
-private external fun externalImageLength(view: JsAny): Int
-
-@JsFun("(result) => result.chunks.pop() ?? null")
-private external fun popExternalImageChunk(result: JsAny): JsAny?
+private external interface ReadableStreamReadResultExt : JsAny {
+    val done: Boolean
+    val value: JsAny?
+}
 
 /**
- * @return parsed `URL` object eligible for anonymous HTTPS fetching, or `null` if [target] cannot be fetched anonymously.
+ * @return canonical `https:` URL eligible for anonymous fetching, or `null` if [target] cannot be fetched anonymously.
  */
-@JsFun(
-    """(target) => {
-        try {
-            const url = new URL(target);
-            return url.protocol === 'https:' && !url.username && !url.password ? url : null;
-        } catch (_) {
-            return null;
-        }
-    }""",
-)
-private external fun parseAnonymousHttpsImageUrl(target: String): JsAny?
+private fun parseAnonymousHttpsImageUrl(target: String): String? = try {
+    val parsed = URL(target)
+    if (parsed.protocol == "https:" && parsed.username.isEmpty() && parsed.password.isEmpty()) parsed.href else null
+} catch (_: Throwable) {
+    null
+}
 
-@JsFun("""(url, controller, limit) => (async () => {
-    const response = await fetch(url, {
-        mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer',
-        redirect: 'error', signal: controller.signal
-    });
-    if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > limit) {
-        throw Error('Image unavailable');
-    }
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-    try {
-        for (;;) {
-            const {done, value} = await reader.read();
-            if (done) break;
-            size += value.byteLength;
-            if (size > limit) throw Error('Image is too large');
-            chunks.push(value);
-        }
-    } finally {
-        reader.releaseLock();
-    }
-    return {byteLength: size, chunks};
-})()""")
-private external fun fetchExternalImage(url: JsAny, abort: JsAny, limit: Int): Promise<JsAny>
-
-@JsFun(
-    """(source, target) => {
-        try {
-            return new URL(source).href === new URL(target).href;
-        } catch (_) {
-            return false;
-        }
-    }""",
-)
-private external fun sameBrowserUrl(source: String, target: String): Boolean
+private fun sameBrowserUrl(source: String, target: String): Boolean = try {
+    URL(source).href == URL(target).href
+} catch (_: Throwable) {
+    false
+}

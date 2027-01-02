@@ -8,12 +8,20 @@ import io.github.stream29.kodex.app.ui.compose.SceneFocusHost
 import io.github.stream29.kodex.app.ui.compose.SceneFocusScope
 import kotlinx.browser.document
 import kotlinx.browser.window
+import org.w3c.dom.Element
 import org.w3c.dom.HTMLElement
+import org.w3c.dom.MutationObserver
+import org.w3c.dom.MutationObserverInit
+import org.w3c.dom.ShadowRoot
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.EventTarget
 import org.w3c.dom.events.KeyboardEvent
-import kotlin.js.JsAny
-import kotlin.js.js
+import kotlin.js.JsArray
+import kotlin.js.JsString
+import kotlin.js.get
+import kotlin.js.set
+import kotlin.js.toJsString
+import kotlin.js.unsafeCast
 
 internal val LocalBrowserFocusHost = staticCompositionLocalOf<BrowserFocusHost?> { null }
 
@@ -56,7 +64,7 @@ internal class BrowserFocusHost(
     private var backing: HTMLElement? = null
     private var backingScene: SceneFocusScope? = null
     private var backingRevocation = 0L
-    private var observer: JsAny? = null
+    private var observer: MutationObserver? = null
     private var frame: Int? = null
     private val refresh: (Event) -> Unit = { sync() }
     private val blur: (Event) -> Unit = {
@@ -224,63 +232,88 @@ internal class BrowserFocusHost(
     }
 }
 
-internal fun deepActiveElement(): HTMLElement? = js("""{
-    let active = document.activeElement;
-    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-        active = active.shadowRoot.activeElement;
-    }
-    return active;
-}""")
+private val ViewportBlockingOverlayIds: Array<String> =
+    arrayOf("kodex-gate", "kodex-renderer-recovery", "kodex-bfcache-veil")
 
-internal fun focusWithoutScroll(element: HTMLElement): Unit = js("element.focus({preventScroll: true})")
-
-private fun viewportCanvas(container: HTMLElement): HTMLElement? = js("""{
-    if (container.shadowRoot) return container.shadowRoot.querySelector('canvas');
-    for (const node of container.querySelectorAll('div')) {
-        if (!node.shadowRoot) continue;
-        const canvas = node.shadowRoot.querySelector('canvas');
-        if (canvas) return canvas;
+internal fun deepActiveElement(): HTMLElement? {
+    var active: Element? = document.activeElement
+    while (active != null) {
+        val next = active.shadowRoot?.unsafeCast<ActiveElementRoot>()?.activeElement ?: break
+        active = next
     }
-    return container.querySelector('canvas');
-}""")
+    return active as? HTMLElement
+}
+
+internal fun focusWithoutScroll(element: HTMLElement) {
+    element.unsafeCast<FocusableElementExt>().focus(jsObj { it.preventScroll = true })
+}
+
+private fun viewportCanvas(container: HTMLElement): HTMLElement? {
+    container.shadowRoot?.let { return it.querySelector("canvas") as? HTMLElement }
+    val divs = container.querySelectorAll("div")
+    for (i in 0 until divs.length) {
+        val shadow = (divs.item(i) as? Element)?.shadowRoot ?: continue
+        val canvas = shadow.querySelector("canvas") as? HTMLElement
+        if (canvas != null) return canvas
+    }
+    return container.querySelector("canvas") as? HTMLElement
+}
 
 private fun shadowRootOf(canvas: HTMLElement): EventTarget? =
-    js("canvas.getRootNode() instanceof ShadowRoot ? canvas.getRootNode() : null")
+    canvas.getRootNode() as? ShadowRoot
 
 internal fun escapedToPage(active: HTMLElement?): Boolean =
-    js("active === document.body || active === document.documentElement")
+    active != null && (active === document.body || active === document.documentElement)
 
-private fun eventOrigin(event: Event): HTMLElement? = js("event.composedPath()[0] || null")
+private fun eventOrigin(event: Event): HTMLElement? {
+    val path = event.composedPath()
+    return if (path.length > 0) path[0] as? HTMLElement else null
+}
 
-private fun viewportAdmitted(container: HTMLElement): Boolean = js("""{
-    if (document.hidden || !document.hasFocus() || !container.isConnected ||
-        container.closest('[hidden],[inert]')) return false;
-    for (const id of ['kodex-gate', 'kodex-renderer-recovery', 'kodex-bfcache-veil']) {
-        const overlay = document.getElementById(id);
-        if (overlay && !overlay.hidden) return false;
+private fun viewportAdmitted(container: HTMLElement): Boolean {
+    if (isBrowserDocumentHidden() || !document.hasFocus() || !container.isConnected ||
+        container.closest("[hidden],[inert]") != null
+    ) {
+        return false
     }
-    return true;
-}""")
+    for (id in ViewportBlockingOverlayIds) {
+        val overlay = document.getElementById(id) as? HTMLElement
+        if (overlay != null && !overlay.hidden) return false
+    }
+    return true
+}
 
-private fun isBrowserEditor(container: HTMLElement, canvas: HTMLElement, active: HTMLElement): Boolean = js("""{
-    const root = canvas.getRootNode();
-    return active.matches('.kodex-browser-editor') && (container.contains(active) || (!!root.host && root.contains(active)));
-}""")
+private fun isBrowserEditor(container: HTMLElement, canvas: HTMLElement, active: HTMLElement): Boolean {
+    val root = canvas.getRootNode()
+    val inShadow = root is ShadowRoot && root.contains(active)
+    return active.matches(".kodex-browser-editor") && (container.contains(active) || inShadow)
+}
 
 private fun isPrivateInput(canvas: HTMLElement, active: HTMLElement, clip: HTMLElement?): Boolean =
-    js("active.getRootNode() === canvas.getRootNode() && active === clip && active.matches('input,textarea')")
+    active.getRootNode() === canvas.getRootNode() && active === clip && active.matches("input,textarea")
 
-private fun observeViewport(container: HTMLElement, canvas: HTMLElement, refresh: () -> Unit): JsAny = js("""{
-    const observer = new MutationObserver(() => refresh());
-    const flags = {attributeFilter: ['hidden', 'inert']};
-    observer.observe(container, flags);
-    for (const id of ['kodex-gate', 'kodex-renderer-recovery', 'kodex-bfcache-veil']) {
-        const overlay = document.getElementById(id);
-        if (overlay) observer.observe(overlay, flags);
+private fun observeViewport(container: HTMLElement, canvas: HTMLElement, refresh: () -> Unit): MutationObserver {
+    val observer = MutationObserver { _, _ -> refresh() }
+    val filter = JsArray<JsString>()
+    filter[0] = "hidden".toJsString()
+    filter[1] = "inert".toJsString()
+    val flags = JsPlainObject().unsafeCast<MutationObserverInit>()
+    flags.attributes = true
+    flags.attributeFilter = filter
+    observer.observe(container, flags)
+    for (id in ViewportBlockingOverlayIds) {
+        document.getElementById(id)?.let { observer.observe(it, flags) }
     }
-    const root = canvas.getRootNode();
-    if (root.host) observer.observe(root, {childList: true, subtree: true});
-    return observer;
-}""")
+    val root = canvas.getRootNode()
+    if (root is ShadowRoot) {
+        val childFlags = JsPlainObject().unsafeCast<MutationObserverInit>()
+        childFlags.childList = true
+        childFlags.subtree = true
+        observer.observe(root, childFlags)
+    }
+    return observer
+}
 
-private fun stopObserving(observer: JsAny): Unit = js("observer.disconnect()")
+private fun stopObserving(observer: MutationObserver) {
+    observer.disconnect()
+}

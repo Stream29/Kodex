@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.visibleUpdatedAt
 import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.isBrowserDocumentHidden
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.CatalogAge
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogAge
 import kotlinx.browser.document
@@ -21,8 +22,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.DurationUnit
 import kotlin.time.Instant
 
-@JsFun("() => !document.hidden")
-private external fun isCatalogPageVisible(): Boolean
+private fun isCatalogPageVisible(): Boolean = !isBrowserDocumentHidden()
 
 internal class CatalogClock(
     val visibleKeys: State<Set<Any>>,

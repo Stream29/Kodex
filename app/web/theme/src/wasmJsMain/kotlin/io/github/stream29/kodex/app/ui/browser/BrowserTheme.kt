@@ -39,7 +39,7 @@ import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.app.ui.browser.resources.Res
 import kotlinx.coroutines.CancellationException
 import org.jetbrains.compose.resources.configureWebResources
-import kotlin.js.js
+import kotlin.js.JsString
 import kotlin.math.roundToLong
 
 private val LocalBrowserMonospaceFontFamily = staticCompositionLocalOf<FontFamily> { FontFamily.Monospace }
@@ -304,9 +304,15 @@ private fun Throwable.fontDiagnostic(): String {
     return diagnostics.joinToString("\nCaused by: ")
 }
 
-private fun protectFontDiagnostic(text: String): String = js(
-    "globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text",
-)
+private fun protectFontDiagnostic(text: String): String {
+    val auth = ThemeGlobalThis.kodexBrowserAuth ?: return text
+    if (ThemeReflect.get(auth, "diagnosticText") !is ThemeJsFunction) return text
+    return try {
+        (auth.diagnosticText(text) as? JsString)?.toString() ?: text
+    } catch (_: Throwable) {
+        text
+    }
+}
 
 @Composable
 private fun BrowserLoadingProgress(loadedBytes: Long, totalBytes: Long, stage: String) {
@@ -452,18 +458,16 @@ internal fun browserTypography(family: FontFamily): Typography {
     )
 }
 
-private fun resolvePackagedWebResourceUrl(path: String): String = js("""
-    (() => {
-        const resolver = globalThis.kodexBrowserAuth?.resolveAssetUrl;
-        if (typeof resolver !== "function") return "";
-        const resolved = resolver(path);
-        if (typeof resolved !== "string") return "";
-        return (resolved.startsWith("/") || resolved.startsWith("http://") || resolved.startsWith("https://"))
-            ? resolved
-            : "";
-    })()
-""")
+private fun resolvePackagedWebResourceUrl(path: String): String {
+    val resolved = resolveBrowserAssetMeta(path)?.url ?: return ""
+    return if (resolved.startsWith("/") || resolved.startsWith("http://") || resolved.startsWith("https://")) {
+        resolved
+    } else {
+        ""
+    }
+}
 
-private fun canFetchBrowserResources(): Boolean = js(
-    """typeof fetch === "function" && typeof document !== "undefined" && typeof location !== "undefined"""",
-)
+private fun canFetchBrowserResources(): Boolean =
+    ThemeReflect.get(ThemeGlobalThis, "fetch") is ThemeJsFunction &&
+        ThemeGlobalThis.document != null &&
+        ThemeGlobalThis.location != null

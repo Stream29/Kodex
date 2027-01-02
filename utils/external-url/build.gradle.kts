@@ -12,6 +12,7 @@ kotlin {
         }
         wasmJsMain.dependencies {
             implementation(libs.kotlinx.coroutines.core)
+            implementation(libs.kotlinx.browser)
         }
     }
 }

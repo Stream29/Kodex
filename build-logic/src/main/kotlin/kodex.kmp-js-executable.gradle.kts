@@ -1,0 +1,20 @@
+import org.gradle.api.artifacts.VersionCatalogsExtension
+
+plugins {
+    kotlin("multiplatform")
+}
+
+configureCoordinates()
+configureJsNodeCommand()
+val kotlinVersion = extensions.getByType<VersionCatalogsExtension>()
+    .named("libs").findVersion("kotlin").get().requiredVersion
+
+kotlin {
+    configureCompiler()
+    js {
+        browser()
+    }
+    sourceSets.named("specMain").dependencies {
+        api("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
+    }
+}

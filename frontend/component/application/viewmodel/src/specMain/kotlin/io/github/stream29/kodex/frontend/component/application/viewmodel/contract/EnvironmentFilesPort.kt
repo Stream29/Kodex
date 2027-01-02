@@ -107,6 +107,14 @@ public interface EnvironmentFilesPort : EnvironmentFileReader {
      * exception contract.
      */
     public fun htmlModuleAddress(htmlPath: String, reference: String): String
+
+    /**
+     * Trusted, non-blank, tag-free synchronous JavaScript body compiled by `:app-web-preview-head`
+     * used to restore hoisted `<head>` attributes after the preview CSP and referrer policy tags.
+     *
+     * Pure synchronous read with no I/O or DOM access; never accepts author input.
+     */
+    public val htmlHeadRestoreScript: String
 }
 
 public sealed interface EnvironmentFileWriteResult {

@@ -1,6 +1,8 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
 import org.gradle.api.tasks.Sync
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.api.tasks.Copy
 
 plugins {
     id("kodex.spec-api-module")
@@ -8,6 +10,8 @@ plugins {
     id("kodex.kmp-web-executable")
     alias(libs.plugins.compose.multiplatform)
 }
+
+val browserBootAssets = registerAssetConsumer("browserBootAssets", ":app-browser-boot", "browserBootAssetsElements")
 
 kotlin {
     wasmJs {
@@ -27,6 +31,9 @@ kotlin {
             implementation(compose.material3)
             implementation(compose.ui)
         }
+        wasmJsMain.dependencies {
+            implementation(project(":utils-browser"))
+        }
     }
 }
 
@@ -38,6 +45,14 @@ val generateAdminWebVersion = tasks.register<GenerateKodexVersion>("generateAdmi
 }
 kotlin.sourceSets.named("wasmJsMain") {
     kotlin.srcDir(generateAdminWebVersion.map { it.outputFile.get().asFile.parentFile })
+}
+
+tasks.named<Copy>("wasmJsProcessResources") {
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    dependsOn(browserBootAssets)
+    from(browserBootAssets.flatMap { it.elements }) {
+        rename { "admin-boot.js" }
+    }
 }
 
 val adminBrowserDistribution = tasks.named<Sync>("wasmJsBrowserDistribution")

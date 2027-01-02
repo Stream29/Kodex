@@ -6,6 +6,15 @@ plugins {
     alias(libs.plugins.compose.multiplatform)
 }
 
+val diagramAssets = registerAssetConsumer("diagramAssets", ":app-web-diagram", "diagramAssetsElements")
+val generateEmbeddedDiagramScript = tasks.register<GenerateEmbeddedJsSourceTask>("generateEmbeddedDiagramScript") {
+    scriptFile.set(layout.file(diagramAssets.flatMap { it.elements }.map { files -> files.single().asFile }))
+    packageName.set("io.github.stream29.kodex.app.ui.compose")
+    propertyName.set("EmbeddedMermaidDiagramScript")
+    mode.set("inline-html-script")
+    outputFile.set(layout.buildDirectory.file("generated/diagram-script/EmbeddedMermaidDiagramScript.kt"))
+}
+
 kotlin {
     wasmJs {
         compilations.named("main") {
@@ -29,6 +38,7 @@ kotlin {
             implementation(project(":frontend-component-schedules-view"))
             implementation(project(":frontend-component-session-catalog-view"))
             implementation(project(":rpc-browser-client"))
+            implementation(project(":utils-browser"))
             implementation(project(":utils-external-url"))
             implementation(project(":utils-image-inspection"))
             implementation(libs.multiplatform.markdown.core)
@@ -43,6 +53,9 @@ kotlin {
             implementation(compose.foundation)
             implementation(compose.material3)
             implementation(compose.ui)
+        }
+        wasmJsMain {
+            kotlin.srcDir(generateEmbeddedDiagramScript.map { it.outputFile.get().asFile.parentFile })
         }
     }
 }

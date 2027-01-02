@@ -20,9 +20,11 @@ object ArchitectureRegistry {
     private val jvm = setOf("jvm")
     private val native = setOf("linuxX64", "linuxArm64", "macosArm64", "mingwX64")
     private val web = setOf("wasmJs")
+    private val js = setOf("js")
     private val desktop = native + jvm
     private val frontend = native + web
     private val shared = frontend + jvm
+    private val sharedJs = shared + js
 
     val modules = buildList<ArchitectureModule> {
         fun register(role: ArchitectureRole, platforms: Set<String>, vararg paths: String) {
@@ -30,8 +32,11 @@ object ArchitectureRegistry {
         }
         register(Utility, shared,
             "utils/coroutines", "utils/diagnostics", "utils/image-inspection", "utils/kotlinx-io-serialization",
-            "utils/local-storage", "utils/patch", "utils/rpc-exception", "utils/shell-client", "utils/sqlite", "utils/test-model-dsl",
+            "utils/local-storage", "utils/patch", "utils/rpc-exception", "utils/shell-client", "utils/test-model-dsl",
         )
+        add(ArchitectureModule("utils/sqlite", Utility, shared, assetEdges = setOf(":utils-sqlite-worker")))
+        register(Utility, web, "utils/browser")
+        register(Utility, js, "utils/sqlite/worker")
         register(Utility, desktop,
             "utils/images", "utils/kotlinx-io-coroutines", "utils/ktor-client-ext", "utils/logging/backend-scope",
             "utils/os-environment", "utils/process-client", "utils/shell-client/system", "utils/zlib",
@@ -39,6 +44,7 @@ object ArchitectureRegistry {
         register(Utility, frontend, "utils/external-url", "utils/terminal-text")
         add(ArchitectureModule("utils/redis", Utility, jvm, setOf(REDIS)))
         register(Kernel, shared, "agent-core/identity", "mcp/result", "tool/intent-name")
+        register(Domain, sharedJs, "auth/login")
         register(Domain, shared,
             "acp/contract", "admin/contract", "agent-core/context/settings", "agent-core/history", "agent-core/state", "agent-core/storage",
             "agent-core/turn", "agent-schedule/contract", "agent-session/models", "auth/contract", "cli/usage",
@@ -62,6 +68,7 @@ object ArchitectureRegistry {
         )
         register(Adapter, desktop, "mcp/backend")
         register(Adapter, web, "rpc/browser-client")
+        register(Adapter, js, "frontend/web-shell")
         register(Adapter, shared,
             "rpc/client", "frontend/rpc", "frontend/component/agent/contract",
             "frontend/component/session/contract", "frontend/component/application/viewmodel",
@@ -87,11 +94,20 @@ object ArchitectureRegistry {
         add(ArchitectureModule("backend/persistence", Adapter, jvm, setOf(JDBC, REDIS)))
         register(Host, desktop, "app/daemon")
         register(Host, native, "app/cli")
-        register(Host, web, "app/web/renderer", "app/web/theme")
-        add(ArchitectureModule("app/web", Host, web, assetEdges = setOf(":utils-sqlite")))
+        register(Host, js, "app/browser-boot", "app/web/gate", "app/web/diagram", "app/web/preview-head")
+        add(ArchitectureModule("app/web/worker", Host, js, assetEdges = setOf(":app-browser-boot")))
+        register(Host, web, "app/web/theme")
+        add(ArchitectureModule("app/web/renderer", Host, web, assetEdges = setOf(":app-web-diagram")))
+        add(ArchitectureModule("app/web", Host, web, assetEdges = setOf(
+            ":utils-sqlite",
+            ":app-browser-boot",
+            ":app-web-gate",
+            ":app-web-worker",
+            ":app-web-preview-head",
+        )))
         add(ArchitectureModule("app/cloud-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
             setOf(":app-web", ":app-cli")))
-        add(ArchitectureModule("app/admin-web", Host, web))
+        add(ArchitectureModule("app/admin-web", Host, web, assetEdges = setOf(":app-browser-boot")))
         add(ArchitectureModule("app/admin-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
             setOf(":app-admin-web")))
         add(ArchitectureModule("ops", Host, jvm))
@@ -99,7 +115,7 @@ object ArchitectureRegistry {
         add(ArchitectureModule("integration-test", Host, jvm, setOf(KTOR_SERVER, JDBC, REDIS)))
     }
     val byId = modules.associateBy { it.id }.also { index ->
-        require(index.size == 125 && modules.size == index.size)
-        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 11))
+        require(index.size == 134 && modules.size == index.size)
+        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(23, 3, 36, 3, 53, 16))
     }
 }

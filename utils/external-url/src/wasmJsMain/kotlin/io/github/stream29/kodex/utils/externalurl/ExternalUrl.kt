@@ -4,8 +4,30 @@ package io.github.stream29.kodex.utils.externalurl
 
 import kotlin.js.ExperimentalWasmJsInterop
 import kotlin.js.JsAny
+import kotlin.js.JsName
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import org.w3c.dom.Window
+import org.w3c.dom.url.URL
+
+@JsName("globalThis")
+private external object ExternalUrlGlobalThis : JsAny {
+    val window: Window?
+}
+
+@JsName("Reflect")
+private external object ExternalUrlReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
+
+@JsName("Function")
+private external class ExternalUrlJsFunction : JsAny
+
+@JsName("Object")
+private external object ExternalUrlObjectStatics : JsAny {
+    @JsName("is")
+    fun isSame(a: JsAny?, b: JsAny?): Boolean
+}
 
 @OptIn(ExperimentalWasmJsInterop::class)
 internal interface BrowserExternalUrlHost {
@@ -21,88 +43,47 @@ internal interface BrowserTabHandle {
 }
 
 private object DomBrowserExternalUrlHost : BrowserExternalUrlHost {
-    override fun parseHttpOrHttps(url: String): String? = parseBrowserHttpUrl(url)
+    override fun parseHttpOrHttps(url: String): String? = try {
+        val parsed = URL(url)
+        if (parsed.protocol != "http:" && parsed.protocol != "https:") null else parsed.href
+    } catch (_: Throwable) {
+        null
+    }
 
     override fun openBlankTab(): BrowserTabHandle? {
-        val raw = jsOpenBlankTab() ?: return null
-        return DomBrowserTabHandle(raw)
+        return try {
+            val win = ExternalUrlGlobalThis.window ?: return null
+            if (ExternalUrlReflect.get(win, "open") !is ExternalUrlJsFunction) return null
+            val opened = win.open("", "_blank") ?: return null
+            DomBrowserTabHandle(opened)
+        } catch (_: Throwable) {
+            null
+        }
     }
 }
 
 @OptIn(ExperimentalWasmJsInterop::class)
 private class DomBrowserTabHandle(
-    private val tab: JsAny,
+    private val tab: Window,
 ) : BrowserTabHandle {
-    override fun clearOpener(): Boolean = jsClearTabOpener(tab)
-    override fun navigate(url: String) {
-        jsNavigateTab(tab, url)
+    override fun clearOpener(): Boolean = try {
+        tab.opener = null
+        ExternalUrlObjectStatics.isSame(tab.opener, null)
+    } catch (_: Throwable) {
+        false
     }
+
+    override fun navigate(url: String) {
+        tab.location.replace(url)
+    }
+
     override fun closeQuietly() {
-        jsCloseTabQuietly(tab)
+        try {
+            tab.close()
+        } catch (_: Throwable) {
+        }
     }
 }
-
-@OptIn(ExperimentalWasmJsInterop::class)
-@JsFun(
-    """(rawUrl) => {
-        try {
-            const parsed = new URL(rawUrl);
-            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-                return null;
-            }
-            return parsed.href;
-        } catch (_) {
-            return null;
-        }
-    }""",
-)
-private external fun parseBrowserHttpUrl(rawUrl: String): String?
-
-@OptIn(ExperimentalWasmJsInterop::class)
-@JsFun(
-    """() => {
-        try {
-            if (typeof window === 'undefined' || typeof window.open !== 'function') {
-                return null;
-            }
-            return window.open('', '_blank') || null;
-        } catch (_) {
-            return null;
-        }
-    }""",
-)
-private external fun jsOpenBlankTab(): JsAny?
-
-@OptIn(ExperimentalWasmJsInterop::class)
-@JsFun(
-    """(tab) => {
-        try {
-            tab.opener = null;
-            return tab.opener === null;
-        } catch (_) {
-            return false;
-        }
-    }""",
-)
-private external fun jsClearTabOpener(tab: JsAny): Boolean
-
-@OptIn(ExperimentalWasmJsInterop::class)
-@JsFun(
-    """(tab, url) => {
-        tab.location.replace(url);
-    }""",
-)
-private external fun jsNavigateTab(tab: JsAny, url: String)
-
-@OptIn(ExperimentalWasmJsInterop::class)
-@JsFun(
-    """(tab) => {
-        try {
-            tab.close();
-        } catch (_) {}
-    }""",
-)
-private external fun jsCloseTabQuietly(tab: JsAny)
 
 public actual suspend fun openExternalUrl(url: String): OpenExternalUrlResult =
     openExternalUrlInBrowser(url, DomBrowserExternalUrlHost)

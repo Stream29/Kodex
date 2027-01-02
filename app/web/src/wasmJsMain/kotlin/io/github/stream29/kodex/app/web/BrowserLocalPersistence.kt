@@ -44,6 +44,11 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.isValid
 import io.github.stream29.kodex.cli.app.WorkspaceLocalSeed
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.utils.browser.addBrowserEventListener
+import io.github.stream29.kodex.utils.browser.beginBrowserPageHideFlushRound
+import io.github.stream29.kodex.utils.browser.ensureBrowserPageHideRoundLifecycle
+import io.github.stream29.kodex.utils.browser.isBrowserDocumentHidden
+import io.github.stream29.kodex.utils.browser.registerBeforePageHideFlush as registerDocumentBeforePageHideFlush
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreReadResult
@@ -92,8 +97,8 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import org.kotlincrypto.hash.sha2.SHA256
-import org.w3c.dom.events.Event
 import kotlin.js.JsAny
+import kotlin.js.JsName
 import kotlin.js.Promise
 
 internal const val DraftsStorageNamespace: String = "composer.drafts"
@@ -1501,7 +1506,9 @@ internal class BrowserLocalPersistenceController(
         }
         pageFlushRegistration = try {
             if (defaultPageFlush && registerBeforePageHideFlush == null && beforePageHideFlushRegistration != null) {
-                registerBrowserPageListeners(::schedulePageFlush, ::beginBrowserPageHide)
+                registerBrowserPageListeners(::schedulePageFlush) { event ->
+                    beginBrowserPageHideFlushRound(event)
+                }
             } else {
                 registerPageFlush?.invoke(::schedulePageFlush)
             }
@@ -3052,88 +3059,62 @@ private fun Throwable.diagnosticSummary(): String {
 internal fun registerBrowserPageFlush(onFlush: () -> Unit): AutoCloseable =
     registerBrowserPageListeners(onFlush) { onFlush() }
 
-private fun registerBrowserPageListeners(onFlush: () -> Unit, pageHideListener: (Event) -> Unit): AutoCloseable {
-    val visibilityListener: (Event) -> Unit = {
+private fun registerBrowserPageListeners(onFlush: () -> Unit, pageHideListener: (JsAny) -> Unit): AutoCloseable {
+    val visibilitySubscription = addBrowserEventListener(document, "visibilitychange") {
         if (isBrowserDocumentHidden()) onFlush()
     }
-    document.addEventListener("visibilitychange", visibilityListener)
-    try {
-        window.addEventListener("pagehide", pageHideListener)
+    val pageHideSubscription = try {
+        addBrowserEventListener(window, "pagehide", listener = pageHideListener)
     } catch (failure: Throwable) {
-        document.removeEventListener("visibilitychange", visibilityListener)
+        visibilitySubscription.dispose()
         throw failure
     }
     return AutoCloseable {
-        document.removeEventListener("visibilitychange", visibilityListener)
-        window.removeEventListener("pagehide", pageHideListener)
+        visibilitySubscription.dispose()
+        pageHideSubscription.dispose()
     }
 }
 
 internal fun registerBrowserSqliteBeforePageHideFlush(onFlushAsync: () -> Promise<JsAny?>): AutoCloseable {
-    installBrowserPageHideCoordinator()
-    val token = addBrowserSqliteBeforePageHideFlush(onFlushAsync)
+    ensureBrowserPageHideRoundLifecycle()
+    val subscription = registerDocumentBeforePageHideFlush { onFlushAsync() }
     return AutoCloseable {
-        removeBrowserSqliteBeforePageHideFlush(token)
+        subscription.dispose()
     }
 }
 
 internal fun registerBrowserPageHide(onPageHide: () -> Unit): AutoCloseable {
-    val listener: (Event) -> Unit = {
-        onPageHide()
-    }
-    window.addEventListener("pagehide", listener)
+    val subscription = addBrowserEventListener(window, "pagehide") { onPageHide() }
     return AutoCloseable {
-        window.removeEventListener("pagehide", listener)
+        subscription.dispose()
     }
 }
 
-@JsFun("() => typeof document !== 'undefined' && (document.visibilityState === 'hidden' || Boolean(document.hidden))")
-private external fun isBrowserDocumentHidden(): Boolean
-
-@JsFun("""() => {
-    let handlers = globalThis.__kodexLocalSqliteBeforePageHideFlush;
-    if (!(handlers instanceof Set)) {
-        handlers = new Set(Array.isArray(handlers) ? handlers : []);
-        globalThis.__kodexLocalSqliteBeforePageHideFlush = handlers;
+private fun createVoidBrowserPromise(executor: (() -> Unit) -> Unit): Promise<JsAny?> =
+    Promise { resolve, _ ->
+        executor { resolve(null) }
     }
-    if (handlers.begin) return;
-    handlers.begin = (event) => {
-        if (handlers.round?.event === event) return handlers.round;
-        const start = performance.now();
-        const hooks = [...handlers];
-        if (!handlers.round) {
-            addEventListener('pageshow', () => { handlers.round = null; }, { capture: true, once: true });
-        }
-        let finish;
-        const done = new Promise(resolve => { finish = resolve; });
-        // A hook can synchronously enter SQLite before returning its own Promise.
-        const round = handlers.round = { event, start, done, hasHooks: hooks.length > 0 };
-        const pending = hooks.map(hook => new Promise(resolve => resolve(hook())));
-        Promise.allSettled(pending).then(() => finish());
-        return round;
-    };
-}""")
-private external fun installBrowserPageHideCoordinator()
 
-@JsFun("(event) => { globalThis.__kodexLocalSqliteBeforePageHideFlush.begin(event); }")
-private external fun beginBrowserPageHide(event: Event)
+private external interface PersistenceBrowserConsole : JsAny {
+    fun warn(message: String)
+}
 
-@JsFun("""(handler) => {
-    const handlers = globalThis.__kodexLocalSqliteBeforePageHideFlush;
-    const fn = () => Promise.resolve(handler());
-    handlers.add(fn);
-    return fn;
-}""")
-private external fun addBrowserSqliteBeforePageHideFlush(handler: () -> Promise<JsAny?>): JsAny
+@JsName("globalThis")
+private external object PersistenceGlobalThis : JsAny {
+    val console: PersistenceBrowserConsole?
+}
 
-@JsFun("""(token) => {
-    const handlers = globalThis.__kodexLocalSqliteBeforePageHideFlush;
-    if (handlers instanceof Set) handlers.delete(token);
-}""")
-private external fun removeBrowserSqliteBeforePageHideFlush(token: JsAny)
+@JsName("Reflect")
+private external object PersistenceReflect : JsAny {
+    fun get(target: JsAny, propertyKey: String): JsAny?
+}
 
-@JsFun("(executor) => new Promise((resolve) => { executor(() => resolve(null)); })")
-private external fun createVoidBrowserPromise(executor: (() -> Unit) -> Unit): Promise<JsAny?>
+@JsName("Function")
+private external class PersistenceJsFunction : JsAny
 
-@JsFun("(message) => { if (typeof console !== 'undefined' && typeof console.warn === 'function') console.warn(message); }")
-internal external fun logBrowserPersistenceWarning(message: String)
+internal fun logBrowserPersistenceWarning(message: String) {
+    val consoleObj = PersistenceGlobalThis.console ?: return
+    if (PersistenceReflect.get(consoleObj, "warn") is PersistenceJsFunction) {
+        consoleObj.warn(message)
+    }
+}

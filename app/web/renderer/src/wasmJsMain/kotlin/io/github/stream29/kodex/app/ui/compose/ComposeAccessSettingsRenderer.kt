@@ -4,7 +4,10 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserGlobal
 import io.github.stream29.kodex.app.web.renderer.ui.BrowserUiPasswordEditor
+import io.github.stream29.kodex.app.web.renderer.ui.JsErrorMeta
+import io.github.stream29.kodex.app.web.renderer.ui.JsFunctionClass
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.TextInputCursorState
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
@@ -17,6 +20,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.js.JsAny
+import kotlin.js.JsString
+import kotlin.js.Promise
+import kotlin.js.unsafeCast
 
 @Composable
 internal fun rememberComposeAccessSettingsRenderer(): AccessSettingsRenderer {
@@ -101,19 +108,32 @@ internal fun ComposeCopyableText(
 }
 
 // The DOM bootstrap installs this function only for an authenticated direct backend session.
-@JsFun("() => typeof globalThis.kodexRegisterPasskey === 'function'")
-private external fun hasNativePasskeyRegistration(): Boolean
+private fun hasNativePasskeyRegistration(): Boolean =
+    BrowserGlobal.kodexRegisterPasskeyRef is JsFunctionClass
 
-@JsFun(
-    """(label, done) => {
-        try {
-            if (typeof globalThis.kodexRegisterPasskey !== 'function') {
-                done("Browser passkey registration is unavailable."); return;
-            }
-            const failed = error => done(error?.constructor?.name === "DisplayError" && typeof error.message === "string"
-                ? error.message : "The browser did not confirm passkey registration.");
-            Promise.resolve(globalThis.kodexRegisterPasskey(label)).then(() => done(""), failed);
-        } catch (_) { done("The browser could not start passkey registration."); }
-    }""",
-)
-private external fun registerNativePasskey(label: String, done: (String) -> Unit)
+private fun registerNativePasskey(label: String, done: (String) -> Unit) {
+    try {
+        if (!hasNativePasskeyRegistration()) {
+            done("Browser passkey registration is unavailable.")
+            return
+        }
+        Promise.resolve(BrowserGlobal.kodexRegisterPasskey(label)).then<JsAny?>(
+            onFulfilled = {
+                done("")
+                null
+            },
+            onRejected = { error ->
+                val meta = error.unsafeCast<JsErrorMeta>()
+                val ctorName = (meta.constructor?.name as? JsString)?.toString()
+                val message = (meta.message as? JsString)?.toString()
+                done(
+                    if (ctorName == "DisplayError" && message != null) message
+                    else "The browser did not confirm passkey registration.",
+                )
+                null
+            },
+        )
+    } catch (_: Throwable) {
+        done("The browser could not start passkey registration.")
+    }
+}

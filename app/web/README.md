@@ -15,7 +15,9 @@ Use the repository's verified JDK/Gradle Daemon and toolchain conventions:
 
 - Website: `app/web/build/dist/wasmJs/productionExecutable/` (assembled by `assembleWebShell` from the raw Kotlin/Webpack output in `app/web/build/dist/wasmJs/productionExecutableRaw/` and verified by `verifyWebMathAssets`).
 - Archive: `app/web/build/distributions/kodex-web-<application-version>.zip`.
-- The distribution includes `asset-manifest.json`, `sw.js`, `version.txt`, content-hashed root Wasm binaries (`<64hex>.wasm`), query-fingerprinted `?h=<64hex>` gate/app/font URLs, and a grouped `sqlite/<group-hash>/` SQLite bundle (with no duplicate SQLite files at the distribution root).
+- All browser entry scripts are compiled from Kotlin/JS modules rather than handwritten JS files in `app/web/src/wasmJsMain/resources/`: inline Boot guard (`:app-browser-boot` injected into `index.html`), sign-in/update gate (`:app-web-gate` → `browser-auth.js`), service worker (`:app-web-worker` → `sw.js`), dedicated SQLite worker (`:utils-sqlite-worker` → `kodex-sqlite.worker.js`), isolated Mermaid sandbox/viewer (`:app-web-diagram`), and synchronous HTML preview head-restore IIFE (`:app-web-preview-head`).
+- The production distribution includes `asset-manifest.json`, `sw.js`, `version.txt`, content-hashed root Wasm binaries (`<64hex>.wasm`), query-fingerprinted `?h=<64hex>` gate/app/font URLs, and a grouped 3-file `sqlite/<group-hash>/` SQLite bundle (`kodex-sqlite.worker.js`, `kodex-sqlite-runtime.js`, `sqlite3.wasm`, with no duplicate SQLite files at the distribution root).
+- **Development distribution / dev server:** Run from the Gradle development distribution (`./gradlew :app-web:wasmJsBrowserDevelopmentExecutableDistribution` → `app/web/build/dist/wasmJs/developmentExecutable/`) or the Gradle dev server. The bare source directory `app/web/src/wasmJsMain/resources/` is only a static fallback template and no longer contains `browser-auth.js`, `sw.js`, or the inlined Boot guard, so it cannot serve interactive sign-in directly.
 - The archive additionally contains an outer `SHA256SUMS` manifest covering every website file. After extraction, `sha256sum -c SHA256SUMS` verifies completeness, not publisher identity.
 - Serve the entire extracted tree, including packaged fonts/resources and `asset-manifest.json`. Do not copy only the `.wasm` file.
 - When serving under a reverse-proxy path prefix, the prefix must end with a trailing `/` (for example `/gateway/kodex/`) so relative `./` module and Wasm URLs resolve cleanly.
@@ -45,13 +47,13 @@ The release manifest lists `kodex-mermaid.js?h=<sha256>` as `mermaid-engine` wit
 
 - Tests below have different boundaries. Source preparation, compilation, offscreen rendering and real browser runs are separate results; none updates an installed executable.
 
-- Sensitive-response scanner unit tests: `node --test app/web/scripts/test-sensitive-response-scanner.mjs`, without a browser or backend.
+- Shared Web shell pure-model, manifest/digest, receipt, push-target, and diagnostic redaction tests: `./gradlew :frontend-web-shell:jsNodeTest :auth-login:jvmTest :auth-login:jsNodeTest`, without a browser or backend.
+- SQLite coordination and HTML preview prologue unit tests: `./gradlew :utils-sqlite:jvmTest :frontend-component-application-viewmodel:jvmTest`.
 - Protocol/admission and original Native paths: `:rpc-protocol:linuxX64Test`, `:app-cli:linuxX64Test`.
 - Connection routing/recovery: `:rpc-browser-client:wasmJsBrowserTest`, with a headless browser only as the batch test runtime.
 - Shared pages/capability degradation: renderer test-support's raster/offscreen suite, not repeated full business-browser sessions.
 - Framework compatibility: the independent producer's `binary-probe` build exercises raster owners and their DOM listener against staged Maven binaries, including pre-mirror dispatch and layout reuse. The publication workflow requires all four strict regressions and checks official-root/fork-leaf selection.
 - Headless Chrome can retain a hidden document with animation frames paused after unfreeze. Focus/visibility restoration in a diagnostic is not proof of normal background-tab renewal.
-- To inspect that host behavior without Wasm, a backend or credentials, run `node app/web/scripts/check-lifecycle-host.mjs`. It prints visibility, focus, animation-frame and ordinary DOM-click observations; it is diagnostic, not product acceptance.
 - Expected fetch rejection is contained in connection recovery; cancellation still releases the connection owner. Runtime exceptions remain a strict failure, not an expected result to filter out.
 
 ## Historical browser evidence
