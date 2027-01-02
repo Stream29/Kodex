@@ -16,7 +16,8 @@ internal fun isNotFoundOutput(text: String): Boolean = text.lowercase().let { s 
 internal fun isGhcrTagAbsent(text: String, ref: String): Boolean = ref.lowercase().let { r ->
     text.lowercase().let { s -> r.startsWith("ghcr.io/") && errBlockTokens.none { it in s } && Regex("""(?:^|[^a-z0-9._:@/-])${Regex.escape(r)}:\s*(?:not found|manifest[_ ]unknown|name[_ ]unknown)(?:\s|$|[.,;\)])""").containsMatchIn(s) }
 }
-private val jsonTokRe = Regex("""[ \t\r\n]*(?:["](?:[^"\\\u0000-\u001F]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*["]|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[\[\]{}:,])""")
+private val jsonTokRe = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[\[\]{}:,]""")
+private val jsonEscRe = Regex("""\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})""")
 private val ossAuxRe = mapOf("Request Id" to Regex("""^(?=.*[0-9])[A-Za-z0-9._-]+\.?$"""), "EC" to Regex("""^(?:[0-9]{4}-[0-9]{8}|(?=.*[0-9])[A-Za-z0-9-]+)\.?$"""), "Request Endpoint" to Regex("""^(?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::[0-9]+)?/?\.?$"""),
     "Timestamp" to Regex("""^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT)\.?$"""))
 private fun String.splitLines(): List<String> = replace("\r\n", "\n").split('\n').map { it.trimEnd(' ', '\t') }
@@ -29,7 +30,14 @@ internal fun isOssHeadMissing(out: String, err: String): Boolean = err.splitLine
         seen.add(k) && '\r' !in r && (r.isEmpty() || r.startsWith(' ')) && r.drop(1).let { v -> if (k == "Message") v.trimEnd('.', ' ', '\t').lowercase() in setOf("", "the specified key does not exist", "not found", "notfound", "no such key", "nosuchkey") else ossAuxRe[k]?.matches(v) == true } } == true } } }
 private fun checkStrictJson(s: String): Boolean {
     var pos = 0
-    fun next(): String? = jsonTokRe.matchAt(s, pos)?.also { pos = it.range.last + 1 }?.value?.trimStart(' ', '\t', '\r', '\n')
+    fun next(): String? {
+        while (pos < s.length && s[pos] in " \t\r\n") pos++
+        if (pos >= s.length) return null
+        if (s[pos] != '"') return jsonTokRe.matchAt(s, pos)?.also { pos = it.range.last + 1 }?.value
+        var i = pos + 1
+        while (i < s.length && s[i] != '"') i = if (s[i] == '\\') jsonEscRe.matchAt(s, i)?.range?.last?.plus(1) ?: return null else if (s[i].code >= 0x20) i + 1 else return null
+        return if (i < s.length) s.substring(pos, i + 1).also { pos = i + 1 } else null
+    }
     fun read(t: String? = next()): Boolean {
         if (t != "{" && t != "[") return t != null && t !in setOf(":", ",", "}", "]")
         val (end, keys) = (if (t == "{") "}" else "]") to mutableSetOf<String>()
@@ -134,14 +142,9 @@ internal fun verifyRelease(opts: Map<String, List<String>>) {
 internal fun publishImage(opts: Map<String, List<String>>) {
     val (role, v) = opts.req("role").also { require(it in setOf("cloud", "admin", "probe")) { "Invalid role: $it" } } to requireVer(opts.req("version"))
     val (jar, dockerfile) = Path.of(opts.req("jar")) to Path.of(opts.opt("dockerfile") ?: repoRoot().resolve("deploy/docker/Dockerfile.jvm").toString())
-    val (base, repo) = opts.req("base-image").also { require("@sha256:" in it) { "Base image must pin @sha256 digest" } } to opts.req("repo").also { require(it.startsWith("ghcr.io/stream29/")) { "Unexpected GHCR repo: $it" } }
+    val (base, repo) = opts.req("base-image").also { require("@sha256:" in it) { "Base image must pin @sha256 digest" } } to opts.req("repo").also(::parseGhcrStream29Pkg)
     if (role != "probe") ZipFile(jar.toFile()).use { check(it.readEntry("kodex-$role-version.txt").decodeToString().trim() == v) { "$role JAR version != $v" } }
     withTempDir("kodex-img-") { tmp ->
-        val anonDir = Files.createDirectory(tmp.resolve("anon-docker"))
-        val pluginDirs = listOf("DOCKER_CONFIG" to "", "HOME" to ".docker").mapNotNull { (k, s) -> System.getenv(k)?.takeIf(String::isNotBlank)?.let { Path.of(it, s, "cli-plugins").toAbsolutePath().normalize().toString() } }.distinct()
-        JsonObject(emptyMap()).let { e -> Files.writeString(anonDir.resolve("config.json"), json.encodeToString(JsonObject.serializer(), JsonObject(mapOf("auths" to e, "credsStore" to JsonPrimitive(""), "credHelpers" to e, "cliPluginsExtraDirs" to JsonArray(pluginDirs.map(::JsonPrimitive)))))) }
-        val dockerBin = System.getenv("PATH").orEmpty().split(File.pathSeparatorChar).filter(String::isNotBlank).map { Path.of(it, "docker").toAbsolutePath().normalize() }.firstOrNull { Files.isRegularFile(it) && Files.isExecutable(it) }?.toString() ?: error("no docker")
-        val anonEnv = cleanEnv(extra = mapOf("HOME" to "$anonDir", "DOCKER_CONFIG" to "$anonDir", "PATH" to "$anonDir"))
         val dockerEnv = cleanEnv("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", *proxyVars)
         val ref = "$repo:$v"
         val (preRc, preOut, preErr) = exec(listOf("docker", "buildx", "imagetools", "inspect", ref), 60, env = dockerEnv, checkExit = false)
@@ -155,10 +158,74 @@ internal fun publishImage(opts: Map<String, List<String>>) {
         exec(listOf("docker", "buildx", "build", "--platform", "linux/amd64", "-f", "${ctx.resolve("Dockerfile.jvm")}", "--build-arg", "JAVA_IMAGE=$base", "-t", "$repo:$v", "--push", "--metadata-file", "${tmp.resolve("meta.json")}", "$ctx"), 600, env = dockerEnv)
         val digest = parseObj(Files.readAllBytes(tmp.resolve("meta.json"))).str("containerimage.digest").also { check(Regex("^sha256:[0-9a-f]{64}$").matches(it)) { "Invalid digest: $it" } }
         println("Pushed (pending anonymous readback): $ref $repo@$digest")
-        fun anonInspect(target: String): Boolean = exec(listOf(dockerBin, "buildx", "imagetools", "inspect", target), 120, env = anonEnv).second.splitLines().let { ls ->
-            ls.singleOrNull { it.startsWith("Digest:") }?.drop(7)?.takeIf { it.firstOrNull() in setOf(' ', '\t') }?.trimStart(' ', '\t') == digest && ls.any { Regex("^[ \\t]*Platform:[ \\t]+linux/amd64$").matches(it) } }
-        check(anonInspect("$repo@$digest") && anonInspect(ref)) { "Anonymous GHCR readback failed for $ref@$digest" }
+        verifyGhcrAnonymousLive(parseGhcrStream29Pkg(repo), v, digest)
         println("$repo@$digest")
+    }
+}
+internal fun parseGhcrStream29Pkg(repo: String): String = repo.removePrefix("ghcr.io/stream29/").also { p -> require(repo.startsWith("ghcr.io/stream29/") && p.isNotEmpty() && "stream29/$p".length <= 255 && p.split('/').all { Regex("^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$").matches(it) }) { "Invalid GHCR repo: $repo" } }
+private fun verifyGhcrAnonymousLive(pkg: String, version: String, digest: String) {
+    val coord = "ghcr.io/stream29/$pkg:$version@$digest"
+    val client = try { HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).followRedirects(HttpClient.Redirect.NEVER).sslContext(javax.net.ssl.SSLContext.getInstance("TLS").apply { init(emptyArray(), null, null) }).connectTimeout(java.time.Duration.ofSeconds(10)).build() } catch (_: Throwable) { throw IllegalStateException("GHCR anonymous client failed for $coord") }
+    var err: Throwable? = null
+    try { verifyGhcrAnonymous(pkg, version, digest) { req ->
+        val fut = client.sendAsync(req, HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), 4_194_304L))
+        try { fut.get(30L, java.util.concurrent.TimeUnit.SECONDS).let { Triple(it.statusCode(), it.headers(), it.body()) } } catch (e: Throwable) {
+            fut.cancel(true)
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            throw e
+        }
+    } } catch (e: Throwable) { err = e } finally { try { client.shutdownNow() } catch (_: Throwable) { if (err == null) err = IllegalStateException("GHCR anonymous client-close failed for $coord") } }
+    err?.let { throw it }
+}
+internal fun verifyGhcrAnonymous(pkg: String, version: String, digest: String, send: (HttpRequest) -> Triple<Int, HttpHeaders, ByteArray>) {
+    val (digestRe, imgTypes) = Regex("^sha256:[0-9a-f]{64}$") to setOf("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+    val allTypes = setOf("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json") + imgTypes
+    val coord = "ghcr.io/stream29/${parseGhcrStream29Pkg("ghcr.io/stream29/$pkg")}:${requireVer(version)}@$digest".also { require(digestRe.matches(digest)) { "Invalid digest: $digest" } }
+    var state: Pair<String, Int?> = "token" to null
+    fun hdr(h: HttpHeaders, k: String): String? = h.allValues(k).singleOrNull()?.trim(' ', '\t')?.takeIf(String::isNotEmpty)
+    fun str(o: JsonObject, k: String): String? = (o[k] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content
+    fun linuxAmd64(o: JsonObject): Boolean = str(o, "os") == "linux" && str(o, "architecture") == "amd64" && (o["variant"] == null || o["variant"] is JsonNull || str(o, "variant") in setOf("", "v1")) &&
+        (o["os.version"] == null || o["os.version"] is JsonNull || str(o, "os.version") == "") && listOf("os.features", "features").all { k -> o[k]?.takeIf { it !is JsonNull }?.let { (it as? JsonArray)?.isEmpty() == true } ?: true }
+    fun strictJson(b: ByteArray): JsonObject = b.decodeToString(throwOnInvalidSequence = true).takeIf(::checkStrictJson)?.let { json.parseToJsonElement(it).jsonObject } ?: error("json")
+    fun strictSize(e: JsonElement?): Long = (e as? JsonPrimitive)?.takeIf { !it.isString && Regex("^(0|[1-9][0-9]*)$").matches(it.content) }?.content?.toLong() ?: error("size")
+    fun strictDigest(e: JsonElement?): String = (e as? JsonPrimitive)?.takeIf { it.isString && digestRe.matches(it.content) }?.content ?: error("digest")
+    fun get(stName: String, uri: java.net.URI, vararg extra: Pair<String, String>): Triple<Int, HttpHeaders, ByteArray> {
+        state = stName to null
+        return send(HttpRequest.newBuilder(uri).header("Accept-Encoding", "identity").apply { extra.forEach { (k, v) -> header(k, v) } }.GET().build()).also { state = stName to it.first }
+    }
+    try {
+        val token = get("token", java.net.URI("https://ghcr.io/token?scope=repository:stream29/$pkg:pull&service=ghcr.io")).let { (st, _, b) -> requireNotNull(if (st == 200) str(strictJson(b), "token")?.takeIf { Regex("^[A-Za-z0-9._~+/-]+=*$").matches(it) } else null) }
+        fun fetchManifest(stName: String, ref: String, expDigest: String, expSize: Long? = null, expType: String? = null): Pair<String, ByteArray> {
+            val (st, h, body) = get(stName, java.net.URI("https://ghcr.io/v2/stream29/$pkg/manifests/$ref"), "Authorization" to "Bearer $token", "Accept" to allTypes.joinToString(", "))
+            return requireNotNull(hdr(h, "Content-Type")?.substringBefore(';')?.trim(' ', '\t')?.lowercase()?.takeIf { st == 200 && it in allTypes && (expType == null || it == expType) && hdr(h, "Docker-Content-Digest") == expDigest && "sha256:${sha256Hex(body)}" == expDigest && (expSize == null || body.size.toLong() == expSize) }) to body
+        }
+        fun parseManifest(stName: String, body: ByteArray, ct: String): JsonObject {
+            state = stName to 200
+            return strictJson(body).also { obj -> require("artifactType" !in obj && "subject" !in obj && (obj["schemaVersion"] as? JsonPrimitive)?.let { !it.isString && it.content == "2" } == true && (obj["mediaType"] == null || str(obj, "mediaType")?.lowercase() == ct)) }
+        }
+        val (topCt, topBody) = fetchManifest("manifest-digest", digest, digest)
+        val topObj = fetchManifest("manifest-tag", version, digest, expType = topCt).let { parseManifest("manifest-parse", topBody, topCt) }
+        val imageObj = if (topCt in imgTypes) topObj else {
+            state = "index-select" to null
+            val d = (topObj["manifests"] as JsonArray).map { it.jsonObject.also { m -> strictSize(m["size"]) } }.single { m -> str(m, "mediaType")?.lowercase() in imgTypes && "artifactType" !in m && (m["annotations"] as? JsonObject)?.let { str(it, "vnd.docker.reference.type") } != "attestation-manifest" && (m["platform"] as? JsonObject)?.let(::linuxAmd64) == true }
+            val (cCt, cBody) = strictDigest(d["digest"]).let { cd -> fetchManifest("manifest-child", cd, cd, strictSize(d["size"]), requireNotNull(str(d, "mediaType")).lowercase()) }
+            parseManifest("manifest-child-parse", cBody, cCt)
+        }
+        state = "image-manifest" to null
+        (imageObj["layers"] as JsonArray).map { it.jsonObject }.let { ls -> require(ls.isNotEmpty() && ls.all { l -> strictDigest(l["digest"]).isNotEmpty() && strictSize(l["size"]) >= 0L && str(l, "mediaType")?.lowercase() in setOf("application/vnd.oci.image.layer.v1.tar", "application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.oci.image.layer.v1.tar+zstd", "application/vnd.docker.image.rootfs.diff.tar", "application/vnd.docker.image.rootfs.diff.tar.gzip") }) }
+        val (cfgDigest, cfgSize) = (imageObj["config"] as JsonObject).also { require(str(it, "mediaType")?.lowercase() in setOf("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json")) }.let { strictDigest(it["digest"]) to strictSize(it["size"]) }
+        val (bSt, bHdrs, bBody) = get("config-blob", java.net.URI("https://ghcr.io/v2/stream29/$pkg/blobs/$cfgDigest"), "Authorization" to "Bearer $token")
+        val (cfgHdrs, cfgBody) = if (bSt == 200) bHdrs to bBody else {
+            require(bSt == 302 || bSt == 307)
+            state = "config-redirect" to bSt
+            val loc = java.net.URI(requireNotNull(hdr(bHdrs, "Location"))).also { require(it.isAbsolute && it.scheme?.lowercase() == "https" && it.rawUserInfo == null && it.rawFragment == null && it.host?.lowercase() == "pkg-containers.githubusercontent.com" && (it.port == -1 || it.port == 443) && it.rawAuthority?.lowercase() in setOf("pkg-containers.githubusercontent.com", "pkg-containers.githubusercontent.com:443")) }
+            get("config-redirect", loc).also { require(it.first == 200) }.let { it.second to it.third }
+        }
+        state = "config-verify" to 200
+        require((cfgHdrs.allValues("Docker-Content-Digest").isEmpty() || hdr(cfgHdrs, "Docker-Content-Digest") == cfgDigest) && cfgBody.size.toLong() == cfgSize && "sha256:${sha256Hex(cfgBody)}" == cfgDigest && linuxAmd64(strictJson(cfgBody)))
+    } catch (e: Throwable) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        throw IllegalStateException("GHCR anonymous ${state.first} failed for $coord${state.second?.let { " (status=$it)" }.orEmpty()}")
     }
 }
 internal fun publishGithub(opts: Map<String, List<String>>) {

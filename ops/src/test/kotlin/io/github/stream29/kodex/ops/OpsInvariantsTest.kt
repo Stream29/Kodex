@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.ops
 import de.infix.testBalloon.framework.core.testSuite
+import java.net.http.*
+import java.nio.file.*
 import kotlin.test.*
 val opsInvariantsTest by testSuite {
     test("sql step whitelist, pg guard, digests, oss headers and cmd arg invariants") {
@@ -22,5 +24,57 @@ val opsInvariantsTest by testSuite {
             e("Message: Http Status Code: 501."), "${e().substringBefore('\n')}\nError Code: NoSuchKey.\nMessage: AccessDenied.\nHttp Status Code: 404.")) assertFalse(isOssHeadMissing("", m), m)
         val gz = gzipBytes("hello-oss".encodeToByteArray()).also { assertEquals("hello-oss", gunzipOssBytes(it).decodeToString()) }
         for (b in listOf("plain-text-not-gzip".encodeToByteArray(), gz.copyOf(gz.size - 1), gz + byteArrayOf(0), gz + gz, gz.clone().also { it[3] = (it[3].toInt() or 0x20).toByte() })) assertFails { gunzipOssBytes(b) }
+    }
+    test("dockerfile workdir contract and ghcr anonymous http readback") {
+        val df = Files.readAllLines(Path.of("../deploy/docker/Dockerfile.jvm")).map(String::trim).filter { it.isNotEmpty() && !it.startsWith("#") }.map { l -> l.split(Regex("[ \\t]+"), limit = 2).let { it[0].uppercase() to it.getOrElse(1) { "" } } }
+        val jarCopyIdx = df.indices.single { df[it].first == "COPY" && "app.jar" in df[it].second }
+        assertTrue(df[jarCopyIdx].second == "--chown=10001:10001 --chmod=0444 app.jar /opt/kodex/app.jar" && df[jarCopyIdx - 1] == ("WORKDIR" to "/opt/kodex") && df.last { it.first == "WORKDIR" }.second == "/var/lib/kodex" && df.last { it.first == "USER" }.second == "10001:10001" && df.none { it.first == "RUN" })
+        assertEquals(listOf("sub/kodex-cloud_1.a--b", "a".repeat(246)), listOf(parseGhcrStream29Pkg("ghcr.io/stream29/sub/kodex-cloud_1.a--b"), parseGhcrStream29Pkg("ghcr.io/stream29/${"a".repeat(246)}")))
+        for (badRepo in listOf("ghcr.io/stream29/Kodex", "ghcr.io/stream29/", "ghcr.io/stream29/../x", "ghcr.io/stream29/a//b", "ghcr.io/stream29/a?q=1", "ghcr.io/stream29/a#f", "ghcr.io/stream29/a:1", "ghcr.io/stream29/a@sha256:${"0".repeat(64)}", "ghcr.io/stream29/${"a".repeat(247)}")) assertFails(badRepo) { parseGhcrStream29Pkg(badRepo) }
+        fun hdrs(vararg kv: Pair<String, String>) = HttpHeaders.of(kv.groupBy({ it.first }, { it.second })) { _, _ -> true }
+        fun blob(s: String): Triple<ByteArray, String, Int> = s.encodeToByteArray().let { Triple(it, "sha256:${sha256Hex(it)}", it.size) }
+        val (ociIdx, ociMan, dkrList, dkrMan) = listOf("application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json")
+        val (ociCfg, ociLayer) = "application/vnd.oci.image.config.v1+json" to "application/vnd.oci.image.layer.v1.tar+gzip"
+        fun mkImg(cfgJson: String, layerMt: String = ociLayer, sv: String = "2", sz: String = "42", extra: String = "") = blob(cfgJson).let { c ->
+            blob("""{"schemaVersion":$sv,"mediaType":"$ociMan",$extra"config":{"mediaType":"$ociCfg","digest":"${c.second}","size":${c.third}},"layers":[{"mediaType":"$layerMt","digest":"sha256:${"a".repeat(64)}","size":$sz}]}""") to c
+        }
+        val (okMan, okCfg) = mkImg("""{"os":"linux","architecture":"amd64","variant":"v1","history":[{"created_by":"${"x\\\"".repeat(30_000)}"}]}""")
+        val tokBody = """{"token":"SECRET_TOK_123"}""".encodeToByteArray()
+        fun ok200(mt: String, b: Triple<ByteArray, String, Int>) = Triple(200, hdrs("Content-Type" to mt, "Docker-Content-Digest" to b.second), b.first)
+        fun mapSend(vararg routes: Pair<String, Triple<Int, HttpHeaders, ByteArray>>): Pair<MutableList<HttpRequest>, (HttpRequest) -> Triple<Int, HttpHeaders, ByteArray>> {
+            val (seen, table) = mutableListOf<HttpRequest>() to routes.toMap()
+            return seen to { r ->
+                seen.add(r)
+                table["${r.uri().host}${r.uri().path}"] ?: error("unexpected ${r.uri()}")
+            }
+        }
+        val base = "ghcr.io/v2/stream29/kodex-cloud"
+        val tokRoute = "ghcr.io/token" to Triple(200, hdrs(), tokBody)
+        val (seen1, send1) = mapSend(tokRoute, "$base/manifests/${okMan.second}" to ok200("$ociMan; charset=utf-8", okMan), "$base/manifests/0.23.11" to ok200(ociMan, okMan), "$base/blobs/${okCfg.second}" to Triple(200, hdrs("Docker-Content-Digest" to okCfg.second), okCfg.first))
+        verifyGhcrAnonymous("kodex-cloud", "0.23.11", okMan.second, send1)
+        assertEquals(listOf("scope=repository:stream29/kodex-cloud:pull&service=ghcr.io", "Bearer SECRET_TOK_123"), listOf(seen1[0].uri().rawQuery, seen1[1].headers().firstValue("Authorization").orElse("")))
+        assertTrue(seen1[0].headers().allValues("Authorization").isEmpty() && listOf(ociIdx, ociMan, dkrList, dkrMan).all { it in seen1[1].headers().firstValue("Accept").orElse("") } && seen1.all { it.headers().firstValue("Accept-Encoding").orElse("") == "identity" })
+        val idx = blob("""{"schemaVersion":2,"mediaType":"$ociIdx","manifests":[{"mediaType":"$ociMan","digest":"${okMan.second}","size":${okMan.third},"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"$ociMan","digest":"sha256:${"b".repeat(64)}","size":10,"platform":{"os":"linux","architecture":"arm64"}},{"mediaType":"$ociMan","digest":"sha256:${"c".repeat(64)}","size":10,"annotations":{"vnd.docker.reference.type":"attestation-manifest"},"platform":{"os":"unknown","architecture":"unknown"}}]}""")
+        val (seen2, send2) = mapSend(tokRoute, "$base/manifests/${idx.second}" to ok200(ociIdx, idx), "$base/manifests/0.23.11" to ok200(ociIdx, idx), "$base/manifests/${okMan.second}" to ok200(ociMan, okMan), "$base/blobs/${okCfg.second}" to Triple(307, hdrs("Location" to "https://pkg-containers.githubusercontent.com/cfg?sig=SECRET_SIG"), byteArrayOf()), "pkg-containers.githubusercontent.com/cfg" to Triple(200, hdrs("Docker-Content-Digest" to okCfg.second), okCfg.first))
+        verifyGhcrAnonymous("kodex-cloud", "0.23.11", idx.second, send2)
+        assertTrue(seen2.last().headers().allValues("Authorization").isEmpty() && seen2.last().uri().host == "pkg-containers.githubusercontent.com")
+        fun assertSafeFail(expCalls: Int, digest: String = okMan.second, expStage: String = "", send: (HttpRequest) -> Triple<Int, HttpHeaders, ByteArray>) {
+            val seen = mutableListOf<HttpRequest>()
+            val ex = assertFailsWith<IllegalStateException> { verifyGhcrAnonymous("kodex-cloud", "0.23.11", digest) { r ->
+                seen.add(r)
+                send(r)
+            } }
+            assertTrue(seen.size == expCalls && ex.cause == null && (expStage.isEmpty() || expStage in ex.message.orEmpty()) && listOf("SECRET_TOK", "SECRET_SIG", "SECRET_BODY", "SECRET_HDR").none { it in ex.message.orEmpty() }, "calls=${seen.size} msg=${ex.message}")
+        }
+        assertSafeFail(1) { Triple(401, hdrs("X-S" to "SECRET_HDR"), "SECRET_BODY".encodeToByteArray()) }
+        for (badTok in listOf("""{"token":""}""", """{"token":"bad token"}""", """{"token":"a","token":"b"}""")) assertSafeFail(1) { Triple(200, hdrs(), badTok.encodeToByteArray()) }
+        for (badIdx in listOf(blob("""{"schemaVersion":2,"mediaType":"$ociIdx","manifests":[{"mediaType":"$ociMan","digest":"${okMan.second}","size":${okMan.third},"annotations":{"vnd.docker.reference.type":"attestation-manifest"},"platform":{"os":"linux","architecture":"amd64"}}]}"""), blob("""{"schemaVersion":2,"mediaType":"$ociIdx","manifests":[{"mediaType":"$ociMan","digest":"${okMan.second}","size":${okMan.third},"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"$ociMan","digest":"sha256:${"b".repeat(64)}","size":"42","platform":{"os":"linux","architecture":"arm64"}}]}"""))) assertSafeFail(3, badIdx.second, "index-select", mapSend(tokRoute, "$base/manifests/${badIdx.second}" to ok200(ociIdx, badIdx), "$base/manifests/0.23.11" to ok200(ociIdx, badIdx)).second)
+        val (badPlatMan, badPlatCfg) = mkImg("""{"os":"linux","architecture":"arm64"}""")
+        assertSafeFail(4, badPlatMan.second, "config-verify", mapSend(tokRoute, "$base/manifests/${badPlatMan.second}" to ok200(ociMan, badPlatMan), "$base/manifests/0.23.11" to ok200(ociMan, badPlatMan), "$base/blobs/${badPlatCfg.second}" to Triple(200, hdrs(), badPlatCfg.first)).second)
+        for (bad in listOf(mkImg("""{"os":"linux","architecture":"amd64"}""", sv = "\"2\"").first, mkImg("""{"os":"linux","architecture":"amd64"}""", sz = "\"42\"").first, mkImg("""{"os":"linux","architecture":"amd64"}""", extra = "\"artifactType\":\"x\",").first, mkImg("""{"os":"linux","architecture":"amd64"}""", layerMt = "application/vnd.in-toto+json").first)) assertSafeFail(3, bad.second, "", mapSend(tokRoute, "$base/manifests/${bad.second}" to ok200(ociMan, bad), "$base/manifests/0.23.11" to ok200(ociMan, bad)).second)
+        assertSafeFail(3, okMan.second, "manifest-tag", mapSend(tokRoute, "$base/manifests/${okMan.second}" to ok200(ociMan, okMan), "$base/manifests/0.23.11" to Triple(200, hdrs("Content-Type" to ociMan, "Docker-Content-Digest" to "sha256:${"9".repeat(64)}"), okMan.first)).second)
+        assertSafeFail(2, okMan.second, "manifest-digest", mapSend(tokRoute, "$base/manifests/${okMan.second}" to Triple(200, hdrs("Content-Type" to ociMan, "Docker-Content-Digest" to okMan.second), "tampered".encodeToByteArray())).second)
+        for (badLoc in listOf("https://evil.example/x?sig=SECRET_SIG", "https://pkg-containers.githubusercontent.com:8443/x?sig=SECRET_SIG", "https://u@pkg-containers.githubusercontent.com/x?sig=SECRET_SIG", "https://pkg-containers.githubusercontent.com/x#f")) assertSafeFail(4, okMan.second, "config-redirect", mapSend(tokRoute, "$base/manifests/${okMan.second}" to ok200(ociMan, okMan), "$base/manifests/0.23.11" to ok200(ociMan, okMan), "$base/blobs/${okCfg.second}" to Triple(307, hdrs("Location" to badLoc), byteArrayOf())).second)
+        assertSafeFail(1) { throw RuntimeException("net SECRET_TOK https://pkg-containers.githubusercontent.com/x?sig=SECRET_SIG") }
     }
 }
