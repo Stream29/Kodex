@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.backend.persistence.schema
 
-import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import java.sql.Connection
 import java.sql.ResultSet
 
@@ -482,7 +481,7 @@ internal fun <T> Connection.withTrustedSchemaSearchPath(
     }
     return withLocalSearchPath(BuiltinPath) {
         check(isTrustedNamespace(namespaceOid, schema)) { "Untrusted PostgreSQL schema '$schema'." }
-        setLocalSearchPath("${quotePostgresIdentifier(schema)}, $BuiltinPath")
+        setLocalTrustedSchemaSearchPath(schema)
         createStatement().use { statement ->
             statement.executeQuery(
                 """
@@ -496,6 +495,14 @@ internal fun <T> Connection.withTrustedSchemaSearchPath(
             }
         }
         block()
+    }
+}
+
+private fun Connection.setLocalTrustedSchemaSearchPath(schema: String) {
+    prepareStatement("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(?) || ', ' || ?, true)").use { statement ->
+        statement.setString(1, schema)
+        statement.setString(2, BuiltinPath)
+        statement.execute()
     }
 }
 
