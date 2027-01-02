@@ -1,13 +1,9 @@
 package io.github.stream29.kodex.ops
-import com.github.luben.zstd.ZstdInputStream
 import kotlinx.serialization.json.*
 import java.io.*
-import java.net.URI
 import java.net.http.*
 import java.nio.file.*
-import java.nio.file.attribute.PosixFilePermissions
-import java.security.MessageDigest
-import java.util.HexFormat
+import java.util.*
 import java.util.zip.*
 private val json = Json { isLenient = false }
 private val cliTargets = listOf("linux-x64", "linux-arm64", "macos-arm64", "windows-x64")
@@ -20,13 +16,46 @@ internal fun isNotFoundOutput(text: String): Boolean = text.lowercase().let { s 
 internal fun isGhcrTagAbsent(text: String, ref: String): Boolean = ref.lowercase().let { r ->
     text.lowercase().let { s -> r.startsWith("ghcr.io/") && errBlockTokens.none { it in s } && Regex("""(?:^|[^a-z0-9._:@/-])${Regex.escape(r)}:\s*(?:not found|manifest[_ ]unknown|name[_ ]unknown)(?:\s|$|[.,;\)])""").containsMatchIn(s) }
 }
-internal fun verifyOssHeaders(stat: String, contentType: String, contentEncoding: String?): Boolean {
-    val pairs = if (stat.trimStart().startsWith("{")) parseObj(stat.encodeToByteArray()).entries.map { (k, v) -> k.lowercase().replace("-", "") to (v as? JsonPrimitive)?.contentOrNull.orEmpty().trim().lowercase() }
-    else stat.lines().mapNotNull { l -> l.indexOf(':').takeIf { it > 0 }?.let { l.substring(0, it).trim().lowercase().replace("-", "") to l.substring(it + 1).trim().lowercase() } }
-    if (pairs.groupingBy { it.first }.eachCount().any { it.value > 1 }) return false
-    val map = pairs.toMap()
-    return "immutable" in map["cachecontrol"].orEmpty().split(',').map(String::trim).toSet() && map["contenttype"] == contentType.trim().lowercase() && map["contentencoding"]?.ifEmpty { null } == contentEncoding?.trim()?.lowercase()
+private val jsonTokRe = Regex("""[ \t\r\n]*(?:["](?:[^"\\\u0000-\u001F]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*["]|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[\[\]{}:,])""")
+private val ossAuxRe = mapOf("Request Id" to Regex("""^(?=.*[0-9])[A-Za-z0-9._-]+\.?$"""), "EC" to Regex("""^(?:[0-9]{4}-[0-9]{8}|(?=.*[0-9])[A-Za-z0-9-]+)\.?$"""), "Request Endpoint" to Regex("""^(?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::[0-9]+)?/?\.?$"""),
+    "Timestamp" to Regex("""^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT)\.?$"""))
+private fun String.splitLines(): List<String> = replace("\r\n", "\n").split('\n').map { it.trimEnd(' ', '\t') }
+private fun String.splitTrim(c: Char): List<String> = split(c).map { it.trim(' ', '\t').lowercase() }
+private fun stripElapsed(raw: String): String = raw.splitLines().dropLastWhile(String::isEmpty).let { if (it.lastOrNull()?.matches(Regex("""^\d+(?:\.\d+)?\(s\) elapsed$""")) == true) it.dropLast(1) else it }.joinToString("\n")
+internal fun isOssHeadMissing(out: String, err: String): Boolean = err.splitLines().dropWhile(String::isEmpty).dropLastWhile(String::isEmpty).let { ls ->
+    if (!stripElapsed(out).splitLines().all(String::isEmpty) || ls.size < 3 || ls[1] != "Http Status Code: 404." || ls[2] !in setOf("Error Code: NoSuchKey.", "Error Code: NotFound.")) return false
+    if (!Regex("""^(?:Error:[ \t]+)?operation error (?:(?:OSS|oss):[ \t]+)?HeadObject[,:][ \t]+Error returned by Service\.$""").matches(ls[0])) return false
+    mutableSetOf<String>().let { seen -> ls.drop(3).all { l -> l.indexOf(':').takeIf { it > 0 }?.let { l.substring(0, it) to l.substring(it + 1) }?.let { (k, r) ->
+        seen.add(k) && '\r' !in r && (r.isEmpty() || r.startsWith(' ')) && r.drop(1).let { v -> if (k == "Message") v.trimEnd('.', ' ', '\t').lowercase() in setOf("", "the specified key does not exist", "not found", "notfound", "no such key", "nosuchkey") else ossAuxRe[k]?.matches(v) == true } } == true } } }
+private fun checkStrictJson(s: String): Boolean {
+    var pos = 0
+    fun next(): String? = jsonTokRe.matchAt(s, pos)?.also { pos = it.range.last + 1 }?.value?.trimStart(' ', '\t', '\r', '\n')
+    fun read(t: String? = next()): Boolean {
+        if (t != "{" && t != "[") return t != null && t !in setOf(":", ",", "}", "]")
+        val (end, keys) = (if (t == "{") "}" else "]") to mutableSetOf<String>()
+        var cur = next() ?: return false
+        while (cur != end) {
+            if (if (t == "{") !cur.startsWith('"') || !keys.add(json.parseToJsonElement(cur).jsonPrimitive.content) || next() != ":" || !read() else !read(cur)) return false
+            cur = next().let { if (it == end) end else if (it == ",") next()?.takeIf { n -> n != end } ?: return false else return false }
+        }
+        return true
+    }
+    return next() == "{" && read("{") && s.substring(pos).all { it in " \t\r\n" }
 }
+internal fun parseOssHead(stat: String, type: String, enc: String?, legacyJs: Boolean = false): Pair<Long, String?>? {
+    val (hdr, map) = (stripElapsed(stat).takeIf(::checkStrictJson)?.let { json.parseToJsonElement(it).jsonObject["Header"] as? JsonObject } ?: return null) to mutableMapOf<String, String>()
+    for ((rawK, rawV) in hdr) rawK.lowercase().takeIf { it in setOf("cache-control", "content-type", "content-encoding", "content-length", "content-md5") }?.let { k ->
+        val v = ((rawV as? JsonArray)?.singleOrNull() as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim(' ', '\t')?.takeIf(String::isNotEmpty) ?: return null
+        if (map.put(k, v) != null) return null }
+    val (ct, len) = (map["content-type"] ?: return null) to (map["content-length"]?.takeIf { Regex("^[0-9]+$").matches(it) }?.toLongOrNull() ?: return null)
+    val ctOk = if (type == "text/javascript; charset=utf-8") ct.splitTrim(';').let { p -> (p.size == 2 && p[0] == "text/javascript" && p[1].splitTrim('=') == listOf("charset", "utf-8")) || (legacyJs && p == listOf("text/javascript")) } else ct.lowercase() == type.lowercase()
+    return if (map["cache-control"]?.splitTrim(',') == listOf("public", "max-age=31536000", "immutable") && map["content-encoding"]?.lowercase() == enc?.lowercase() && ctOk) len to map["content-md5"] else null
+}
+internal fun encodeOssKey(key: String): String = HexFormat.of().withUpperCase().let { hex -> key.split('/').joinToString("/") { s -> s.encodeToByteArray().joinToString("") { b -> (b.toInt() and 0xFF).toChar().let { c -> if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "-._~") "$c" else "%${hex.toHexDigits(b)}" } } } }
+internal fun gunzipOssBytes(gz: ByteArray): ByteArray = ByteArrayInputStream(gz.also { require(it.size >= 18 && (it[3].toInt() and 0xE0) == 0) { "Invalid gzip header" } }).let { bais -> object : GZIPInputStream(bais) {
+    val rem = bais.available().toLong()
+    fun readStrict(): ByteArray = readBytes().also { require(inf.bytesRead + 8L == rem) { "Trailing or multi-member gzip" } }
+}.use { it.readStrict() } }
 internal fun activeRsSelector(depObj: JsonObject, rsListObj: JsonObject, dep: String): String {
     val meta = depObj.getValue("metadata").jsonObject
     val (duid, rev) = meta.str("uid") to meta.getValue("annotations").jsonObject.str("deployment.kubernetes.io/revision")
@@ -47,11 +76,11 @@ internal fun requireSafeIdent(value: String, label: String): String = value.also
 private fun requireVer(v: String): String = v.also { require(Regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$").matches(it)) { "Invalid version: $it" } }
 internal fun isOssWebAsset(path: String, policy: String = ""): Boolean = path.substringAfterLast('.', "") in ossMimes && policy != "entry" && path !in ossExcluded && !path.startsWith("icons/") && "sqlite" !in path
 internal fun mimeFor(path: String): String = ossMimes[path.substringAfterLast('.', "")] ?: error("Unsupported MIME: $path")
-internal fun sha256Hex(bytes: ByteArray): String = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+internal fun sha256Hex(bytes: ByteArray): String = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
 internal fun sha256File(path: Path): String = sha256Hex(Files.readAllBytes(path))
 internal fun gzipBytes(raw: ByteArray): ByteArray = ByteArrayOutputStream().apply { GZIPOutputStream(this).use { it.write(raw) } }.toByteArray()
 internal fun gunzipBytes(gz: ByteArray): ByteArray = GZIPInputStream(ByteArrayInputStream(gz)).use { it.readBytes() }
-internal fun zstdDecompress(zst: ByteArray): ByteArray = ZstdInputStream(ByteArrayInputStream(zst)).use { it.readBytes() }
+internal fun zstdDecompress(zst: ByteArray): ByteArray = com.github.luben.zstd.ZstdInputStream(ByteArrayInputStream(zst)).use { it.readBytes() }
 internal fun mergeAccountLine(raw: String, line: String, id: String, field: Int): ByteArray {
     val (lines, name) = raw.lines().filter(String::isNotEmpty) to line.substringBefore(':')
     val exact = lines.count { it == line }
@@ -62,7 +91,7 @@ internal fun JsonObject.str(k: String): String = getValue(k).jsonPrimitive.conte
 internal fun JsonObject.num(k: String): Long = getValue(k).jsonPrimitive.long
 internal fun parseObj(raw: ByteArray): JsonObject = json.parseToJsonElement(raw.decodeToString()).jsonObject
 private fun repoRoot(): Path = if (Files.isRegularFile(Path.of("version.txt"))) Path.of(".") else Path.of("..")
-private fun withTempDir(prefix: String, block: (Path) -> Unit) = Files.createTempDirectory(prefix, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))).let { dir ->
+private fun withTempDir(prefix: String, block: (Path) -> Unit) = Files.createTempDirectory(prefix, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toAbsolutePath().normalize().let { dir ->
     try { block(dir) } finally { dir.toFile().deleteRecursively() }
 }
 private fun ZipFile.readEntry(name: String): ByteArray = getInputStream(requireNotNull(getEntry(name)) { "Missing JAR entry: $name" }).use { it.readBytes() }
@@ -108,8 +137,11 @@ internal fun publishImage(opts: Map<String, List<String>>) {
     val (base, repo) = opts.req("base-image").also { require("@sha256:" in it) { "Base image must pin @sha256 digest" } } to opts.req("repo").also { require(it.startsWith("ghcr.io/stream29/")) { "Unexpected GHCR repo: $it" } }
     if (role != "probe") ZipFile(jar.toFile()).use { check(it.readEntry("kodex-$role-version.txt").decodeToString().trim() == v) { "$role JAR version != $v" } }
     withTempDir("kodex-img-") { tmp ->
-        val anonDir = Files.createDirectory(tmp.resolve("anon-docker")).toString()
-        val anonEnv = cleanEnv(*proxyVars, extra = mapOf("HOME" to anonDir, "DOCKER_CONFIG" to anonDir))
+        val anonDir = Files.createDirectory(tmp.resolve("anon-docker"))
+        val pluginDirs = listOf("DOCKER_CONFIG" to "", "HOME" to ".docker").mapNotNull { (k, s) -> System.getenv(k)?.takeIf(String::isNotBlank)?.let { Path.of(it, s, "cli-plugins").toAbsolutePath().normalize().toString() } }.distinct()
+        JsonObject(emptyMap()).let { e -> Files.writeString(anonDir.resolve("config.json"), json.encodeToString(JsonObject.serializer(), JsonObject(mapOf("auths" to e, "credsStore" to JsonPrimitive(""), "credHelpers" to e, "cliPluginsExtraDirs" to JsonArray(pluginDirs.map(::JsonPrimitive)))))) }
+        val dockerBin = System.getenv("PATH").orEmpty().split(File.pathSeparatorChar).filter(String::isNotBlank).map { Path.of(it, "docker").toAbsolutePath().normalize() }.firstOrNull { Files.isRegularFile(it) && Files.isExecutable(it) }?.toString() ?: error("no docker")
+        val anonEnv = cleanEnv(extra = mapOf("HOME" to "$anonDir", "DOCKER_CONFIG" to "$anonDir", "PATH" to "$anonDir"))
         val dockerEnv = cleanEnv("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", *proxyVars)
         val ref = "$repo:$v"
         val (preRc, preOut, preErr) = exec(listOf("docker", "buildx", "imagetools", "inspect", ref), 60, env = dockerEnv, checkExit = false)
@@ -122,8 +154,10 @@ internal fun publishImage(opts: Map<String, List<String>>) {
         for ((src, name) in listOf(dockerfile to "Dockerfile.jvm", jar to "app.jar")) Files.copy(src, ctx.resolve(name))
         exec(listOf("docker", "buildx", "build", "--platform", "linux/amd64", "-f", "${ctx.resolve("Dockerfile.jvm")}", "--build-arg", "JAVA_IMAGE=$base", "-t", "$repo:$v", "--push", "--metadata-file", "${tmp.resolve("meta.json")}", "$ctx"), 600, env = dockerEnv)
         val digest = parseObj(Files.readAllBytes(tmp.resolve("meta.json"))).str("containerimage.digest").also { check(Regex("^sha256:[0-9a-f]{64}$").matches(it)) { "Invalid digest: $it" } }
-        val (inspected, tagOut) = exec(listOf("docker", "buildx", "imagetools", "inspect", "$repo@$digest"), 120, env = anonEnv).second to exec(listOf("docker", "buildx", "imagetools", "inspect", "$repo:$v"), 120, env = anonEnv).second
-        check("linux/amd64" in inspected && digest in inspected && digest in tagOut) { "Anonymous GHCR readback failed for $repo:$v@$digest" }
+        println("Pushed (pending anonymous readback): $ref $repo@$digest")
+        fun anonInspect(target: String): Boolean = exec(listOf(dockerBin, "buildx", "imagetools", "inspect", target), 120, env = anonEnv).second.splitLines().let { ls ->
+            ls.singleOrNull { it.startsWith("Digest:") }?.drop(7)?.takeIf { it.firstOrNull() in setOf(' ', '\t') }?.trimStart(' ', '\t') == digest && ls.any { Regex("^[ \\t]*Platform:[ \\t]+linux/amd64$").matches(it) } }
+        check(anonInspect("$repo@$digest") && anonInspect(ref)) { "Anonymous GHCR readback failed for $ref@$digest" }
         println("$repo@$digest")
     }
 }
@@ -148,23 +182,29 @@ internal fun publishGithub(opts: Map<String, List<String>>) {
     println("Published GitHub release v$v ($repo@$sha)")
 }
 internal fun publishOss(opts: Map<String, List<String>>) {
-    val (v, bucket) = requireVer(opts.req("version")) to opts.req("bucket")
-    val ossBase = listOf("ossutil", "-c", opts.req("config"), "-e", opts.opt("endpoint") ?: "oss-cn-shanghai.aliyuncs.com")
+    val (v, bucket) = requireVer(opts.req("version")) to opts.req("bucket").also { require(Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$").matches(it)) { "Invalid OSS bucket: $it" } }
+    val ep = (if ("endpoint" in opts) opts["endpoint"]!!.singleOrNull() ?: error("Duplicate --endpoint") else "oss-cn-shanghai.aliyuncs.com").lowercase().removePrefix("https://").removeSuffix("/")
+    require(ep.length <= 253 && Regex("""^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$""").matches(ep)) { "Invalid OSS endpoint: $ep" }
+    val host = (if (bucket == "stream0-kodex-static-sh" && ep == "oss-cn-shanghai.aliyuncs.com") "assets.kodex.stream0.top" else "$bucket.$ep").also { require(runCatching { java.net.URI("https://$it/").host == it }.getOrDefault(false)) { "Invalid host: $it" } }
+    val ossBase = listOf("ossutil", "-c", opts.req("config"), "-e", ep, "--retry-times", "1")
     val ossEnv = cleanEnv("OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET", "OSS_SESSION_TOKEN", "OSS_ENDPOINT", "OSS_REGION", *proxyVars)
     withTempDir("kodex-oss-") { tmp ->
-        fun uploadImmutable(key: String, wire: ByteArray, rawSha: String, contentType: String, contentEncoding: String?) {
-            val (bk, dl) = listOf("--bucket", bucket, "--key", key) to tmp.resolve(sha256Hex(key.encodeToByteArray()) + ".dl")
-            fun verifyReadback(stat: String) {
-                check(verifyOssHeaders(stat, contentType, contentEncoding)) { "OSS metadata mismatch for $key: $stat" }
-                exec(ossBase + listOf("api", "get-object") + bk + listOf("$dl"), 120, env = ossEnv)
-                Files.readAllBytes(dl).let { bytes -> check(sha256Hex(bytes) == sha256Hex(wire) && sha256Hex(gunzipBytes(bytes)) == rawSha) { "OSS readback mismatch: $key" } }
+        fun uploadImmutable(key: String, raw: ByteArray, rawSha: String, contentType: String, contentEncoding: String?) {
+            val bk = listOf("--bucket", bucket, "--key", key)
+            fun verifyReadback(stat: String, wireSha: String?) {
+                val (len, md5) = requireNotNull(parseOssHead(stat, contentType, contentEncoding, wireSha == null)) { "OSS metadata mismatch for $key: $stat" }
+                val dl = Files.createTempFile(tmp, "dl-", ".bin")
+                check(exec(listOf("curl", "-q", "-g", "-fsS", "-H", "Accept-Encoding: identity", "-o", "$dl", "-w", "%{http_code}", "https://$host/${encodeOssKey(key)}"), 120, env = cleanEnv(extra = mapOf("HOME" to "$tmp"))).second == "200") { "OSS public readback non-200: $key" }
+                val bytes = Files.readAllBytes(dl)
+                check(bytes.size.toLong() == len && (md5 == null || md5 == Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("MD5").digest(bytes))) && (wireSha == null || sha256Hex(bytes) == wireSha) && sha256Hex(gunzipOssBytes(bytes)) == rawSha) { "OSS readback mismatch: $key" }
             }
             val (stCode, stOut, stErr) = exec(ossBase + listOf("api", "head-object") + bk, 60, env = ossEnv, checkExit = false)
-            if (stCode == 0) return verifyReadback(stOut)
-            check(isNotFoundOutput("$stOut\n$stErr")) { "Uncertain OSS head-object for $key (rc=$stCode): ${stErr.ifBlank { stOut }}" }
-            val src = tmp.resolve(sha256Hex(key.encodeToByteArray()) + ".up").also { Files.write(it, wire) }
-            exec(ossBase + listOf("api", "put-object") + bk + listOf("--body", "$src", "--cache-control", "public,max-age=31536000,immutable", "--content-type", contentType, "--forbid-overwrite") + contentEncoding?.let { listOf("--content-encoding", it) }.orEmpty(), 180, env = ossEnv)
-            verifyReadback(exec(ossBase + listOf("api", "head-object") + bk, 60, env = ossEnv).second)
+            if (stCode == 0) return verifyReadback(stOut, null)
+            check(isOssHeadMissing(stOut, stErr)) { "Uncertain OSS head-object for $key (rc=$stCode): ${stErr.ifBlank { stOut }}" }
+            val wire = gzipBytes(raw)
+            val src = Files.write(tmp.resolve(sha256Hex(key.encodeToByteArray()) + ".up").toAbsolutePath().normalize(), wire)
+            exec(ossBase + listOf("api", "put-object") + bk + listOf("--body", "file://$src", "--cache-control", "public,max-age=31536000,immutable", "--content-type", contentType, "--forbid-overwrite") + contentEncoding?.let { listOf("--content-encoding", it) }.orEmpty(), 180, env = ossEnv)
+            verifyReadback(exec(ossBase + listOf("api", "head-object") + bk, 60, env = ossEnv).second, sha256Hex(wire))
         }
         ZipFile(Path.of(opts.req("jar")).toFile()).use { zip ->
             check(zip.readEntry("kodex-cloud-version.txt").decodeToString().trim() == v) { "JAR version != $v" }
@@ -174,16 +214,16 @@ internal fun publishOss(opts: Map<String, List<String>>) {
                 if (!isOssWebAsset(path, a["policy"]?.jsonPrimitive?.content.orEmpty())) continue
                 val raw = zip.readWebEntry(path)
                 val sha = a.str("sha256").also { check(it == sha256Hex(raw)) { "Web SHA mismatch: $path" } }
-                uploadImmutable("web/$sha/$path", gzipBytes(raw), sha, mimeFor(path), "gzip")
+                uploadImmutable("web/$sha/$path", raw, sha, mimeFor(path), "gzip")
             }
             val cliTargetsObj = parseObj(zip.readEntry("static/cli/manifest.json")).getValue("targets").jsonObject
             for (t in cliTargets) {
                 val bin = cliBinName(v, t)
                 val raw = zstdDecompress(zip.readEntry("static/cli/$bin.zst"))
                 val rawSha = cliTargetsObj.getValue(t).jsonObject.str("sha256").also { check(it == sha256Hex(raw)) { "CLI SHA mismatch: $bin" } }
-                uploadImmutable("cli/$v/$bin.gz", gzipBytes(raw), rawSha, "application/gzip", null)
+                uploadImmutable("cli/$v/$bin.gz", raw, rawSha, "application/gzip", null)
             }
-            opts.opt("public-base-url")?.let { base -> HttpClient.newHttpClient().use { hc -> check(hc.send(HttpRequest.newBuilder(URI.create("${base.trimEnd('/')}/asset-manifest.json")).GET().build(), HttpResponse.BodyHandlers.ofString()).let { it.statusCode() == 200 && parseObj(it.body().encodeToByteArray())["release"] == webMan["release"] }) { "Public manifest release mismatch" } } }
+            opts.opt("public-base-url")?.let { base -> HttpClient.newHttpClient().use { hc -> check(hc.send(HttpRequest.newBuilder(java.net.URI.create("${base.trimEnd('/')}/asset-manifest.json")).GET().build(), HttpResponse.BodyHandlers.ofString()).let { it.statusCode() == 200 && parseObj(it.body().encodeToByteArray())["release"] == webMan["release"] }) { "Public manifest release mismatch" } } }
         }
     }
 }
