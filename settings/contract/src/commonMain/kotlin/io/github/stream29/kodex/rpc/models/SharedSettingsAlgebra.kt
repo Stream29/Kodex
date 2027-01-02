@@ -112,7 +112,7 @@ private fun isLogicalAbsoluteOrHome(path: String): Boolean =
         path.startsWith("~\\") ||
         (path.length >= 3 && path[0].isAsciiLetter() && path[1] == ':' && (path[2] == '/' || path[2] == '\\'))
 
-// Matches UNC_PREFIX_RE (^\\\\[^\\/]+[\\/][^\\/]+) in scripts/maintenance/migrate-shared-settings-workspaces.py.
+// Matches Windows UNC prefix (^\\\\[^\\/]+[\\/][^\\/]+) used by historical workspace migration.
 private fun isUncPath(path: String): Boolean {
     if (!path.startsWith("\\\\")) return false
     var index = 2

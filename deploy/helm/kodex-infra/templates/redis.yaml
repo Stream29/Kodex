@@ -70,9 +70,7 @@ spec:
         app.kubernetes.io/name: redis
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.redis.serviceAccountMode "legacyAutomountFalse" false)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ int .Values.redis.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true

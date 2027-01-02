@@ -1,5 +1,5 @@
 {{- include "kodex-infra.validateObservability" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.probe" "mode" .Values.observability.probe.serviceAccountMode "image" .Values.observability.probe.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "observability.probe" "image" .Values.observability.probe.image) -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,9 +38,7 @@ spec:
         app.kubernetes.io/name: kodex-probe
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.probe.serviceAccountMode "legacyAutomountFalse" false)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       {{- if gt (len .Values.observability.probe.hostAliases) 0 }}
       hostAliases:
         {{- range .Values.observability.probe.hostAliases }}
@@ -53,28 +51,30 @@ spec:
       {{- end }}
       securityContext:
         runAsNonRoot: true
-        runAsUser: 65534
-        runAsGroup: 65534
-        fsGroup: 65534
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: probe
           image: {{ .Values.observability.probe.image }}
           imagePullPolicy: {{ .Values.observability.probe.imagePullPolicy }}
-          command:
-            - python3
-            - -B
-            - /opt/probe-kodex.py
+          args:
+            - -Xms16m
+            - -Xmx64m
+            - -jar
+            - /opt/kodex/app.jar
             - --listen
             - 0.0.0.0
             - --port
             - "9115"
             {{- if .Values.observability.probe.redis.enabled }}
             - --redis
+            - --redis-host
+            - {{ default (printf "redis.%s.svc.cluster.local" .Release.Namespace) .Values.observability.probe.redis.host | quote }}
             {{- end }}
-          {{- if .Values.observability.capacity.probeSamplerEnabled }}
-          args:
+            {{- if .Values.observability.capacity.probeSamplerEnabled }}
             - --capacity
-          {{- end }}
+            {{- end }}
           ports:
             - name: metrics
               containerPort: 9115
@@ -85,7 +85,7 @@ spec:
                   name: kodex-runtime-config
                   key: KODEX_PROBE_BASE_URL
             {{- if .Values.observability.probe.privateCa.enabled }}
-            - name: SSL_CERT_FILE
+            - name: KODEX_PROBE_CA_FILE
               value: /run/kodex-probe-ca/ca.pem
             {{- end }}
           resources:
@@ -110,10 +110,10 @@ spec:
               drop:
                 - ALL
           volumeMounts:
-            - name: probe-script
-              mountPath: /opt/probe-kodex.py
-              subPath: probe-kodex.py
-              readOnly: true
+            - name: kodex-home
+              mountPath: /var/lib/kodex
+            - name: tmp
+              mountPath: /tmp
             {{- if .Values.observability.probe.redis.enabled }}
             - name: redis-probe-password
               mountPath: /run/redis-probe
@@ -126,11 +126,16 @@ spec:
             {{- end }}
             {{- if .Values.observability.probe.privateCa.enabled }}
             - name: probe-private-ca
-              mountPath: /run/kodex-probe-ca/ca.pem
-              subPath: {{ .Values.observability.probe.privateCa.key }}
+              mountPath: /run/kodex-probe-ca
               readOnly: true
             {{- end }}
       volumes:
+        - name: kodex-home
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
         {{- if .Values.observability.probe.redis.enabled }}
         - name: redis-probe-password
           secret:
@@ -140,9 +145,6 @@ spec:
               - key: password
                 path: password
         {{- end }}
-        - name: probe-script
-          configMap:
-            name: kodex-otel-probe-script
         {{- if .Values.observability.capacity.probeSamplerEnabled }}
         - name: capacity
           emptyDir: {}
@@ -151,4 +153,7 @@ spec:
         - name: probe-private-ca
           configMap:
             name: {{ .Values.observability.probe.privateCa.configMapName }}
+            items:
+              - key: {{ .Values.observability.probe.privateCa.key }}
+                path: ca.pem
         {{- end }}

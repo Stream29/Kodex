@@ -1,5 +1,5 @@
 {{- include "kodex-infra.validateObservability" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.prometheus" "mode" .Values.observability.prometheus.serviceAccountMode "image" .Values.observability.prometheus.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "observability.prometheus" "image" .Values.observability.prometheus.image) -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,9 +38,7 @@ spec:
         app.kubernetes.io/name: prometheus
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.prometheus.serviceAccountMode "legacyAutomountFalse" false)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -92,12 +90,6 @@ spec:
               mountPath: /etc/prometheus/kodex-expected-jvms.yml
               subPath: kodex-expected-jvms.yml
               readOnly: true
-            {{- if .Values.observability.tls.rulesEnabled }}
-            - name: expected-tls
-              mountPath: /etc/prometheus/kodex-expected-tls.yml
-              subPath: kodex-expected-tls.yml
-              readOnly: true
-            {{- end }}
             {{- if .Values.observability.capacity.rulesEnabled }}
             - name: expected-capacity
               mountPath: /etc/prometheus/kodex-expected-capacity.yml
@@ -116,11 +108,6 @@ spec:
         - name: expected-jvms
           configMap:
             name: kodex-expected-jvms
-        {{- if .Values.observability.tls.rulesEnabled }}
-        - name: expected-tls
-          configMap:
-            name: kodex-expected-tls
-        {{- end }}
         {{- if .Values.observability.capacity.rulesEnabled }}
         - name: expected-capacity
           configMap:

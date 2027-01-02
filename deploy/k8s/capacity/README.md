@@ -9,7 +9,7 @@ notifications. Live adoption and interruption budgets require separate approval.
 ## Preconditions
 
 - One Worker, one independent probe, one Collector target, one environment. The
-  [rules](kodex-expected-capacity.yml) target `production`, matching the shipped
+  [rules](../../helm/kodex-infra/files/k8s/capacity/kodex-expected-capacity.yml) target `production`, matching the shipped
   runtime label, **not** a cluster selector. In an isolated copy set every
   `deployment_environment_name` selector to the exact lab label and verify the
   actual Worker resource. Leave `kodex-expected-jvms.yml` intact.
@@ -39,19 +39,10 @@ Use one change set; wait for each rollout and inspect loaded files, not just obj
    for the existing Prometheus `/etc/prometheus/kodex-expected-*.yml` glob.
 
    ```sh
-   cap=deploy/k8s/capacity
    : "${LAB_CONTEXT:?}" "${LAB_NAMESPACE:?}"
-   k() { kubectl --context "$LAB_CONTEXT" -n "$LAB_NAMESPACE" "$@"; }
-   k create configmap kodex-expected-capacity --from-file="$cap/kodex-expected-capacity.yml" \
-     --dry-run=client -o yaml | k apply -f -
-   k patch deployment prometheus --type=strategic --patch-file "$cap/prometheus.patch.yaml"
-   k rollout status deployment/prometheus
-   k create configmap kodex-otel-grafana-alerting \
-     --from-file=deploy/otel/grafana/provisioning/alerting \
-     --from-file=kodex-capacity.yaml="$cap/grafana.yaml" \
-     --dry-run=client -o yaml | k apply -f -
-   k rollout restart deployment/grafana
-   k rollout status deployment/grafana
+   # Enable capacity rules & Grafana alerting via deploy/helm/kodex-infra values
+   # (sole originals live under deploy/helm/kodex-infra/files/k8s/capacity/).
+   ./gradlew :ops:run --args="apply --mode roll --kubeconfig ... --context $LAB_CONTEXT --namespace $LAB_NAMESPACE --release kodex-infra --chart deploy/helm/kodex-infra --env-values <env.yaml> --current-values <current.yaml> --deployment prometheus --deployment grafana"
    ```
 
    Check `/api/v1/rules` for `kodex-capacity` at 15s, recent successful evaluations
@@ -61,23 +52,13 @@ Use one change set; wait for each rollout and inspect loaded files, not just obj
    on no data and errors. Check synchronized clocks and the isolated receiver.
    For subsequent `subPath` updates restart Prometheus even if its spec is unchanged.
 
-2. Update the Collector and probe script using the [base ConfigMap sources](../README.md).
-   Deploy the matching Worker build with OTel enabled, using the approved image
-   procedure. Apply these strategic patches only to the named Deployments.
-   The shipped probe uses `command` without `args`; if another change added arguments,
-   preserve them and append `--capacity` once instead of replacing that array.
+2. Update Collector, the JVM `kodex-probe` (`:probe:shadowJar` image), and Worker
+   via `deploy/helm/kodex-infra` and `deploy/helm/kodex-app` values (enabling
+   probe `--capacity` and Worker `KODEX_PG_CAPACITY_ENABLED=true` in Helm values).
 
    ```sh
-   k create configmap kodex-otel-collector-config --from-file=deploy/otel/otel-collector-config.yaml \
-     --dry-run=client -o yaml | k apply -f -
-   k rollout restart deployment/otel-collector
-   k rollout status deployment/otel-collector
-   k create configmap kodex-otel-probe-script --from-file=deploy/otel/scripts/probe-kodex.py \
-     --dry-run=client -o yaml | k apply -f -
-   k patch deployment kodex-probe --type=strategic --patch-file "$cap/probe.patch.yaml"
-   k rollout status deployment/kodex-probe
-   k patch deployment kodex-worker --type=strategic --patch-file "$cap/worker.patch.yaml"
-   k rollout status deployment/kodex-worker
+   ./gradlew :ops:run --args="apply --mode roll --kubeconfig ... --context $LAB_CONTEXT --namespace $LAB_NAMESPACE --release kodex-infra --chart deploy/helm/kodex-infra --env-values <env.yaml> --current-values <current.yaml> --deployment otel-collector --deployment kodex-probe"
+   ./gradlew :ops:run --args="apply --mode roll --kubeconfig ... --context $LAB_CONTEXT --namespace $LAB_NAMESPACE --release kodex-app --chart deploy/helm/kodex-app --env-values <env.yaml> --current-values <current.yaml> --deployment kodex-worker"
    ```
 
    Recreate the probe if its `subPath` changed without a spec change. Verify the
@@ -110,7 +91,7 @@ Use one change set; wait for each rollout and inspect loaded files, not just obj
   PG age ≥180s, future, inconsistent, missing or invalid samples are unknown.
   Inspect `kodex:capacity:{warning,critical,unknown,blocked}` by `domain=fs|pg`.
 - **ZD36 serial Worker rollout alert window**: Do **not** relax the single fresh
-  Worker UUID rule in `kodex-expected-capacity.yml` or disable alerts during a
+  Worker UUID rule in `deploy/helm/kodex-infra/files/k8s/capacity/kodex-expected-capacity.yml` or disable alerts during a
   ZD36 `1->2->1` Worker overlap. While two Worker UUIDs overlap and during the
   trailing `60s` heartbeat window after the old Worker exits, `domain=pg` will
   report `unknown` and fire `KodexCapacityUnknown` / `KodexCapacityBlocked`

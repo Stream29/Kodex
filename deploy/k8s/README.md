@@ -13,7 +13,7 @@ These are final-state templates, not a batch apply. Follow the [staged L7 proced
 | `kodex-worker` | 1 | `500m / 3` | `2Gi / 4Gi` | `--role worker`, `-Xmx3072m`, `Recreate`, Hikari primary 8 / read-only 0, probe `8081` |
 | `postgres` | 1 | `500m / 3` | `768Mi / 1536Mi` | PG 17, `shared_buffers=384MB`, `work_mem=2MB`, `max_connections=80`, 64 GiB PVC |
 | `redis` | 1 | `100m / 1` | `128Mi / 768Mi` | Redis 8, `maxmemory 256mb`, `noeviction`, AOF everysec, 8 GiB PVC |
-| OTel 5 components | 1 each | `50m / 500m` | `128/256`, `192/512`, `128/384`, `96/256`, `32/64 Mi` | Collector `memory_limiter` 180/48 MiB, `service.role`-split alerts |
+| OTel 5 components | 1 each | `50m / 500m` | `128/256`, `192/512`, `128/384`, `96/256`, `96/192 Mi` | Collector `memory_limiter` 180/48 MiB, JVM `:probe` (`96/192 Mi`), `service.role`-split alerts |
 
 CPU limit profile comparison (per API replica / Worker / PG, plus Redis `1`, L7 and five OTel components `0.5` each; 11 steady-state Pods total `1.95 CPU` requests):
 
@@ -23,12 +23,12 @@ CPU limit profile comparison (per API replica / Worker / PG, plus Redis `1`, L7 
 | `3/3/3` | `16` | `19` | Current default; both API and Worker auto-detect 3 CPUs, Worker and PG unchanged |
 | `4/6/4` | `22` | `26` | Exceeds 16 logical CPUs in steady state, raises API request pool to 4/32, and requires PG changes |
 
-- CPU limits are burst ceilings, not exclusive reservations. Removing `-XX:ActiveProcessorCount=2` lets the JVM derive parallelism from container CPU limits on `kodex-api` (3), `kodex-worker` (3), and one-shot `kodex-migrate` (1 CPU / `768Mi`, same image and `640 MiB` default heap, leaving `128 MiB` off-heap). The third API replica reflects the current `maxSurge: 1` rollout case, not an absolute overlap ceiling.
-- Memory requests/limits (MiB): direct `4800/10176`, with L7 `4864/10304`. If PG moves to `2Gi/4Gi`, the latter becomes `6144/12864`. An extra L7 adds `64/128` and `0.1/0.5 CPU` (`12992 MiB`, `16.5 CPU` limits with larger PG). Each extra API, including Terminating, adds `640/1152` and `0.25/3 CPU`. With larger PG and one L7, one/two residual APIs bring limits to `14016/15168 MiB`. Neither `maxSurge: 0` nor the `20s` preStop prevents overlap.
-- Recalculate both columns after every merge. The optional trace overlay changes **no resource requests or limits**: Collector stays at `128/256 MiB`, Tempo at `128/384 MiB` (each `50m/500m` CPU), and the five OTel workloads total `576/1472 MiB` (count once in the baseline). With larger PG (`+1280/2560 MiB`), one L7 proxy (`+64/128 MiB`, `100m/500m`), zero OTel increment and the `1088 MiB` safety margin, steady state is `6144/12864 MiB`, `1.95/16 CPU` and `13952 MiB` with margin (`384 MiB` left on a nominal `14 GiB` node; `14080 MiB` stress case if a `128 MiB` OTel increase is counted). Actual memory use can still rise; replace estimates with measured deltas, count concurrent jobs separately (not ECS), and do not assume ordinary rolling updates fit.
+- CPU limits are burst ceilings, not exclusive reservations. Removing `-XX:ActiveProcessorCount=2` lets the JVM derive parallelism from container CPU limits on `kodex-api` (3) and `kodex-worker` (3). Schema migration and verification run directly via `:ops:run --args='sql ...'` / `verify-db` rather than a retired `kodex-migrate` Job. The third API replica reflects the current `maxSurge: 1` rollout case, not an absolute overlap ceiling.
+- Memory requests/limits (MiB): direct `4864/10304`, with L7 `4928/10432`. If PG moves to `2Gi/4Gi`, the latter becomes `6208/12992`. An extra L7 adds `64/128` and `0.1/0.5 CPU` (`13120 MiB`, `16.5 CPU` limits with larger PG). Each extra API, including Terminating, adds `640/1152` and `0.25/3 CPU`. With larger PG and one L7, one/two residual APIs bring limits to `14144/15296 MiB`. Neither `maxSurge: 0` nor the `20s` preStop prevents overlap.
+- Recalculate both columns after every merge. The optional trace overlay changes **no resource requests or limits**: Collector stays at `128/256 MiB`, Tempo at `128/384 MiB` (each `50m/500m` CPU), `kodex-probe` (JVM `:probe:shadowJar`) is `96/192 MiB`, and the five OTel workloads total `640/1600 MiB` (count once in the baseline). With larger PG (`+1280/2560 MiB`), one L7 proxy (`+64/128 MiB`, `100m/500m`), zero OTel increment and the `1088 MiB` safety margin, steady state is `6208/12992 MiB`, `1.95/16 CPU` and `14080 MiB` with margin (`256 MiB` left on a nominal `14 GiB` node; `14208 MiB` stress case if a `128 MiB` OTel increase is counted). Actual memory use can still rise; replace estimates with measured deltas, count concurrent jobs separately (not ECS), and do not assume ordinary rolling updates fit.
 - Before writing repository manifests and again before production, require separate authorization and two consecutive 5-minute windows sampled every 10s. At each sample add to `MemAvailable` only this stack's resident anon/shmem not already available, from disjoint cgroups (no parents, file or swap). The minimum must cover every stage's limits plus `1088 MiB`. Check all requests and overhead against Allocatable, other host loads, eviction headroom, MemoryPressure, sustained PSI full, CPU starvation/throttling and live DB slots. Stop on pressure, uncertainty or shortfall; do not reclaim desktop processes to pass. For the separately gated ZD36 serial rolling upgrade flow only (never simultaneous Worker + API surge), see the [ZD36 two-peak budget and measured capacity gate](#serial-cross-version-rolling-upgrade-zd36-2a--2b).
-- The API and AOT training use `-Xms256m -Xmx640m -XX:+UseG1GC -XX:+UseCompressedOops` (`512 MiB` off-heap headroom on API). The worker appends `-Xmx3072m` in `KODEX_EXTRA_JAVA_OPTS` for concurrent history recovery, leaving `1024 MiB` (`1 GiB`) of its container limit for memory outside the Java heap.
-- PostgreSQL connection limits are counted across all live (including terminating) processes: `8+8` per API replica and `8` for the worker, totaling `40` steady-state (2 API) and `56` with one extra API replica, leaving a nominal `24` within `max_connections=80`. Four `3`-CPU APIs with one L7 mean `22 CPU`, `12608 MiB` (`15168 MiB` with larger PG), and `72` pooled connections. The remaining `8` are nominal: check reserved slots, admin, replication and other clients; no dedicated PostgreSQL listener borrows remain. Run migrations separately with application workloads stopped.
+- The API uses `-Xms256m -Xmx640m -XX:+UseG1GC -XX:+UseCompressedOops` (`512 MiB` off-heap headroom on API). The worker appends `-Xmx3072m` in `KODEX_EXTRA_JAVA_OPTS` for concurrent history recovery, leaving `1024 MiB` (`1 GiB`) of its container limit for memory outside the Java heap.
+- PostgreSQL connection limits are counted across all live (including terminating) processes: `8+8` per API replica and `8` for the worker, totaling `40` steady-state (2 API) and `56` with one extra API replica, leaving a nominal `24` within `max_connections=80`. Four `3`-CPU APIs with one L7 mean `22 CPU`, `12736 MiB` (`15296 MiB` with larger PG), and `72` pooled connections. The remaining `8` are nominal: check reserved slots, admin, replication and other clients; no dedicated PostgreSQL listener borrows remain. Run migrations separately with application workloads stopped.
 
 ## Host Prerequisites on `xiaoxin-ubuntu`
 
@@ -60,7 +60,7 @@ Check `Web Push:` at startup on every pod. All VAPID keys absent means `disabled
 
 ## Optional Email Verification (SMTP)
 
-`kodex-cloud-backend` reads an instance-level JSON file from `--smtp-config` or `KODEX_SMTP_CONFIG` on `api` / `all` only (`worker` ignores the flag, and `kodex-worker`, `kodex-admin`, and `kodex-migrate` must never mount it). `deploy/k8s/kodex-api.yaml` leaves SMTP unmounted and disabled by default; add the Secret volume/mount and `KODEX_SMTP_CONFIG` path reference when enabling email verification.
+`kodex-cloud-backend` reads an instance-level JSON file from `--smtp-config` or `KODEX_SMTP_CONFIG` on `api` / `all` only (`worker` ignores the flag, and `kodex-worker` and `kodex-admin` must never mount it). `deploy/helm/kodex-app` leaves SMTP unmounted and disabled by default; enable the Secret volume/mount and `KODEX_SMTP_CONFIG` in Helm values when enabling email verification.
 
 - Explicit Disabled mode: omitting both `--smtp-config` and `KODEX_SMTP_CONFIG` enters `EmailVerificationMode.Disabled`. `AU14` previews and `G147` report unavailable; `AU17`, `G148`, `G149`, and email-carrying `AU15` fail with `EMAIL_VERIFICATION_DISABLED` (`409`); email-less `AU15` remains allowed when upstream permits and never silently discards a supplied email. Login, unrelated profile edits, password, and Passkey keep working. Runtime delivery failures do not switch modes, and valid issued codes remain submittable.
 - Email-less provisioning: create tenants and the first Owner without an email address (`user init --tenant-name <tenant-name> --username <username> --display-name <display-name>`; `UserInitCommand` has no `--email` option and hardcodes `email = null`), then let users bind an email via `G147–G149` once SMTP is enabled. `PostgresAdminStore.kt` likewise omits `email`.
@@ -85,7 +85,7 @@ Check `Web Push:` at startup on every pod. All VAPID keys absent means `disabled
 **Hold Redis and probe changes.** Before the first install or any update, follow the
 [Redis gates](#redis-gates). The generic apply order below is not an upgrade procedure.
 Redis requires the probe ACL Secret even before sampling is enabled. Do not sync the
-new monitoring files or apply `otel-stack.yaml` until A passes.
+new monitoring files or apply `deploy/helm/kodex-infra` observability changes until A passes.
 
 For a new cluster, create only the Namespace document from `namespace.yaml` first. Create secrets outside Git before applying workloads. Defer the runtime ConfigMap until isolation is verified. Do not recreate live secrets on upgrade.
 
@@ -115,12 +115,7 @@ kubectl -n kodex create secret generic kodex-otel-grafana-secret \
 
 ### Optional trace sampling (isolated first install only)
 
-Keep the shared Collector configuration and API/Worker root sampling ratio (`1.0`) unchanged. For an isolated comparison, extract **only** the `apps/v1` Deployment `kodex/otel-collector` from `deploy/k8s/otel-stack.yaml` into `$work/collector.yaml` in a private scratch directory. Keep the original for rollback. From the repository root, render locally:
-
-```sh
-kubectl patch --local --type=strategic -f "$work/collector.yaml" \
-  --patch-file deploy/k8s/otel-tail-sampling.patch -o yaml > "$work/collector-sampled.yaml"
-```
+Keep the shared Collector configuration and API/Worker root sampling ratio (`1.0`) unchanged. For an isolated comparison, render `deploy/helm/kodex-infra` with trace sampling values enabled in a private scratch directory and compare the `Deployment/otel-collector` diff against the live object before applying.
 
 Collector Contrib `0.132.0` reads the mounted file first, then `env:KODEX_TRACE_OVERLAY`. Use default list replacement, **not** list append. Verify the merged trace chain is `memory_limiter → filter/kodex → transform/allowlist → tail_sampling → batch` exactly once. Metrics bypass sampling. Keep the receivers, authentication, exporters and queues unchanged.
 
@@ -130,76 +125,40 @@ The decision window starts at the first received span, not the start of the requ
 
 ### Shared OTel configuration
 
-Sync single-source OTel files from `deploy/otel/` into ConfigMaps:
+The nine shared Phase 1 OTel files (`otel-collector-config.yaml`, `prometheus.yml`, `alerts/kodex-alerts.yml`, `tempo.yaml`, Grafana provisioning and dashboard JSON) and the two optional capacity rule files live solely under `deploy/helm/kodex-infra/files/` and are rendered directly into their ConfigMaps by the `kodex-infra` Helm release (never sync them out-of-band via `kubectl create configmap` bypassing Helm ownership):
 
 ```sh
-kubectl -n kodex create configmap kodex-otel-collector-config \
-  --from-file=otel-collector-config.yaml=deploy/otel/otel-collector-config.yaml \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-prometheus-config \
-  --from-file=prometheus.yml=deploy/otel/prometheus.yml \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-alerts \
-  --from-file=kodex-alerts.yml=deploy/otel/alerts/kodex-alerts.yml \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-tempo-config \
-  --from-file=tempo.yaml=deploy/otel/tempo.yaml \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-probe-script \
-  --from-file=probe-kodex.py=deploy/otel/scripts/probe-kodex.py \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-grafana-alerting \
-  --from-file=deploy/otel/grafana/provisioning/alerting \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-grafana-dashboards-prov \
-  --from-file=deploy/otel/grafana/provisioning/dashboards \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-grafana-datasources \
-  --from-file=prometheus.yaml=deploy/otel/grafana/provisioning/datasources/prometheus.yaml \
-  --from-file=tempo.yaml=deploy/otel/grafana/provisioning/datasources/tempo.yaml \
-  --dry-run=client -o yaml | kubectl apply -f -
-
-kubectl -n kodex create configmap kodex-otel-grafana-dashboard-json \
-  --from-file=kodex-phase1.json=deploy/otel/grafana/dashboards/kodex-phase1.json \
-  --dry-run=client -o yaml | kubectl apply -f -
+./gradlew :ops:run --args="apply --mode roll --release kodex-infra --chart deploy/helm/kodex-infra \
+  --kubeconfig <KC> --context <CTX> --namespace <NS> \
+  --env-values deploy/helm/environments/production/infra/values-prod.yaml \
+  --current-values <CURRENT-infra.yaml> --deployment otel-collector"
 ```
 
+`kodex-probe` runs the JVM `:probe:shadowJar` image (`96Mi / 192Mi`) managed by `deploy/helm/kodex-infra`.
+
 The [shared-disk and PostgreSQL guard](capacity/README.md) is optional and off by default.
-Its rules and patches are **not** part of the base install. On an opted-in stack, preserve
-the extra Grafana provisioning file during every sync and recheck the patched Deployments
-after applying base manifests. Missing measurements are not a safe capacity reading.
+Its rules and Helm value overrides are **not** part of the base install. On an opted-in stack, preserve
+the extra Grafana provisioning file during every sync and recheck the affected Deployments
+after applying base Helm values. Missing measurements are not a safe capacity reading.
 
 ## Replacing PostgreSQL notifications
 
 - No schema change for removing PostgreSQL notifications. Neither role holds a PostgreSQL listener: all eight primary slots per Pod are available for short borrows instead of six. This does not lower pool maxima or reserve capacity for migration (10 primary connections, applications stopped). Keep the same command admission namespace, database and schema across Pods. Redis Pub/Sub hints are lossy; verify authoritative rereads and pool usage, not just message counts.
-- Keep one `Recreate` Worker and `expected_jvms` at API 2 / Worker 1. A second Worker (even during rollout) adds 4096 MiB, 3 CPU limit and eight connections. With PG 4 GiB, L7 128 MiB, two TLS jobs totaling 128 MiB and 1088 MiB safety allowance, the illustrative budget is 14080 MiB for one Worker vs 18176 for two, before any other increases. Check actual headroom including terminating processes. Neither leases nor readiness fence late external writes or ACKs; do not shrink heaps or use overlapping Workers.
+- Keep one `Recreate` Worker and `expected_jvms` at API 2 / Worker 1. A second Worker (even during rollout) adds 4096 MiB, 3 CPU limit and eight connections. With PG 4 GiB, L7 128 MiB, JVM `kodex-probe` `192 MiB`, two TLS jobs totaling 128 MiB and 1088 MiB safety allowance, the illustrative budget is 14208 MiB for one Worker vs 18304 for two, before any other increases. Check actual headroom including terminating processes. Neither leases nor readiness fence late external writes or ACKs; do not shrink heaps or use overlapping Workers.
 - For this transition obtain a separate maintenance window. Isolate ingress, stop admission and consumers, drain in-flight work with renewals (90s default, then cancellation). A 2s preStop and 120s grace period do not prove exit. Confirm old API and Worker processes, transactions, leases and ACP bridges are gone or fenced, and reconcile pending outbox rows and uncertain external receipts before starting matching images. No mixed versions or automatic rolling switch. Expect downtime with no duration guarantee.
 - Restore traffic only after readiness, recovery and cross-Pod checks. On failure stop the new group and reconcile outcomes. With separate approval only, restore the whole compatible predecessor group (which resumes PostgreSQL listeners). Never rewind the database or flush Redis. Stay isolated if uncertain.
 
 ## Apply Order and Operational Switches
 
-1. On a fresh install, complete L7 staging through isolation and runtime configuration below before starting Redis. Apply storage and stateful services:
-   `kubectl apply -f deploy/k8s/storage.yaml -f deploy/k8s/postgres.yaml -f deploy/k8s/redis.yaml`
-2. Arrange independent control and recovery before stopping writers. Stop new writes and producers, drain in-flight tasks, outbox, `env-terminal` queues, and API SMTP delivery slots per the maintenance manuals, scale `kodex-api`, `kodex-worker`, and `kodex-admin` (if enabled) to 0, and verify that all old pods and database clients have drained. At the stopped source point, take a consistent full backup (e.g. `pg_dump -Fc`) using an authorized backup role that can read all rows and bypass RLS (under `FORCE RLS` on `agents`, `agent_commits`, `schedules`, and `acp_client_configs`, an ordinary owner without `BYPASSRLS`/`SUPERUSER` is rejected by `pg_dump`; never relax app privileges/RLS or filter backups with `--enable-row-security`), and verify restoration into an isolated empty database (e.g. `pg_restore --exit-on-error --single-transaction`, confirming ownership, `FORCE RLS`, grants, row counts, and source-version checks). The target `v32` `kodex-migrate` Job only initializes an empty schema to `v32` or verifies an existing `v32` schema idempotently (verify-only, no automatic upgrades for `v31`, `v30`, `v29`, or earlier schemas). For existing schemas, keep the full release tree and run offline scripts with `psql -f` (not stdin or `psql -c`) to preserve relative `\ir` includes: from `v29` or earlier, upgrade sequentially by source version through [v22 → v23](../../scripts/maintenance/v22-to-v23.md), [v23 → v24](../../scripts/maintenance/v23-to-v24.md), [v24 → v25](../../scripts/maintenance/v24-to-v25.md), [v25 → v26](../../scripts/maintenance/v25-to-v26.md), [v26 → v27](../../scripts/maintenance/v26-to-v27.md), [v27 → v28](../../scripts/maintenance/v27-to-v28.md), and [v28 → v29](../../scripts/maintenance/v28-to-v29.md) without starting intermediate services, then from the same `v29` stopped point run `psql -X -v ON_ERROR_STOP=1 -1 -f scripts/maintenance/v29-to-v30.sql` ([v29 → v30](../../scripts/maintenance/v29-to-v30.md), offline intermediate checkpoint only — do not start services, run `migrate`, or open traffic at `v30`), [v30 → v31](../../scripts/maintenance/v30-to-v31.md) (`scripts/maintenance/v30-to-v31.py`, dry-run then `--apply`, passing `--redis-now-ms` from the stopped Redis `TIME`; offline checkpoint when targeting `v32`), and [v31 → v32](../../scripts/maintenance/v31-to-v32.md) (`scripts/maintenance/v31-to-v32.sql`, `psql -X -v ON_ERROR_STOP=1 -1 -v target_schema=<schema> -v app_role=<app-role> -v read_only_role=<ro-role> -v lock_timeout='30s' -v statement_timeout='420s' -f scripts/maintenance/v31-to-v32.sql`; pass `-v app_role=` for owner-only deployments). If already at `v30`, chain `v30 → v31 → v32` with writes stopped; if already at `v31`, run `v31 → v32` directly after a verified standalone `v31` consistent full backup without starting intermediate services or running `v32` `migrate` first. To initialize an empty schema or verify `v32`, pin the target `v32` image and run `kodex-migrate` as the schema owner (`--pg-user`, with `--pg-app-role` naming the writer when split-role; adjust `kodex-migrate-job.yaml` args accordingly; never mount SMTP config on `kodex-migrate`). Grants run only during empty-schema initialization; `v32` re-entry is verify-only. Migrate enforces `lock_timeout 30s < statement_budget 420s < socketTimeout 480s < Job 600s`. Reconcile previous Jobs first. Do not replace a running migration:
-   `kubectl apply -f deploy/k8s/kodex-migrate-job.yaml && kubectl -n kodex wait --for=condition=complete job/kodex-migrate --timeout=600s`
-3. Verify the single `v32` `schema_version` row independently. Coordinate a version bump from `0.21.2` before cutover so `X-Kodex-Protocol` `426` blocks mismatched clients. Start only matching `v32` workloads (including `kodex-admin` when enabled; all `kodex-api` replicas with identical SMTP config/`macKey`/Redis namespace or all omitted for explicit Disabled mode; `kodex-worker` and `kodex-admin` without SMTP config) under closed traffic first. Verify `kodex agent sql --schema` / `--query` (SQL model `v4`), denial of `email_challenges`, `email_send_limits`, and `users.email_verified_at` for `kodex_sql_ro` (and absence from `--schema`), readiness, existing sessions, email-less `user init` behavior, `AU14`/`AU15`/`AU17` and `G147–G149` (including `AgentCli`/`EnvironmentAgent` rejection), and Agent SQL visibility for members and tenant administrators before reopening traffic. If a migration Job or offline script fails or disconnects (including `v30-to-v31.py` exit `3` / `outcome_unknown`), keep writes stopped and reconcile the Job, database transactions, and `schema_version` before retrying. Before writes resume, roll back only by keeping all workloads stopped and restoring the verified consistent full backup from the original stopped source point together with matching previous workloads (never start `v29`/`v30`/`v31` against a `v32` schema or downgrade `schema_version`). After writes resume, do not roll back or downgrade `schema_version`; fix forward on `v32`.
-   - On a fresh install, apply the full `deploy/k8s/otel-stack.yaml` **only on a fresh installation** (defer `kodex-probe`), then Worker and the APIs in staged order below. For the optional isolated trace-sampling run, substitute `collector-sampled.yaml` for the original Collector Deployment in the installation set; do not apply both versions, verify exactly one Ready Collector, and confirm live traces and metrics before starting senders. Routine application releases must not reapply the observability stack, and do not combine an existing installation's ingress change with schema, image, Worker or observability changes.
+1. On a fresh install, apply `deploy/k8s/namespace.yaml` and manage storage, PostgreSQL, Redis, and OTel via `deploy/helm/kodex-infra` (and workloads via `deploy/helm/kodex-app`) using `./gradlew :ops:run --args="apply ..."`.
+2. Run schema maintenance scripts directly via `./gradlew :ops:run --args="sql ..."` (keeping `psql -f` relative `\ir` includes under `scripts/maintenance/`) and verify the target schema via `./gradlew :ops:run --args="verify-db ..."` (using `migrate --verify-only --pg-pool-max-size 2`). Historical pre-v33 procedures remain in Git history and `scripts/maintenance/*.md`.
+3. Routine application releases must not reapply `kodex-infra` observability unless explicitly approved; do not combine ingress changes with schema, image, Worker, or observability changes.
    - To roll back the isolated trace-sampling run, stop isolated input, wait for pending decisions and exporter queues to drain, restore the saved original Deployment and verify one Ready Collector before resuming input. Recheck full trace and metric delivery. A single `Recreate` replica and `subPath` mounts do not provide a lossless live switch. Rollback cannot recover lost data. Do not patch a running production stack or split traces randomly across replicas.
-4. AOT diagnostics and acceptance:
-   - Setting `KODEX_AOT_LOG=true` enables `-Xlog:cds=info,class+load=info` to verify shared application class hits (such as `io.github.stream29.kodex`), but do not assume `cds=info` prints archived-heap or full AOT mapping details.
-   - For full AOT cache and container-CPU acceptance (verifying `ActiveProcessorCount=-1` auto-detection, effective CPU matching the container limit, G1 selection, `app.aot` read/write and read-only mappings, full module graph, and non-empty archived heap without rejection or fallback), keep `KODEX_AOT_LOG=false` and pass `-XshowSettings:system -Xlog:os+container=trace,aot=info,cds=info,class+load=info -XX:+PrintFlagsFinal` once via `KODEX_EXTRA_JAVA_OPTS`. Remove all temporary diagnostic flags and return `KODEX_AOT_LOG` to `false` after verification.
-5. Rollout verification and rollback:
-   - Pin deployments to an immutable image digest (never assume `:latest`, a version tag, or a matching JAR implies the same AOT cache; any retrained image must be re-verified under its new digest). Recalculate the resource table against the merged manifests and live host headroom before rollout, retain the previous compatible image and manifests, and serialize AOT training, schema migration, and workload upgrades.
-   - After rollout, verify each Pod's `imageID`, container CPU quota, JVM effective CPU count, API/Worker threads and memory usage, AOT shared-class hits, readiness probes, restart counts, and Worker history recovery.
-   - Stop on anomaly. For an AOT-cache-only fault, set `KODEX_AOT_MODE=off` as a temporary bypass (note that `off` does not revert container CPU limits) and re-verify `on` after rebuilding. For full rollback, revert to the previous compatible image and the `kodex-api` CPU limit change while preserving unrelated merged manifest changes; never roll back directly across incompatible protocol or schema changes.
-6. **Separate, approved RDB import only**, never rollback: on a quiescent import target set `KODEX_REDIS_APPENDONLY=no` before loading the imported `dump.rdb`, verify keys, expiries and Streams, run `CONFIG SET appendonly yes` and wait for successful rewrite, then restore `KODEX_REDIS_APPENDONLY=yes` and restart to verify recovery.
+4. Rollout verification and rollback:
+   - Pin deployments to an immutable image digest (`@sha256:...`). Recalculate the resource table against the merged Helm manifests and live host headroom before rollout, retain the previous compatible image and values, and serialize schema migration and workload upgrades.
+   - After rollout, verify each Pod's `imageID`, container CPU quota, JVM effective CPU count, API/Worker threads and memory usage, readiness probes, restart counts, and Worker history recovery.
+   - Stop on anomaly. Never roll back directly across incompatible protocol or schema changes.
+5. **Separate, approved RDB import only**, never rollback: on a quiescent import target set `KODEX_REDIS_APPENDONLY=no` before loading the imported `dump.rdb`, verify keys, expiries and Streams, run `CONFIG SET appendonly yes` and wait for successful rewrite, then restore `KODEX_REDIS_APPENDONLY=yes` and restart to verify recovery.
 
 ## Staged L7 procedure
 
@@ -208,7 +167,7 @@ after applying base manifests. Missing measurements are not a safe capacity read
 - Split YAML by `(kind, metadata.name)`; diff against live objects, not `latest` or Git defaults. Preserve unowned fields, API CPU and the approved PG rollout strategy. Pin current API/Worker digests and protocol. Keep the `kodex-api` Service UID, ClusterIP, Local policy, `30443`, `8443` and named `https` target. Only its selector changes. On first install create it with a reserved nonmatching selector, then read its ClusterIP. Render that IP in `kodex-probe.spec.template.spec.hostAliases` (`10.43.247.201` is illustrative). Keep the HTTPS name for SNI and verification; never map a Pod IP.
 - Confirm ECS still dials `https://100.88.223.104:30443`. Both edges must verify the chain and `xiaoxin-ubuntu.tailb2d261.ts.net` and rebuild one canonical XFF from the actual client, without SNAT. Admit ECS `100.81.135.60/32`; keep MacBook `100.78.192.58/32` only while the separately managed compatibility forwarder is confirmed active. After retirement remove its `ipBlock`, trusted proxy, `@compat` matcher and handle together. Do not overlap with Daemon migration.
 - Recompute `KODEX_TRUSTED_PROXIES` from this node's actual allocatable Pod IPs only. The sample covers `10.42.0.2` through `.254`; remove any other reservations, gateways or node IPs and verify exact set equality. Do not trust the node, Tailnet or cluster range. This is **not identity**: reserve the L7 label and control Pod creation, labels, exec, policy and TLS writes. Verify CoreDNS labels, DNS service translation and the policy union. Require enforced, spoof-resistant isolation before any API can listen and continuously through Ready, restart, old H2 connections and IP reuse. Node/kubelet exceptions must not become trusted. If the CNI cannot prove this, stop.
-- Verify the official `linux/amd64` manifest digest in `kodex-l7.yaml`. Use that image for `caddy adapt` and `caddy validate` against the extracted Caddyfile and disposable matching chain. Run as UID/GID 10001 with all capabilities dropped and read-only root. Use the manifest's copy to an executable, disk-backed `/tmp` first: the original file capability can prevent direct exec. Count the copy and page cache in peak measurements. Do not add privileges, proxy environment variables or listener ports.
+- Verify the official `linux/amd64` manifest digest in `deploy/helm/kodex-app` values. Use `caddy validate --adapter caddyfile` (via `:integration-test:static2A`) against the rendered Caddyfile and disposable matching chain. Run as UID/GID 10001 with all capabilities dropped and read-only root.
 - Each edge has its own request round robin over IPv4 Ready answers, not an SSE quota scheduler. DNS reordering and mixed traffic can skew shares. A stream stays on its original API. Preserve HTTP/1.1 upgrade, H2 connection expansion, immediate SSE flush and cancellation; no compression, global negative flush interval, body buffering, short total timeout or application retry. Never replay a write with unknown outcome.
 
 ### Cut over under a separate maintenance approval
@@ -241,7 +200,7 @@ Applies **only** to planned cross-version upgrades on a healthy single node wher
 ### Strict Preconditions and Mixed-Version Matrix
 
 1. **Version & schema invariants**: Require `V(T) > V(S)` (single product/business protocol version from `Kodex/version.txt`, formal `X.Y.Z`), exact same PostgreSQL schema version, zero pending maintenance actions, and verified bidirectional mixed-version compatibility across all pairs: `S API ↔ S/T Worker`, `S/T API ↔ T Worker`, `S Worker ↔ T Worker`, and `S API ↔ T API` (PostgreSQL tables/JSON/events/jobs/outbox, Redis keys/Lua/TTL/controls/dedup/pub-sub/streams, environment commands/files/terminals/bridges, auth/sessions/nonces, OAuth, `AgentCli` injection, tools, and Admin). Lock the exact effective config generation, endpoints, namespace, wakeup stream, retention mode, and secret identities (without reading secret values or relying on name-only references). Stop on any no-mix clause or missing evidence.
-2. **Release lock, budgets, and ops baseline**: Do not overwrite the formal `~/kodex-cloud/ops/kodex_ops.py` baseline (`30cd19bbc727fcd1a110c22b087f8c84c49b4d8505e15f6171f9849640e75ee9`); extend explicit serial mode only in an approved private ops candidate synchronized with `kodex-worker.yaml` (strategy, width, Pod ownership, preflight, final verification, recovery). Use one release lock and an independent rescue console; record intent and earliest possible write point before every write, and CAS every mutation against live `UID`, `resourceVersion`, template/strategy, image digest, config, and actual topology. Bound each operational step to `300s` (excluding `dual-route` dwell) and size total authorization + systemd `RuntimeMaxSec` for `stages × 300s + 600s + 300s` teardown (do not reuse a `900s` ceiling). Never unlock on lost acknowledgement or auto-downgrade after a possible write; read back live state, reconcile, and resume only unfinished steps.
+2. **Serial execution & Helm steps**: Execute each approved single-step revision via `deploy/helm/kodex-app` and `./gradlew :ops:run --args="apply ..."`. Maintain independent SSH rescue, freeze non-target values, inspect `helm template` diff before each apply, and never auto-rollback or blindly retry after an unknown write outcome.
 3. **Artifacts and external client cutover**: Pre-stage target `T` OSS hashed web assets and versioned client binaries while keeping `S` artifacts intact; never advertise `T` in managed update manifests before versioned entrypoints are open. Never serve different bytes under a reused content fingerprint.
 
 ### Two-Peak Serial Resource Budget and Capacity Gate
@@ -250,16 +209,16 @@ Retain existing container limits, heaps (`API -Xmx640m`, `Worker -Xmx3072m`), an
 
 | Stage Window | Running API/Bridge | Running Worker | Stack Mem req / lim (MiB) | Stack CPU limits | Live PG Pools | Notes |
 | --- | --- | --- | --- | ---: | ---: | --- |
-| Steady state (with L7) | `A × 2` | `W × 1` | `4864 / 10304` | `16` | `40` | Baseline; add `+1280 / +2560 MiB` if PG is `2Gi / 4Gi` |
-| Peak 1: Worker `1 → 2 → 1` | `A × 2` (`S`) | `W × 2` (`S + T`) | `6912 / 14400` | `19` | `48` | Serial Worker overlap only; wait for old Worker exit + connection release before API |
-| Peak 2: API `2 → 3 → 2` via `B` | `A × 2 + B × 1` (or `A1S + A1T + B1S`) | `W × 1` (`T`) | `5504 / 11456` | `19` | `56` | `B = kodex-bridge × 1` prevents `A2` automatic surge to 4 API processes (`72` PG pools) |
+| Steady state (with L7) | `A × 2` | `W × 1` | `4928 / 10432` | `16` | `40` | Baseline (incl. JVM probe `96/192 Mi`); add `+1280 / +2560 MiB` if PG is `2Gi / 4Gi` |
+| Peak 1: Worker `1 → 2 → 1` | `A × 2` (`S`) | `W × 2` (`S + T`) | `6976 / 14528` | `19` | `48` | Serial Worker overlap only; wait for old Worker exit + connection release before API |
+| Peak 2: API `2 → 3 → 2` via `B` | `A × 2 + B × 1` (or `A1S + A1T + B1S`) | `W × 1` (`T`) | `5568 / 11584` | `19` | `56` | `B = kodex-bridge × 1` prevents `A2` automatic surge to 4 API processes (`72` PG pools) |
 
 - **PG connection ceiling**: `max_connections=80` still subtracts reserved slots, admin, replication, residual connections, and other clients; count Terminating Pods until real exit and connection release.
 - **Measured capacity gate (pending explicit approval, scoped strictly to this serial flow)**: Collect two consecutive 5-minute windows sampled every `10s`. The minimum `MemAvailable` across both windows must cover the worst-case proven full-stack additional resident memory relative to the sampling baseline for each stage (including dual-active overlap, history recovery, client reconnects, Caddy reload, and teardown) plus other growth/node overhead plus `1088 MiB` — disjoint cgroups must not be double-counted, never add back the sampling baseline, and never count Swap. Measured residency is not a hard ceiling; stop on any shortfall or uncertainty across requests/Allocatable, eviction headroom, MemoryPressure, sustained PSI, OOM, CPU throttling, live DB slots, or capacity. Both pre-manifest-write and pre-production host measurements remain explicit unverified gates.
 - **Observability, capacity guard, and optional TLS probe**:
-  - Keep `otel-stack` `expected_jvms` at `API 2 / Worker 1` (temporary excess during serial overlap only flags; 1m/5m equal-count windows may invalidate).
+  - Keep `kodex-infra` `expected_jvms` at `API 2 / Worker 1` (temporary excess during serial overlap only flags; 1m/5m equal-count windows may invalidate).
   - Keep the optional [capacity guard](capacity/README.md) single fresh Worker UUID rule in `kodex-expected-capacity.yml` unchanged. When enabled, obtain explicit approval for the Worker `1 → 2 → 1` overlap + `60s` tail `PG unknown/blocked` critical alert window, keep alerts active, wait for single valid fresh Worker recovery before entering the API stages, and stop on real critical readings, abnormal gaps, or timeout.
-  - If the optional TLS probe (`probe-kodex.py --tls`) is enabled, separate TLS discovery from L7 slot selection: discover all Ready addresses across `A + B` by API role (`kodex.stream29.github.io/role: api`) while retaining `≥ 2` Ready APIs and per-address leaf verification (base `probe-kodex.py` queries `kodex-api-headless` alone and must be updated separately before enabling `--tls` during `A1 + B1`).
+  - `kodex-probe` (JVM `:probe:shadowJar`) monitors through L7 only (legacy `--tls-direct` mode is retired).
 
 ### Serial Execution Stages (`A = kodex-api`, `B = kodex-bridge`, `W = kodex-worker`)
 
@@ -267,20 +226,20 @@ Retain existing container limits, heaps (`API -Xmx640m`, `Worker -Xmx3072m`), an
 | --- | --- | --- |
 | 1 | `W` strategy-only | Patch **only** `Deployment/kodex-worker` `spec.strategy` from `Recreate` to `RollingUpdate(maxSurge=1, maxUnavailable=0)` without changing `spec.template`. Confirm zero Pod churn. |
 | 2 | `W` `1 → 2 → 1` (`S → T`) | Roll `kodex-worker` to immutable target digest `T` (`T` requires Slice 1, `S` requires Slice 1B; only the `0.23.9` first hop may carry a separately approved exception using actual digest identity where old private `/readyz` omits `business_protocol`). Verify generation, ReplicaSet, all Pod UIDs including Terminating, real process exit + connection release, single Ready `T` Worker with zero restarts, and capacity guard single-UUID recovery (if enabled). `rollout status` alone is insufficient. Restore `Recreate` strategy once `W` settles (or per approved ops finalization). |
-| 3 | `A2S → A2S + B1S` | Verify `NetworkPolicy/kodex-bridge-from-l7` and `NetworkPolicy/kodex-l7` egress to `kodex-bridge:8443` (`deploy/k8s/kodex-l7.yaml`) in the data plane **first**. Stage `Service/kodex-bridge-headless` (`publishNotReadyAddresses: false`) and temporary `Deployment/kodex-bridge` (`deploy/k8s/kodex-bridge.yaml`, `replicas: 1`, `strategy: Recreate`, derived from live `kodex-api` `S` template, container name `kodex-api`, role `api`, pinned to immutable `S` digest). Verify Pod TLS/V/dependencies, Ready EndpointSlice, and DNS. |
-| 4 | L7 `B-only` | Pre-validate rendered `deploy/k8s/l7-templates/b-only.Caddyfile` with pinned `caddy:2.11.7-alpine` (`caddy adapt` + `caddy validate`). Update `ConfigMap/kodex-l7`; verify restricted internal `GET /healthz` & `/readyz` return `X-Kodex-L7-Stage: b-only` + matching `X-Kodex-L7-Generation`, stable L7 Pod UID, and actual dispatch to `B`. |
+| 3 | `A2S → A2S + B1S` | Verify `NetworkPolicy/kodex-bridge-from-l7` and `NetworkPolicy/kodex-l7` egress to `kodex-bridge:8443` (rendered by `deploy/helm/kodex-app`) in the data plane **first**. Stage `Service/kodex-bridge-headless` (`publishNotReadyAddresses: false`) and temporary `Deployment/kodex-bridge` (`replicas: 1`, `strategy: Recreate`, derived from source `kodex-api` `S` template, pinned to immutable `S` digest). Verify Pod TLS/V/dependencies, Ready EndpointSlice, and DNS. |
+| 4 | L7 `B-only` | Pre-validate rendered `b-only` Caddyfile via `:integration-test:static2A`. Update `ConfigMap/kodex-l7`; verify restricted internal `GET /healthz` & `/readyz` return `X-Kodex-L7-Stage: b-only` + matching `X-Kodex-L7-Generation`, stable L7 Pod UID, and actual dispatch to `B`. |
 | 5 | `A2S → A1S` | Scale `Deployment/kodex-api` from `2` to `1` (`S`). Wait for the terminated `A` Pod to exit completely (zero Terminating Pods and drained connections; old H2 relies on bounded termination + client reconnect). |
 | 6 | `A1` `1/0` roll (`S → T`) | Roll `Deployment/kodex-api` (`replicas: 1`, `maxSurge=1, maxUnavailable=0`) to immutable digest `T` (`A1S + A1T → A1T`, keeping total API/Bridge Pods ≤ 3). Wait for old `A1S` full exit and verify new `A1T` TLS, `business_protocol = T`, dependencies, and EndpointSlice. |
 | 7 | `A1T → A2T` | Scale `Deployment/kodex-api` from `1` to `2` (`T`). Verify both `A2T` Pods are Ready, pass per-Pod TLS/V/dependency checks, and appear in `kodex-api-headless` EndpointSlice/DNS. |
-| 8 | L7 `dual-route` (`+600s` UTC) | **Only after `A2T` is Ready**: freeze `__BRIDGE_DEADLINE_EPOCH__ = now_utc + 600` before first submission, render and offline-validate `deploy/k8s/l7-templates/dual-route.Caddyfile`, update `ConfigMap/kodex-l7`, and verify internal probe headers (`X-Kodex-L7-Stage: dual-route`, exact generation/versions/deadline), L7 Pod UID, and actual `A`/`B` split dispatch. |
-| 9 | L7 `A-only` | At or after the fixed UTC deadline (Caddy CEL `int({time.now.unix}) < __BRIDGE_DEADLINE_EPOCH__` already stops selecting `B` automatically), render and offline-validate `deploy/k8s/l7-templates/a-only.Caddyfile`, update `ConfigMap/kodex-l7`, and verify internal probe headers (`X-Kodex-L7-Stage: a-only`) and actual dispatch exclusively to `A`. |
+| 8 | L7 `dual-route` (`+600s` UTC) | **Only after `A2T` is Ready**: freeze `bridgeDeadlineEpoch = now_utc + 600` before first submission, pre-validate `dual-route` via `:integration-test:static2A`, update `ConfigMap/kodex-l7`, and verify internal probe headers (`X-Kodex-L7-Stage: dual-route`, exact generation/versions/deadline), L7 Pod UID, and actual `A`/`B` split dispatch. |
+| 9 | L7 `A-only` | At or after the fixed UTC deadline (Caddy CEL `int({time.now.unix}) < bridgeDeadlineEpoch` already stops selecting `B` automatically), pre-validate `a-only` via `:integration-test:static2A`, update `ConfigMap/kodex-l7`, and verify internal probe headers (`X-Kodex-L7-Stage: a-only`) and actual dispatch exclusively to `A`. |
 | 10 | Drain & delete `B` | Confirm zero new L7 dispatch to `B`, delete `Deployment/kodex-bridge`, wait for zero `kodex-bridge` Pods (including Terminating) and zero open connections, then delete `Service/kodex-bridge-headless`. Verify final topology: `A2T`, `W1T`, matching public artifacts, and zero residual old connections/processes. |
 
 ### L7 `caddy run --watch` and Dual-Route Contract (§2B)
 
 - `kodex-l7` keeps NodePort `30443` unchanged, `admin off`, zero `exec`, trusted edge `100.81.135.60/32` & `100.78.192.58/32`, XFF/Host sanitization, TLS/SNI, H1/H2, `dynamic a ... 8443 refresh 1s`, `round_robin`, and **zero cross-slot retries**.
 - `Deployment/kodex-l7` mounts `ConfigMap/kodex-l7` as a single-file directory projection (`items: [{key: Caddyfile, path: Caddyfile}]`, never `subPath`) and runs `caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --watch`. Because Caddy `--watch` can exit on read errors and does not retry identical content after an apply failure, never treat ConfigMap projection as proof of reload; always confirm restricted internal probe `X-Kodex-L7-*` headers, Pod UID, and live dispatch.
-- Exact fixed templates and routing truth table live in [deploy/k8s/l7-templates/README.md](l7-templates/README.md):
+- Exact L7 Caddyfile template lives in `deploy/helm/kodex-app/templates/kodex-l7-configmap.yaml`:
   - `/api` and `/api/*` (auth, redeem, Push, JSON, files, SSE, unmatched paths): exact single merged `X-Kodex-Protocol == S` before UTC deadline → `B`; everything else (`T`, missing, empty, duplicate, comma-list, unknown, post-deadline) → `A` untouched (`A` returns `426 UPGRADE_REQUIRED` before auth/body read).
   - `/agent/v1/connect` WS and public `/healthz`: exact single merged `S` **or** truly absent header (`header !X-Kodex-Protocol`) before UTC deadline → `B`; everything else → `A`.
   - `/agent/v1/file-transfers*`, `/agent/v1/terminals/*/report/v2`, `/agent/v1/terminals/*/report`, `/auth/device`, `/oauth/mcp/callback`, `/`, SPA, SW, `/asset-manifest.json`, `/version.txt`, `/connect.sh`, `/connect.ps1`, `/downloads/cli/manifest.json`, `/downloads/cli/*`, public `/readyz`, and internal `@probe` (`GET /healthz`, `GET /readyz`) → **`A`**.
@@ -304,7 +263,7 @@ with PG, L7, TLS and OTel changes. No new workloads or quota increases.
    replacing the placeholder including brackets). No plaintext in the directive, no
    application password for the probe, no credentials in logs or command arguments.
    Check each read-only projection has just its key, mode 0440, Redis group 999 and
-   probe group 65534. Keep `requirepass`; do not switch to `aclfile`. Restrict access
+   probe group 10001. Keep `requirepass`; do not switch to `aclfile`. Restrict access
    to trusted cluster clients: INFO exposes instance metadata. Verify default auth,
    probe PING/INFO and denial of business reads, writes and channels.
 2. For **each** A and C outage obtain a separate window, independent rescue console,
@@ -343,7 +302,7 @@ with PG, L7, TLS and OTel changes. No new workloads or quota increases.
 ### B — monitoring after A succeeds
 
 - Capture existing org 1 Grafana UIDs and back up provisioning. Stop on collision.
-  Sync only `kodex-otel-probe-script`, `kodex-otel-alerts`, `kodex-otel-grafana-alerting`
+  Sync only `kodex-otel-alerts`, `kodex-otel-grafana-alerting`
   (preserving optional `kodex-capacity.yaml` if opted in) and the `kodex-expected-jvms` topology; apply the probe change and explicitly recreate
   affected probe, Prometheus and Grafana workloads. Verify loaded files, rules, expected
   marker = 1 and samples. Keep HTTP checks, host aliases and scrape settings unchanged.
@@ -352,7 +311,7 @@ with PG, L7, TLS and OTel changes. No new workloads or quota increases.
   A failed round leaves only `kodex_redis_up 0`; after 30s no Redis samples remain.
   At most 11 Redis + 8 HTTP (+5 with optional `--capacity`) samples use the `kodex-probe` limit of 100, not the Collector's
   25000. Compare equal-load RSS, peaks and scrape duration. Require margin within existing
-  limits including probe 64Mi and Prometheus 512Mi; stop if unproven.
+  limits including probe 192Mi and Prometheus 512Mi; stop if unproven.
 - In isolation verify both sides and recovery: memory 60%/5m warning and 80%/1m critical;
   separate positive 5m increases for refused connections, evictions and OOM errors
   (exercise `noeviction` write rejection separately); main-thread CPU ≥0.8 core over 5m

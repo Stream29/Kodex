@@ -1,16 +1,13 @@
-{{- include "kodex-app.validate" . -}}
-{{- $slot := include "kodex-app.apiReleaseSlot" . -}}
-{{- $rel := index .Values.releases $slot -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: kodex-api
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kodex-api
     app.kubernetes.io/part-of: kodex
 spec:
-  replicas: {{ include "kodex-app.apiReplicas" . }}
+  replicas: {{ int .Values.api.replicas }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -25,9 +22,5 @@ spec:
         app.kubernetes.io/name: kodex-api
         app.kubernetes.io/part-of: kodex
         kodex.stream29.github.io/role: api
-{{- if not (kindIs "invalid" .Values.configInputs.api) }}
-      annotations:
-        kodex.stream29.github.io/config-inputs-sha256: {{ .Values.configInputs.api | quote }}
-{{- end }}
     spec:
-{{- include "kodex-app.apiLikePodSpec" (dict "root" . "release" $rel "apiSpec" .Values.api "webPushEnabled" .Values.webPush.enabled) | nindent 6 }}
+{{- include "kodex-app.apiLikePodSpec" (dict "root" . "roleName" "api" "spec" .Values.api) | nindent 6 }}

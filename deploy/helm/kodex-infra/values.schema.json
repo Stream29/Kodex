@@ -111,10 +111,7 @@
       "maxLength": 512,
       "allOf": [
         {
-          "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[0-9a-f]{64})?$"
-        },
-        {
-          "pattern": "(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[0-9a-f]{64})$"
+          "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$"
         },
         {
           "not": {
@@ -130,32 +127,6 @@
         "Always",
         "Never"
       ]
-    },
-    "serviceAccountMode": {
-      "type": "string",
-      "enum": [
-        "legacy",
-        "hardened"
-      ]
-    },
-    "hardenedDigestConstraint": {
-      "if": {
-        "required": [
-          "serviceAccountMode"
-        ],
-        "properties": {
-          "serviceAccountMode": {
-            "const": "hardened"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "image": {
-            "pattern": "@sha256:[0-9a-f]{64}$"
-          }
-        }
-      }
     },
     "resourceSpec": {
       "type": "object",
@@ -427,7 +398,10 @@
           "type": "boolean"
         },
         "otelExporterOtlpEndpoint": {
-          "$ref": "#/definitions/httpUrl"
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/httpUrl" }
+          ]
         },
         "otelRootSampleRatio": {
           "type": "string",
@@ -437,7 +411,10 @@
           "type": "boolean"
         },
         "probeBaseUrl": {
-          "$ref": "#/definitions/httpUrl"
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/definitions/httpUrl" }
+          ]
         },
         "httpProxy": {
           "$ref": "#/definitions/optionalHttpUrl"
@@ -480,7 +457,6 @@
       "required": [
         "database",
         "secretName",
-        "serviceAccountMode",
         "terminationGracePeriodSeconds",
         "image",
         "imagePullPolicy",
@@ -490,9 +466,6 @@
         "probes"
       ],
       "allOf": [
-        {
-          "$ref": "#/definitions/hardenedDigestConstraint"
-        },
         {
           "if": {
             "required": [
@@ -534,9 +507,6 @@
         },
         "secretName": {
           "$ref": "#/definitions/k8sName"
-        },
-        "serviceAccountMode": {
-          "$ref": "#/definitions/serviceAccountMode"
         },
         "terminationGracePeriodSeconds": {
           "type": "integer",
@@ -631,7 +601,6 @@
       "additionalProperties": false,
       "required": [
         "appSecretName",
-        "serviceAccountMode",
         "terminationGracePeriodSeconds",
         "image",
         "imagePullPolicy",
@@ -640,17 +609,9 @@
         "resources",
         "probes"
       ],
-      "allOf": [
-        {
-          "$ref": "#/definitions/hardenedDigestConstraint"
-        }
-      ],
       "properties": {
         "appSecretName": {
           "$ref": "#/definitions/k8sName"
-        },
-        "serviceAccountMode": {
-          "$ref": "#/definitions/serviceAccountMode"
         },
         "terminationGracePeriodSeconds": {
           "type": "integer",
@@ -773,7 +734,6 @@
       "additionalProperties": false,
       "required": [
         "expectedTopology",
-        "tls",
         "capacity",
         "otelCollector",
         "prometheus",
@@ -801,18 +761,6 @@
               "const": 1
             },
             "redisProbe": {
-              "type": "boolean"
-            }
-          }
-        },
-        "tls": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "rulesEnabled"
-          ],
-          "properties": {
-            "rulesEnabled": {
               "type": "boolean"
             }
           }
@@ -854,7 +802,6 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "serviceAccountMode",
             "image",
             "imagePullPolicy",
             "secretName",
@@ -862,15 +809,7 @@
             "resources",
             "probes"
           ],
-          "allOf": [
-            {
-              "$ref": "#/definitions/hardenedDigestConstraint"
-            }
-          ],
           "properties": {
-            "serviceAccountMode": {
-              "$ref": "#/definitions/serviceAccountMode"
-            },
             "image": {
               "$ref": "#/definitions/imageRef"
             },
@@ -917,7 +856,6 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "serviceAccountMode",
             "image",
             "imagePullPolicy",
             "retentionTime",
@@ -925,15 +863,7 @@
             "resources",
             "probes"
           ],
-          "allOf": [
-            {
-              "$ref": "#/definitions/hardenedDigestConstraint"
-            }
-          ],
           "properties": {
-            "serviceAccountMode": {
-              "$ref": "#/definitions/serviceAccountMode"
-            },
             "image": {
               "$ref": "#/definitions/imageRef"
             },
@@ -973,21 +903,12 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "serviceAccountMode",
             "image",
             "imagePullPolicy",
             "resources",
             "probes"
           ],
-          "allOf": [
-            {
-              "$ref": "#/definitions/hardenedDigestConstraint"
-            }
-          ],
           "properties": {
-            "serviceAccountMode": {
-              "$ref": "#/definitions/serviceAccountMode"
-            },
             "image": {
               "$ref": "#/definitions/imageRef"
             },
@@ -1019,22 +940,13 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "serviceAccountMode",
             "image",
             "imagePullPolicy",
             "secretName",
             "resources",
             "probes"
           ],
-          "allOf": [
-            {
-              "$ref": "#/definitions/hardenedDigestConstraint"
-            }
-          ],
           "properties": {
-            "serviceAccountMode": {
-              "$ref": "#/definitions/serviceAccountMode"
-            },
             "image": {
               "$ref": "#/definitions/imageRef"
             },
@@ -1069,7 +981,6 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "serviceAccountMode",
             "image",
             "imagePullPolicy",
             "hostAliases",
@@ -1078,15 +989,7 @@
             "resources",
             "probes"
           ],
-          "allOf": [
-            {
-              "$ref": "#/definitions/hardenedDigestConstraint"
-            }
-          ],
           "properties": {
-            "serviceAccountMode": {
-              "$ref": "#/definitions/serviceAccountMode"
-            },
             "image": {
               "$ref": "#/definitions/imageRef"
             },
@@ -1110,6 +1013,12 @@
               "properties": {
                 "enabled": {
                   "type": "boolean"
+                },
+                "host": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/definitions/hostname" }
+                  ]
                 },
                 "secretName": {
                   "$ref": "#/definitions/k8sName"

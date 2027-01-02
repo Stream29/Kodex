@@ -1,31 +1,8 @@
-# Layer 2 non-secret production environment baseline for `kodex-app` (HU39 R3).
-# Three-layer merge contract:
-#   1. kodex-app/values.yaml                                  (packaged chart defaults)
-#   2. environments/production/app/values-prod.yaml           (this file; never packaged into chart .tgz)
-#   3. <OP_ID>/inputs/release-values.yaml                     (H3 per-operation signed release/phase inputs)
-#
-# Strict Layer 3 ownership (NEVER hardcoded or fabricated here):
-# - operation.phase / operation.adminTailPending / prepareL7
-# - releases.{source,target} (sole product & business protocol V from Kodex/version.txt; sparse D or
-#   whitelisted PG33; runtime="frozen-aot" ONLY for first-hop frozen live source S, "jvm" for all targets
-#   and subsequent releases; direct turnKeys on jvm, optional presealMount on .10/.0)
-# - configInputs.{api,worker,bridge,admin,l7}
-# - preseal.{configMapEnabled,directive}
-# - l7.{generation,bridgeDeadlineEpoch,defaultSni,probeHost,edges.ecs.{cidr,publicHost}}
-# - api.smtp.secretName when enabled
-#
-# Null-default Layer 1 fields are intentionally omitted here so Helm v3 coalesceTables preserves
-# Layer 1 null values without deleting schema-required keys.
-
-namespace: kodex
-
-ingress:
-  # Steady-state HU39 rolling topology uses L7 Caddy proxy; Layer 3 sets mode: direct only for
-  # pre-L7 adoption or non-L7 steady baseline.
-  mode: l7
-  isolatedSelector:
-    key: kodex.stream29.github.io/ingress-isolated
-    value: "true"
+# Production non-secret environment baseline for `kodex-app`.
+# Usage: helm upgrade --install kodex-app ./deploy/helm/kodex-app -n kodex \
+#   -f ./deploy/helm/environments/production/app/values-prod.yaml -f CURRENT.yaml
+# Per-role pinned @sha256 images, versions, replicas, L7 stage/endpoints/deadline,
+# and optional preseal/migration native JSON payloads belong exclusively in CURRENT.yaml.
 
 runtimeConfigMap: kodex-runtime-config
 
@@ -37,19 +14,20 @@ secrets:
   admin: kodex-admin-secrets
 
 postgres:
-  host: postgres.kodex.svc.cluster.local
+  host: null
   port: 5432
   database: kodex
   appUser: kodex_app
   roUser: kodex_sql_ro
 
 redis:
-  uri: redis://redis.kodex.svc.cluster.local:6379
+  uri: null
 
 webPush:
   enabled: true
 
 api:
+  imagePullPolicy: IfNotPresent
   replicas: 2
   port: 8443
   service:
@@ -68,13 +46,27 @@ api:
     secretKey: smtp.json
   resources:
     requests:
-      cpu: "250m"
-      memory: "640Mi"
+      cpu: 250m
+      memory: 640Mi
     limits:
       cpu: "3"
-      memory: "1152Mi"
+      memory: 1152Mi
+
+bridge:
+  enabled: false
+  guardEnabled: false
+  imagePullPolicy: IfNotPresent
+  replicas: 0
+  port: 8443
+  terminationGracePeriodSeconds: 120
+  preStopSleepSeconds: 20
+  pgPoolMaxSize: 8
+  pgRoPoolMaxSize: 8
 
 worker:
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+  strategy: Recreate
   probePort: 8081
   terminationGracePeriodSeconds: 120
   preStopSleepSeconds: 2
@@ -83,58 +75,53 @@ worker:
   pgCapacityEnabled: false
   resources:
     requests:
-      cpu: "500m"
-      memory: "2Gi"
+      cpu: 500m
+      memory: 2Gi
     limits:
       cpu: "3"
-      memory: "4Gi"
+      memory: 4Gi
 
 admin:
   enabled: false
+  imagePullPolicy: IfNotPresent
+  replicas: 1
   port: 8444
   insecureHttp: true
   pgPoolMaxSize: 4
   commandAdmissionNamespaceEnvEnabled: false
   resources:
     requests:
-      cpu: "100m"
-      memory: "256Mi"
+      cpu: 100m
+      memory: 256Mi
     limits:
       cpu: "1"
-      memory: "512Mi"
+      memory: 512Mi
 
 l7:
+  imagePullPolicy: IfNotPresent
   replicas: 1
   port: 9443
+  tlsDir: /run/secrets/tls
   strategy:
     maxSurge: 1
     maxUnavailable: 0
   terminationGracePeriodSeconds: 60
-  watchEnabled: true
-  omitServiceAccountName: false
-  image:
-    repository: caddy
-    tag: 2.11.7-alpine
-    digest: sha256:04913b1da43339a40ad1ea87827d70a576ac5aa6cf674c6e24fdca675887533a
-    pullPolicy: IfNotPresent
   shutdownDelay: 10s
   gracePeriod: 30s
   upstreamRefresh: 1s
   gomemlimit: 96MiB
   tmpSizeLimit: 96Mi
-  # ECS edge only; Mac :8443 compat trust & option deleted per HU39 §3 L36.
   edges:
     ecs:
       publicPort: 443
   resources:
     requests:
-      cpu: "100m"
-      memory: "64Mi"
+      cpu: 100m
+      memory: 64Mi
     limits:
-      cpu: "500m"
-      memory: "128Mi"
+      cpu: 500m
+      memory: 128Mi
 
-# Default H1 Java 25 runtime tuning inherited by releases with runtime="jvm" when release.jvm is null.
 jvmDefaults:
   api:
     xms: 256m

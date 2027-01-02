@@ -1,7 +1,5 @@
-# Patterns ignored when packaging the kodex-infra OCI chart.
-# Note: files/ is intentionally NOT ignored because the whitelist packager
-# stages verified copies of deploy/otel/* and optional deploy/k8s/capacity/*
-# into files/ immediately before `helm package`.
+# Patterns ignored by Helm when reading or packaging kodex-infra.
+# files/ holds the sole committed observability and capacity source files.
 .DS_Store
 .git/
 .gitignore

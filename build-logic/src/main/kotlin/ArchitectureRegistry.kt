@@ -94,9 +94,12 @@ object ArchitectureRegistry {
         add(ArchitectureModule("app/admin-web", Host, web))
         add(ArchitectureModule("app/admin-backend", Host, jvm, setOf(KTOR_SERVER), setOf(JDBC, REDIS),
             setOf(":app-admin-web")))
+        add(ArchitectureModule("ops", Host, jvm))
+        add(ArchitectureModule("probe", Host, jvm, setOf(REDIS)))
+        add(ArchitectureModule("integration-test", Host, jvm, setOf(KTOR_SERVER, JDBC, REDIS)))
     }
     val byId = modules.associateBy { it.id }.also { index ->
-        require(index.size == 122 && modules.size == index.size)
-        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 8))
+        require(index.size == 125 && modules.size == index.size)
+        require(ArchitectureRole.entries.map { role -> modules.count { it.role == role } } == listOf(21, 3, 35, 3, 52, 11))
     }
 }

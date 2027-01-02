@@ -1,13 +1,34 @@
-{{- include "kodex-app.validate" . -}}
-{{- if .Values.preseal.configMapEnabled }}
+{{- if .Values.preseal.enabled }}
+{{- $data := dict -}}
+{{- $slots := list
+  (dict "slot" "sourceApi"    "dirKey" "source-api-directive.json"    "bootKey" "source-api-bootstrap.json")
+  (dict "slot" "sourceAdmin"  "dirKey" "source-admin-directive.json"  "bootKey" "source-admin-bootstrap.json")
+  (dict "slot" "targetApi"    "dirKey" "target-api-directive.json"    "bootKey" "target-api-bootstrap.json")
+  (dict "slot" "targetWorker" "dirKey" "target-worker-directive.json" "bootKey" "target-worker-bootstrap.json")
+  (dict "slot" "targetAdmin"  "dirKey" "target-admin-directive.json"  "bootKey" "target-admin-bootstrap.json")
+-}}
+{{- range $slots }}
+  {{- $entry := index $.Values.preseal.roles .slot -}}
+  {{- if not (kindIs "invalid" $entry) }}
+    {{- if not (kindIs "invalid" $entry.directive) }}
+      {{- $_ := set $data .dirKey ($entry.directive | toJson) -}}
+    {{- end }}
+    {{- if not (kindIs "invalid" $entry.bootstrap) }}
+      {{- $_ := set $data .bootKey ($entry.bootstrap | toJson) -}}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if eq (len $data) 0 }}
+{{- fail "kodex-app: preseal.enabled=true requires at least one native JSON role entry under preseal.roles" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ .Values.preseal.configMapName }}
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kodex-migration-directive
     app.kubernetes.io/part-of: kodex
 data:
-  directive.json: {{ include "kodex-app.presealDirectiveJson" . | quote }}
+{{- toYaml $data | nindent 2 }}
 {{- end }}

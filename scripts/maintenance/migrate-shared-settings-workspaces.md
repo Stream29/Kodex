@@ -1,8 +1,10 @@
 # 共享设置工作区离线手动映射与校验指南（保持 PG schema v32）
 
+> **历史归档说明（TO42）**：原离线 Python 工具 `scripts/maintenance/migrate-shared-settings-workspaces.py` 已随 TO42 从当前工作树退役。本指南仅作历史记录留存；如需审计或复核历史映射步骤，请从退役前的原 Git 历史提交提取该脚本，不再从当前 HEAD 直接执行。
+
 适用范围：将 `tenant_shared_settings`、`user_shared_settings` 中的旧目录字符串列表与 `defaultEnvironment` 离线手动映射为结构化 `AgentCwd(environmentId, path)` 与 `defaultWorkspace: SettingChoice<AgentCwd>`。
 
-本流程保持 PostgreSQL `schema_version = 32`，不另占版本号，不改物理表 DDL、列名、索引、约束、RLS 或授权，也不修改历史导入脚本（`v21-to-v22.sql`、`v29-to-v30.sql`、`v30-to-v31.py`、`v31-to-v32.sql`）。工具为 [migrate-shared-settings-workspaces.py](migrate-shared-settings-workspaces.py)（Python 3.9+ 标准库 + `psql`，无第三方依赖、不联网、不连 Redis）。
+本流程保持 PostgreSQL `schema_version = 32`，不另占版本号，不改物理表 DDL、列名、索引、约束、RLS 或授权，也不修改历史导入脚本（`v21-to-v22.sql`、`v29-to-v30.sql`、已退役历史脚本 `v30-to-v31.py`、`v31-to-v32.sql`）。原工具 `migrate-shared-settings-workspaces.py`（已随 TO42 退役，查阅历史 Git 版本）采用 Python 3.9+ 标准库 + `psql`，无第三方依赖、不联网、不连 Redis。
 
 > 本指南只定义流程与合成数据演练方法。真实数据清单导出、映射确认、隔离副本演练和生产停写切换均须另获授权；禁止把真实路径清单或映射文件提交入仓、写入看板卡或粘贴到日志。
 
@@ -90,21 +92,22 @@
 依次执行（临时目录完成后立即删除）：
 
 ```sh
+# 历史示例（须先从退役前 Git 提交提取 migrate-shared-settings-workspaces.py 到 $HISTORICAL_DIR）：
 # 1. 导出可编辑映射模板（0600，默认拒绝覆盖）
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py export \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" export \
   --input-snapshot "$TMP_DIR/synthetic-source.json" \
   --output "$TMP_DIR/mapping.json" \
   --report-json "$TMP_DIR/export-report.json"
 
 # 2. 人工填写 mapping.json 中所有 target: null 后离线校验并输出合成目标快照
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py check \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" check \
   --input-snapshot "$TMP_DIR/synthetic-source.json" \
   --mapping "$TMP_DIR/mapping.json" \
   --output-snapshot "$TMP_DIR/synthetic-target.json" \
   --report-json "$TMP_DIR/check-report.json"
 
 # 3. 独立核验目标快照零旧键残余与 1 MiB 预算
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py verify \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" verify \
   --input-snapshot "$TMP_DIR/synthetic-target.json" \
   --report-json "$TMP_DIR/verify-report.json"
 ```
@@ -126,29 +129,30 @@ python3 scripts/maintenance/migrate-shared-settings-workspaces.py verify \
 备份角色与迁移角色分离：导出/只读校验使用拥有完整读取权限的维护角色，`apply --apply` 必须使用 `tenant_shared_settings` 与 `user_shared_settings` 的表属主角色（保持 `row_security = on`）。
 
 ```sh
+# 历史示例（须先从退役前 Git 提交提取脚本到 $HISTORICAL_DIR）：
 # 导出映射清单（严格 0600 离线保管，不入仓）
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py export \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" export \
   --target-database "$DB" --target-schema "$SCHEMA" \
   --pg-host "$PGHOST" --pg-port "$PGPORT" --pg-user "$OWNER_USER" \
   --output "$OFFLINE_DIR/mapping.json" \
   --report-json "$OFFLINE_DIR/export-report.json"
 
 # 人工逐项确认并填写 mapping.json 后，在隔离副本执行 dry-run（默认始终 ROLLBACK）
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py apply \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" apply \
   --target-database "$DRILL_DB" --target-schema "$SCHEMA" \
   --pg-host "$DRILL_HOST" --pg-port "$DRILL_PORT" --pg-user "$OWNER_USER" \
   --mapping "$OFFLINE_DIR/mapping.json" \
   --report-json "$OFFLINE_DIR/drill-dry-run.json"
 
 # 在隔离副本单事务提交并复验
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py apply \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" apply \
   --target-database "$DRILL_DB" --target-schema "$SCHEMA" \
   --pg-host "$DRILL_HOST" --pg-port "$DRILL_PORT" --pg-user "$OWNER_USER" \
   --mapping "$OFFLINE_DIR/mapping.json" \
   --apply \
   --report-json "$OFFLINE_DIR/drill-apply.json"
 
-python3 scripts/maintenance/migrate-shared-settings-workspaces.py verify \
+python3 "$HISTORICAL_DIR/migrate-shared-settings-workspaces.py" verify \
   --target-database "$DRILL_DB" --target-schema "$SCHEMA" \
   --pg-host "$DRILL_HOST" --pg-port "$DRILL_PORT" --pg-user "$OWNER_USER" \
   --report-json "$OFFLINE_DIR/drill-verify.json"

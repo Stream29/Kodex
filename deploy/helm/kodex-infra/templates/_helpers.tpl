@@ -1,25 +1,20 @@
 {{/*
 Internal template helpers for kodex-infra.
-Contract rules (H2.1-H2.4):
 - No `lookup` calls and no `tpl` evaluation on external/rule files.
-- Whitelisted source files under files/ are staged by the packager from:
-  Base (always required):
-    deploy/otel/otel-collector-config.yaml                    -> files/otel/otel-collector-config.yaml
-    deploy/otel/prometheus.yml                                -> files/otel/prometheus.yml
-    deploy/otel/alerts/kodex-alerts.yml                       -> files/otel/alerts/kodex-alerts.yml
-    deploy/otel/tempo.yaml                                    -> files/otel/tempo.yaml
-    deploy/otel/scripts/probe-kodex.py                        -> files/otel/scripts/probe-kodex.py
-    deploy/otel/grafana/provisioning/alerting/kodex.yaml      -> files/otel/grafana/provisioning/alerting/kodex.yaml
-    deploy/otel/grafana/provisioning/dashboards/kodex.yaml    -> files/otel/grafana/provisioning/dashboards/kodex.yaml
-    deploy/otel/grafana/provisioning/datasources/prometheus.yaml -> files/otel/grafana/provisioning/datasources/prometheus.yaml
-    deploy/otel/grafana/provisioning/datasources/tempo.yaml   -> files/otel/grafana/provisioning/datasources/tempo.yaml
-    deploy/otel/grafana/dashboards/kodex-phase1.json          -> files/otel/grafana/dashboards/kodex-phase1.json
-  Optional TLS (required only when observability.tls.rulesEnabled=true):
-    deploy/otel/k3s-only/kodex-expected-tls.yml               -> files/otel/k3s-only/kodex-expected-tls.yml
-    deploy/otel/k3s-only/kodex-tls.yaml                       -> files/otel/k3s-only/kodex-tls.yaml
-  Optional Capacity (required only when observability.capacity.rulesEnabled=true):
-    deploy/k8s/capacity/kodex-expected-capacity.yml           -> files/k8s/capacity/kodex-expected-capacity.yml
-    deploy/k8s/capacity/grafana.yaml                          -> files/k8s/capacity/grafana.yaml
+- Sole committed source files under files/:
+  Base (9 files, always required):
+    files/otel/otel-collector-config.yaml
+    files/otel/prometheus.yml
+    files/otel/alerts/kodex-alerts.yml
+    files/otel/tempo.yaml
+    files/otel/grafana/provisioning/alerting/kodex.yaml
+    files/otel/grafana/provisioning/dashboards/kodex.yaml
+    files/otel/grafana/provisioning/datasources/prometheus.yaml
+    files/otel/grafana/provisioning/datasources/tempo.yaml
+    files/otel/grafana/dashboards/kodex-phase1.json
+  Optional Capacity (2 files, required when observability.capacity.rulesEnabled=true):
+    files/k8s/capacity/kodex-expected-capacity.yml
+    files/k8s/capacity/grafana.yaml
 */}}
 
 {{- define "kodex-infra.validateNamespace" -}}
@@ -28,28 +23,17 @@ Contract rules (H2.1-H2.4):
 {{- end -}}
 {{- end -}}
 
-{{- define "kodex-infra.validateWorkloadIdentity" -}}
+{{- define "kodex-infra.validateImage" -}}
 {{- $name := .name -}}
-{{- $mode := .mode -}}
-{{- $image := .image -}}
-{{- if and (ne $mode "legacy") (ne $mode "hardened") -}}
-{{- fail (printf "kodex-infra: %s.serviceAccountMode must be \"legacy\" or \"hardened\", got %q" $name $mode) -}}
-{{- end -}}
-{{- if regexMatch ":latest(@|$)" $image -}}
-{{- fail (printf "kodex-infra: %s.image must not use floating :latest tag (%q)" $name $image) -}}
-{{- end -}}
-{{- if and (eq $mode "hardened") (not (regexMatch "@sha256:[0-9a-f]{64}$" $image)) -}}
-{{- fail (printf "kodex-infra: %s.serviceAccountMode=hardened requires a pinned @sha256:<64-hex> digest image, got %q" $name $image) -}}
+{{- $image := default "" .image -}}
+{{- if or (eq $image "") (regexMatch ":latest(@|$)" $image) (not (regexMatch "@sha256:[0-9a-f]{64}$" $image)) -}}
+{{- fail (printf "kodex-infra: %s.image must be a non-latest pinned @sha256:<64-hex> digest, got %q" $name $image) -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "kodex-infra.workloadServiceAccount" -}}
-{{- if eq .mode "hardened" -}}
 serviceAccountName: default
 automountServiceAccountToken: false
-{{- else if .legacyAutomountFalse -}}
-automountServiceAccountToken: false
-{{- end -}}
 {{- end -}}
 
 {{- define "kodex-infra.resources" -}}
@@ -82,7 +66,7 @@ limits:
 
 {{- define "kodex-infra.validatePostgres" -}}
 {{- include "kodex-infra.validateNamespace" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "postgres" "mode" .Values.postgres.serviceAccountMode "image" .Values.postgres.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "postgres" "image" .Values.postgres.image) -}}
 {{- $db := .Values.postgres.database -}}
 {{- if not $db -}}
 {{- fail "kodex-infra: postgres.database must be non-empty" -}}
@@ -108,7 +92,7 @@ pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h 127.0.0.1 -p 5432
 
 {{- define "kodex-infra.validateRedis" -}}
 {{- include "kodex-infra.validateNamespace" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "redis" "mode" .Values.redis.serviceAccountMode "image" .Values.redis.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "redis" "image" .Values.redis.image) -}}
 {{- if not (kindIs "invalid" .Values.redis.config.aofUseRdbPreamble) -}}
   {{- if and (ne .Values.redis.config.aofUseRdbPreamble "yes") (ne .Values.redis.config.aofUseRdbPreamble "no") -}}
   {{- fail (printf "kodex-infra: redis.config.aofUseRdbPreamble must be null, \"yes\", or \"no\", got %q" .Values.redis.config.aofUseRdbPreamble) -}}
@@ -141,12 +125,12 @@ pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h 127.0.0.1 -p 5432
 {{- end -}}
 {{- end -}}
 
-{{- define "kodex-infra.requireWhitelistedFile" -}}
+{{- define "kodex-infra.requireFile" -}}
 {{- $root := index . 0 -}}
 {{- $relPath := index . 1 -}}
 {{- $content := $root.Files.Get $relPath -}}
 {{- if eq (len $content) 0 -}}
-{{- fail (printf "kodex-infra: required whitelisted file %q is missing or empty; stage verified deploy/otel and optional deploy/k8s/capacity files into files/ before rendering or packaging" $relPath) -}}
+{{- fail (printf "kodex-infra: required file %q is missing or empty under files/" $relPath) -}}
 {{- end -}}
 {{- $content -}}
 {{- end -}}

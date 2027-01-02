@@ -1,24 +1,17 @@
-{{- include "kodex-app.validate" . -}}
-{{- if include "kodex-app.l7Enabled" . }}
-{{- if and (eq .Values.operation.phase "adopt") (not (kindIs "invalid" .Values.l7.adoptFrozenCaddyfile)) }}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: kodex-l7
-  namespace: {{ .Values.namespace }}
-data:
-  Caddyfile: {{ .Values.l7.adoptFrozenCaddyfile.content | toJson }}
-{{- else }}
-{{- $stage := include "kodex-app.l7Stage" . -}}
+{{- $stage := .Values.l7.stage -}}
 {{- $gen := .Values.l7.generation -}}
-{{- $srcVer := include "kodex-app.l7SourceVersionHeader" . -}}
-{{- $tgtVer := include "kodex-app.l7TargetVersionHeader" . -}}
-{{- $deadline := include "kodex-app.l7BridgeDeadlineHeader" . -}}
+{{- $srcVer := default "none" .Values.l7.sourceVersion -}}
+{{- $tgtVer := .Values.l7.targetVersion -}}
+{{- $deadline := "0" -}}
+{{- if eq $stage "dual-route" -}}
+{{- $deadline = printf "%d" (int64 .Values.l7.bridgeDeadlineEpoch) -}}
+{{- end -}}
+{{- $tlsDir := trimSuffix "/" .Values.l7.tlsDir -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: kodex-l7
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
 data:
   Caddyfile: |
     {
@@ -41,7 +34,7 @@ data:
 {{- if or (eq $stage "a-only") (eq $stage "dual-route") }}
 
     (api) {
-        dynamic a kodex-api-headless.{{ .Values.namespace }}.svc.cluster.local. {{ int .Values.api.port }} {
+        dynamic a kodex-api-headless.{{ .Release.Namespace }}.svc.cluster.local. {{ int .Values.api.port }} {
             versions ipv4
             refresh {{ .Values.l7.upstreamRefresh }}
         }
@@ -74,7 +67,7 @@ data:
 {{- if or (eq $stage "b-only") (eq $stage "dual-route") }}
 
     (bridge) {
-        dynamic a kodex-bridge-headless.{{ .Values.namespace }}.svc.cluster.local. {{ include "kodex-app.bridgePort" . }} {
+        dynamic a kodex-bridge-headless.{{ .Release.Namespace }}.svc.cluster.local. {{ int .Values.bridge.port }} {
             versions ipv4
             refresh {{ .Values.l7.upstreamRefresh }}
         }
@@ -106,7 +99,7 @@ data:
 {{- end }}
 
     https://:{{ int .Values.l7.port }} {
-        tls /run/secrets/tls/tls.crt /run/secrets/tls/tls.key
+        tls {{ $tlsDir }}/tls.crt {{ $tlsDir }}/tls.key
         @ecs remote_ip {{ .Values.l7.edges.ecs.cidr }}
         # The request placeholder joins repeated header values with commas.
         @invalid expression `{http.request.header.X-Forwarded-For} != {client_ip}`
@@ -228,5 +221,3 @@ data:
             respond 403
         }
     }
-{{- end }}
-{{- end }}

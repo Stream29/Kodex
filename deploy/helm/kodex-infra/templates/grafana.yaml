@@ -1,5 +1,5 @@
 {{- include "kodex-infra.validateNamespace" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.grafana" "mode" .Values.observability.grafana.serviceAccountMode "image" .Values.observability.grafana.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "observability.grafana" "image" .Values.observability.grafana.image) -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,9 +38,7 @@ spec:
         app.kubernetes.io/name: grafana
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.grafana.serviceAccountMode "legacyAutomountFalse" true)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 472

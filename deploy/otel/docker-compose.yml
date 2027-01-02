@@ -21,7 +21,7 @@ services:
       - "127.0.0.1:${KODEX_OTEL_GRPC_PORT:-4317}:4317"
       - "127.0.0.1:${KODEX_OTEL_HTTP_PORT:-4318}:4318"
     volumes:
-      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ../helm/kodex-infra/files/otel/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     secrets: [otlp_token, otlp_cert, otlp_key]
     networks: [telemetry]
 
@@ -38,8 +38,8 @@ services:
     ports:
       - "127.0.0.1:${KODEX_PROMETHEUS_PORT:-19090}:9090"
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./alerts:/etc/prometheus/alerts:ro
+      - ../helm/kodex-infra/files/otel/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../helm/kodex-infra/files/otel/alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
     networks: [telemetry]
 
@@ -52,7 +52,7 @@ services:
     ports:
       - "127.0.0.1:${KODEX_TEMPO_PORT:-13200}:3200"
     volumes:
-      - ./tempo.yaml:/etc/tempo.yaml:ro
+      - ../helm/kodex-infra/files/otel/tempo.yaml:/etc/tempo.yaml:ro
       # Must be a dedicated quota-backed filesystem; WAL and blocks share its hard limit.
       - type: bind
         source: ${KODEX_TEMPO_DATA_DIR:?Set KODEX_TEMPO_DATA_DIR to the quota-backed directory}
@@ -77,25 +77,30 @@ services:
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
     secrets: [grafana_password]
     volumes:
-      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
-      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ../helm/kodex-infra/files/otel/grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - ../helm/kodex-infra/files/otel/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
       # Select files, not directories: optional JFR provisioning must not load in Phase 1.
-      - ./grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
-      - ./grafana/provisioning/datasources/tempo.yaml:/etc/grafana/provisioning/datasources/kodex.yaml:ro
-      - ./grafana/dashboards/kodex-phase1.json:/var/lib/grafana/dashboards/kodex-phase1.json:ro
+      - ../helm/kodex-infra/files/otel/grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      - ../helm/kodex-infra/files/otel/grafana/provisioning/datasources/tempo.yaml:/etc/grafana/provisioning/datasources/kodex.yaml:ro
+      - ../helm/kodex-infra/files/otel/grafana/dashboards/kodex-phase1.json:/var/lib/grafana/dashboards/kodex-phase1.json:ro
       - grafana-data:/var/lib/grafana
     networks: [telemetry]
 
   probe:
     <<: *service
-    image: python:3.13.12-alpine3.23
-    user: "65534:65534"
-    command: [python3, -B, /opt/probe-kodex.py, --listen, "0.0.0.0", --port, "9115"]
-    mem_limit: 64m
+    # Native arm64 Eclipse Temurin 25.0.5.1 JRE Noble digest for macOS Docker Desktop.
+    image: eclipse-temurin:25-jre-noble@sha256:540f5abbce5966e43c487e9aaf8186833d8023e634ee937d9f44b089d66cf636
+    user: "10001:10001"
+    read_only: true
+    entrypoint: []
+    command: [java, -Xms16m, -Xmx64m, -Djava.io.tmpdir=/tmp, -jar, /opt/kodex/probe.jar, --listen, "0.0.0.0", --port, "9115"]
+    mem_limit: 192m
     environment:
       KODEX_PROBE_BASE_URL: ${KODEX_PROBE_BASE_URL:?Set KODEX_PROBE_BASE_URL to the isolated backend origin}
     volumes:
-      - ./scripts/probe-kodex.py:/opt/probe-kodex.py:ro
+      - ${KODEX_PROBE_JAR:-../../probe/build/libs/probe-all.jar}:/opt/kodex/probe.jar:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
     networks: [telemetry]
 
 secrets:

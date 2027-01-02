@@ -1,1 +1,0 @@
-{{- include "kodex-migrate.validate" . -}}

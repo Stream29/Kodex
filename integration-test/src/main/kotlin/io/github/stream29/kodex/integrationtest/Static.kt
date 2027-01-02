@@ -1,0 +1,43 @@
+package io.github.stream29.kodex.integrationtest
+import com.charleskorn.kaml.*
+import java.nio.file.*
+import java.time.Instant
+import kotlinx.serialization.json.*
+private val TEST_HEX = "0123456789abcdef".repeat(4)
+private fun testImg(name: String): String = "registry.rehearsal.invalid/kodex/$name@sha256:$TEST_HEX"
+private fun presealOverlay(src: Boolean, act: String): String = if (src) {
+    "admin:\n  enabled: true\n  gate: { mode: \"preseal\", directiveKey: \"source-admin-directive.json\", bootstrapKey: \"source-admin-bootstrap.json\", imageDigest: \"sha256:$TEST_HEX\" }\napi:\n  gate: { mode: \"preseal\", directiveKey: \"source-api-directive.json\", bootstrapKey: \"source-api-bootstrap.json\", imageDigest: \"sha256:$TEST_HEX\" }\npreseal:\n  enabled: true\n  roles:\n" + listOf("sourceApi" to "api", "sourceAdmin" to "admin").joinToString("") { (s, r) -> "    $s:\n      directive: { schema_version: 1, operation_id: \"op-2a\", plan_sha256: \"$TEST_HEX\", generation: 1, role: \"$r\", action: \"$act\", expected_source_version: \"0.23.10\", image_digest: \"sha256:$TEST_HEX\" }\n      bootstrap: { schema_version: 1, role: \"$r\", app_version: \"0.23.10\", generation: 1, operation_id: \"op-2a\", plan_sha256: \"$TEST_HEX\", image_digest: \"sha256:$TEST_HEX\" }\n" }
+} else {
+    listOf("api", "worker", "admin").joinToString("") { r -> "$r:\n${if (r == "admin") "  enabled: true\n" else ""}  gate: { mode: \"target\", directiveKey: \"target-$r-directive.json\", bootstrapKey: \"target-$r-bootstrap.json\", operationId: \"op-2a\", planSha256: \"$TEST_HEX\", minGeneration: 1, expectedArtifactDigest: \"sha256:$TEST_HEX\" }\n" } + "preseal:\n  enabled: true\n  roles:\n" + listOf("targetApi" to "api", "targetWorker" to "worker", "targetAdmin" to "admin").joinToString("") { (s, r) -> "schemaVersion: 1, operationId: \"op-2a\", planSha256: \"$TEST_HEX\", generation: 1, role: \"$r\", targetVersion: \"0.24.0\", turnKeyPrefix: \"v24:kodex:turn\", turnAdmissionKeyPrefix: \"kodex:turn:admission\"${if (r == "admin") "" else ", envTerminalKeyPrefix: \"kodex:env:terminal\""}, commandAdmissionNamespace: \"kodex_cmd\"".let { c -> "    $s:\n      directive: { $c, action: \"$act\", artifactDigest: \"sha256:$TEST_HEX\"${if (act == "authorize_target") ", allowedStates: [\"L0\", \"L1\", \"F\"]" else ""} }\n      bootstrap: { $c, artifactDigest: \"sha256:$TEST_HEX\" }\n" } }
+}
+public fun main(): Unit {
+    val deadline = Instant.now().plusSeconds(120)
+    val (helm, caddy, openssl) = Triple(envOpt("KODEX_HELM_BIN", "helm"), envOpt("KODEX_CADDY_BIN", "caddy"), envOpt("KODEX_OPENSSL_BIN", "openssl"))
+    val root = mk0700(mk0700(Path.of(envOpt("KODEX_WORK_ROOT", "${System.getProperty("user.home")}/.cache/kodex-it")).also(::checkNotUnderTmp)).resolve("static2a-${randHex(6)}"))
+    val (logs, tlsDir, emptyPlugins) = Triple(mk0700(root.resolve("logs")), mk0700(root.resolve("tls")), mk0700(root.resolve("helm-plugins")))
+    val env = mapOf("HOME" to "$root", "TMPDIR" to "$root", "PATH" to envOpt("PATH", "/usr/local/bin:/usr/bin:/bin"), "KUBECONFIG" to "/dev/null", "HELM_PLUGINS" to "$emptyPlugins", "HELM_CACHE_HOME" to "$root", "HELM_CONFIG_HOME" to "$root")
+    val cwd = Path.of("").toAbsolutePath().normalize()
+    fun helmExec(tag: String, vararg args: String, expectZero: Boolean = true) = runExec(listOf(helm) + args, env, cwd, logs.resolve("$tag.log"), deadline, 30, expectZero = expectZero)
+    fun lintAndTmpl(tag: String, rel: String, chart: String, vararg fs: String) = fs.flatMap { listOf("-f", it) }.toTypedArray().let { f -> helmExec("lint-$tag", "lint", chart, *f).let { helmExec("tmpl-$tag", "template", rel, chart, "-n", "kodex-rehearsal", *f).second.also { out -> check(".kodex.svc.cluster.local" !in out) { "$tag leaked kodex ns" } } } }
+    try {
+        runExec(listOf(openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "${tlsDir.resolve("tls.key")}", "-out", "${tlsDir.resolve("tls.crt")}", "-days", "1", "-subj", "/CN=kodex.rehearsal.invalid"), env, cwd, logs.resolve("openssl.log"), deadline, 20)
+        lintAndTmpl("infra", "kodex-infra", "${cwd.resolve("deploy/helm/kodex-infra")}", "${cwd.resolve("deploy/helm/environments/rehearsal/infra/values-rehearsal.yaml")}", "${Files.writeString(root.resolve("infra-2a.yaml"), "postgres:\n  image: \"${testImg("postgres")}\"\nredis:\n  image: \"${testImg("redis")}\"\nobservability:\n  otelCollector:\n    image: \"${testImg("otel-collector")}\"\n  prometheus:\n    image: \"${testImg("prometheus")}\"\n  tempo:\n    image: \"${testImg("tempo")}\"\n  grafana:\n    image: \"${testImg("grafana")}\"\n  probe:\n    image: \"${testImg("probe")}\"\n")}")
+        val (appReh, appChart) = "${cwd.resolve("deploy/helm/environments/rehearsal/app/values-rehearsal.yaml")}" to "${cwd.resolve("deploy/helm/kodex-app")}"
+        fun appYaml(stage: String): String = "${Files.writeString(root.resolve("app-$stage.yaml"), "api:\n  image: \"${testImg("cloud")}\"\n  version: \"0.23.10\"\n  replicas: ${if (stage == "maintenance") 0 else 2}\nworker:\n  image: \"${testImg("cloud")}\"\n  version: \"0.23.10\"\n  replicas: ${if (stage == "maintenance") 0 else 1}\nadmin:\n  enabled: false\n  image: \"${testImg("admin")}\"\n  version: \"0.23.10\"\nbridge:\n  enabled: ${stage == "b-only" || stage == "dual-route"}\n  image: \"${testImg("cloud-src")}\"\n  version: \"0.23.9\"\n  replicas: ${if (stage == "b-only" || stage == "dual-route") 1 else 0}\nl7:\n  image: \"${testImg("caddy")}\"\n  tlsDir: \"$tlsDir\"\n  stage: \"$stage\"\n  sourceVersion: \"0.23.9\"\n  targetVersion: \"0.23.10\"\n  generation: \"2a-$stage\"\n  bridgeDeadlineEpoch: ${if (stage == "dual-route") Instant.now().epochSecond + 600 else "null"}\n  defaultSni: \"kodex.rehearsal.invalid\"\n  probeHost: \"kodex.rehearsal.invalid\"\n  edges:\n    ecs:\n      cidr: \"198.51.100.10/32\"\n      publicHost: \"kodex.rehearsal.invalid\"\n      publicPort: 443\n")}"
+        val baseApp = appYaml("a-only")
+        lintAndTmpl("app", "kodex-app", appChart, appReh, baseApp)
+        for (stage in listOf("b-only", "dual-route", "a-only", "maintenance")) {
+            val caddyfile = Yaml.default.parseToYamlNode(helmExec("l7-$stage", "template", "kodex-app", appChart, "-n", "kodex-rehearsal", "-f", appReh, "-f", appYaml(stage), "-s", "templates/kodex-l7-configmap.yaml").second).yamlMap.get<YamlMap>("data")?.getScalar("Caddyfile")?.content ?: error("Missing data.Caddyfile for $stage")
+            check(caddyfile.isNotBlank() && "{{" !in caddyfile && "}}" !in caddyfile && "X-Kodex-L7-Stage \"$stage\"" in caddyfile && "$tlsDir/tls.crt" in caddyfile && "stream0.top" !in caddyfile && "xiaoxin-ubuntu" !in caddyfile) { "Invalid Caddyfile for $stage" }
+            runExec(listOf(caddy, "validate", "--adapter", "caddyfile", "--config", "${Files.writeString(root.resolve("Caddyfile-$stage"), caddyfile)}"), env, cwd, logs.resolve("caddy-$stage.log"), deadline, 15)
+        }
+        for ((src, act) in listOf(true to "idle", true to "preseal", true to "revoke", false to "authorize_target", false to "revoke")) {
+            val ov = "${Files.writeString(root.resolve("gate-$src-$act.yaml"), presealOverlay(src, act))}"
+            lintAndTmpl("g-$src-$act", "kodex-app", appChart, appReh, baseApp, ov)
+            val cmOut = helmExec("cm-g-$src-$act", "template", "kodex-app", appChart, "-n", "kodex-rehearsal", "-f", appReh, "-f", baseApp, "-f", ov, "-s", "templates/kodex-preseal-configmap.yaml").second
+            val data = Yaml.default.parseToYamlNode(cmOut).yamlMap.get<YamlMap>("data") ?: error("Missing preseal data")
+            check("revoke_target" !in cmOut && (if (src) listOf("source-api", "source-admin") else listOf("target-api", "target-worker", "target-admin")).all { k -> Json.parseToJsonElement(data.getScalar("$k-directive.json")!!.content).jsonObject.let { d -> (if (src) d["schema_version"] else d["schemaVersion"])?.jsonPrimitive?.intOrNull == 1 && (if (src) d["schemaVersion"] else d["schema_version"]) == null && (if (src) d["expected_source_version"] else d["targetVersion"])?.jsonPrimitive?.contentOrNull != null && d["action"]?.jsonPrimitive?.contentOrNull == act } && Json.parseToJsonElement(data.getScalar("$k-bootstrap.json")!!.content).jsonObject.let { b -> (if (src) b["image_digest"] else b["artifactDigest"])?.jsonPrimitive?.contentOrNull == "sha256:$TEST_HEX" } }) { "Invalid preseal ConfigMap $src/$act" }
+        }
+        check(helmExec("lint-bad", "lint", appChart, "-f", appReh, "-f", baseApp, "-f", "${Files.writeString(root.resolve("gate-bad.yaml"), presealOverlay(false, "revoke_target"))}", expectZero = false).first != 0) { "Schema must reject revoke_target" }
+    } finally { rmTree(root) }
+}

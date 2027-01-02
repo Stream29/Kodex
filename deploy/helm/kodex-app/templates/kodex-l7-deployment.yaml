@@ -1,11 +1,12 @@
-{{- if include "kodex-app.l7Enabled" . }}
+{{- $img := include "kodex-app.requirePinnedImage" (dict "name" "l7" "image" .Values.l7.image) -}}
+{{- $tlsDir := trimSuffix "/" .Values.l7.tlsDir -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: kodex-l7
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
 spec:
-  replicas: {{ include "kodex-app.l7Replicas" . }}
+  replicas: {{ int .Values.l7.replicas }}
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -19,14 +20,8 @@ spec:
       labels:
         app.kubernetes.io/name: kodex-l7
         app.kubernetes.io/part-of: kodex
-{{- if not (kindIs "invalid" .Values.configInputs.l7) }}
-      annotations:
-        kodex.stream29.github.io/config-inputs-sha256: {{ .Values.configInputs.l7 | quote }}
-{{- end }}
     spec:
-{{- if not .Values.l7.omitServiceAccountName }}
       serviceAccountName: default
-{{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: {{ int .Values.l7.terminationGracePeriodSeconds }}
@@ -39,21 +34,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: caddy
-          image: {{ include "kodex-app.l7ImageRef" . | quote }}
-          imagePullPolicy: {{ .Values.l7.image.pullPolicy }}
+          image: {{ $img | quote }}
+          imagePullPolicy: {{ .Values.l7.imagePullPolicy }}
           # Copy without xattrs so exec works with an empty capability bounding set on port 9443.
           # --watch reloads single-file directory projections from ConfigMap/kodex-l7 without rolling the Pod.
           command: ["/bin/sh", "-ec"]
           args:
-{{- if .Values.l7.watchEnabled }}
             - |
               cp /usr/bin/caddy /tmp/caddy
               exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --watch
-{{- else }}
-            - |
-              cp /usr/bin/caddy /tmp/caddy
-              exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
-{{- end }}
           env:
             - name: XDG_CONFIG_HOME
               value: /tmp/config
@@ -97,7 +86,7 @@ spec:
               mountPath: /etc/caddy
               readOnly: true
             - name: tailnet-tls
-              mountPath: /run/secrets/tls
+              mountPath: {{ $tlsDir }}
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -105,11 +94,9 @@ spec:
         - name: config
           configMap:
             name: kodex-l7
-{{- if .Values.l7.watchEnabled }}
             items:
               - key: Caddyfile
                 path: Caddyfile
-{{- end }}
         - name: tailnet-tls
           secret:
             secretName: {{ .Values.secrets.tailnetTls }}
@@ -117,4 +104,3 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.l7.tmpSizeLimit }}
-{{- end }}

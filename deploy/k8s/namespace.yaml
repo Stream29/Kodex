@@ -8,7 +8,7 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ---
 # Shared non-secret runtime defaults consumed by kodex-api, kodex-worker,
-# kodex-migrate, redis, and the independent OTel probe.
+# redis and the independent OTel probe.
 # Render against the actual node, IPAM and Service; do not load the new
 # proxy trust until API ingress isolation is enforced (see README).
 apiVersion: v1

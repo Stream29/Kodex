@@ -37,9 +37,7 @@ spec:
         app.kubernetes.io/name: postgres
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.postgres.serviceAccountMode "legacyAutomountFalse" false)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ int .Values.postgres.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
@@ -118,6 +116,7 @@ spec:
             failureThreshold: {{ int .Values.postgres.probes.liveness.failureThreshold }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
@@ -126,6 +125,10 @@ spec:
               mountPath: /var/lib/postgresql/data
             - name: dshm
               mountPath: /dev/shm
+            - name: postgres-run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: postgres-data
           persistentVolumeClaim:
@@ -134,3 +137,9 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ .Values.postgres.dshmSizeLimit }}
+        - name: postgres-run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

@@ -1,20 +1,6 @@
-# Layer 2 non-secret isolated rehearsal environment baseline for `kodex-infra` (H5).
-# Three-layer merge contract (H2.2):
-#   1. kodex-infra/values.yaml                                (packaged chart defaults)
-#   2. environments/rehearsal/infra/values-rehearsal.yaml     (this file; never packaged into chart .tgz)
-#   3. <OP_ID>/inputs/release-values.yaml                     (H3/H5 per-operation leased rehearsal inputs)
-#
-# Strict isolation guarantees (H5):
-# - Never reuses production nodeHostname (xiaoxin-ubuntu), host paths (/var/lib/kodex-k3s/*),
-#   public domains (kodex.stream0.top / assets.kodex.stream0.top), production deploymentEnvironment,
-#   production turnKeyPrefix, or production credentials / trust roots.
-# - RFC 2606 `.invalid` URLs and the placeholder `rehearsal-k3s-node` hostname are non-routable markers
-#   that H5 Layer 3 release-values.yaml MUST override with the actual leased amd64 Linux host and isolated origin.
-# - Null-default Layer 1 fields (runtimeConfig.commandAdmissionNamespace, postgres.probeDatabase,
-#   observability.probe.privateCa.{configMapName,key}) are intentionally omitted here so Helm v3
-#   coalesceTables preserves Layer 1 null values without deleting schema-required keys.
-# - V2/V5a start with serviceAccountMode: "legacy" and probeDatabase: null (inherited) to exercise
-#   zero-diff adoption; V5b independently transitions postgres.probeDatabase to "postgres" in Layer 3.
+# Isolated rehearsal / static 2A non-secret environment baseline for `kodex-infra`.
+# All seven workload images MUST be pinned @sha256:<64-hex> digests supplied by the
+# rehearsal / 2A overlay (using independent .invalid repositories for static 2A).
 
 storage:
   # Isolated placeholder hostname; H5 Layer 3 release-values.yaml overrides with the leased amd64 node hostname.
@@ -45,12 +31,12 @@ runtimeConfig:
   trustedProxies: "127.0.0.1/32"
   deploymentEnvironment: "rehearsal"
   otelEnabled: true
-  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  otelExporterOtlpEndpoint: null
   otelRootSampleRatio: "1.0"
   jfrProfilingEnabled: false
   # In-cluster Service DNS baseline; Layer 3 overrides together with probe.hostAliases + probe.privateCa
   # when testing rehearsal TLS SAN and isolated CA trust.
-  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  probeBaseUrl: null
   httpProxy: ""
   httpsProxy: ""
   noProxy: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
@@ -60,12 +46,8 @@ runtimeConfig:
 
 postgres:
   database: "kodex"
-  # probeDatabase inherits null from Layer 1 (keeps `-d "$POSTGRES_DB"` on all 3 probes for V2 adoption).
-  # V5b sets probeDatabase: "postgres" in an independent Layer 3 `infra-upgrade` operation.
   secretName: "kodex-postgres-secret"
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 60
-  image: "postgres:17-bookworm"
   imagePullPolicy: "IfNotPresent"
   config:
     sharedBuffers: "384MB"
@@ -100,9 +82,7 @@ postgres:
 
 redis:
   appSecretName: "kodex-app-secrets"
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 30
-  image: "redis:8-alpine"
   imagePullPolicy: "IfNotPresent"
   config:
     maxmemory: "256mb"
@@ -141,15 +121,11 @@ observability:
     apiReplicas: 2
     workerReplicas: 1
     redisProbe: false
-  tls:
-    rulesEnabled: false
   capacity:
     # Kept disabled because bundled capacity rules target production deployment_environment_name.
     rulesEnabled: false
     probeSamplerEnabled: false
   otelCollector:
-    serviceAccountMode: "legacy"
-    image: "otel/opentelemetry-collector-contrib:0.132.0"
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-secrets"
     tailSampling:
@@ -170,8 +146,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 3
   prometheus:
-    serviceAccountMode: "legacy"
-    image: "prom/prometheus:v3.5.3"
     imagePullPolicy: "IfNotPresent"
     retentionTime: "30d"
     retentionSize: "2GB"
@@ -191,8 +165,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   tempo:
-    serviceAccountMode: "legacy"
-    image: "grafana/tempo:2.9.2"
     imagePullPolicy: "IfNotPresent"
     resources:
       requests:
@@ -210,8 +182,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   grafana:
-    serviceAccountMode: "legacy"
-    image: "grafana/grafana:12.3.6"
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-grafana-secret"
     resources:
@@ -230,24 +200,20 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   probe:
-    serviceAccountMode: "legacy"
-    image: "python:3.13.12-alpine3.23"
     imagePullPolicy: "IfNotPresent"
-    # Layer 3 injects the isolated rehearsal kodex-api ClusterIP + TLS SAN hostAlias if needed.
     hostAliases: []
     redis:
       enabled: false
       secretName: "kodex-redis-probe"
     privateCa:
-      # Enable in H5 Layer 3 release-values.yaml together with the isolated CA ConfigMap name and key.
       enabled: false
     resources:
       requests:
         cpu: "50m"
-        memory: "32Mi"
+        memory: "96Mi"
       limits:
         cpu: "500m"
-        memory: "64Mi"
+        memory: "192Mi"
     probes:
       readiness:
         periodSeconds: 10

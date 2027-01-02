@@ -12,10 +12,10 @@ data:
   KODEX_TRUSTED_PROXIES: {{ .Values.runtimeConfig.trustedProxies | quote }}
   KODEX_DEPLOYMENT_ENVIRONMENT: {{ .Values.runtimeConfig.deploymentEnvironment | quote }}
   KODEX_OTEL_ENABLED: {{ printf "%t" .Values.runtimeConfig.otelEnabled | quote }}
-  KODEX_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.runtimeConfig.otelExporterOtlpEndpoint | quote }}
+  KODEX_OTEL_EXPORTER_OTLP_ENDPOINT: {{ default (printf "https://collector.%s.svc.cluster.local:4318" .Release.Namespace) .Values.runtimeConfig.otelExporterOtlpEndpoint | quote }}
   KODEX_OTEL_ROOT_SAMPLE_RATIO: {{ .Values.runtimeConfig.otelRootSampleRatio | quote }}
   KODEX_JFR_PROFILING_ENABLED: {{ printf "%t" .Values.runtimeConfig.jfrProfilingEnabled | quote }}
-  KODEX_PROBE_BASE_URL: {{ .Values.runtimeConfig.probeBaseUrl | quote }}
+  KODEX_PROBE_BASE_URL: {{ default (printf "https://kodex-api.%s.svc.cluster.local:8443" .Release.Namespace) .Values.runtimeConfig.probeBaseUrl | quote }}
   HTTP_PROXY: {{ .Values.runtimeConfig.httpProxy | quote }}
   HTTPS_PROXY: {{ .Values.runtimeConfig.httpsProxy | quote }}
   NO_PROXY: {{ .Values.runtimeConfig.noProxy | quote }}

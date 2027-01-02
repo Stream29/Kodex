@@ -1,32 +1,38 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "kodex-app Helm Chart Values (HU39 R3 Single-Table Phase Model)",
+  "title": "kodex-app values schema",
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "namespace",
-    "operation",
-    "releases",
-    "ingress",
-    "configInputs",
-    "bridge",
-    "preseal",
     "runtimeConfigMap",
     "secrets",
     "postgres",
     "redis",
     "webPush",
     "api",
+    "bridge",
     "worker",
     "admin",
     "l7",
+    "preseal",
     "jvmDefaults"
   ],
   "definitions": {
     "k8sName": {
       "type": "string",
-      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-      "maxLength": 63
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "hostname": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+    },
+    "threePartVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,9})\\.(0|[1-9][0-9]{0,9})\\.(0|[1-9][0-9]{0,9})$"
     },
     "sha256Hex": {
       "type": "string",
@@ -36,104 +42,53 @@
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
     },
-    "threePartVersion": {
+    "imageRef": {
       "type": "string",
-      "pattern": "^(0|[1-9][0-9]{0,9})\\.(0|[1-9][0-9]{0,9})\\.(0|[1-9][0-9]{0,9})$"
-    },
-    "legacyPostgresSchema33": {
-      "type": "integer",
-      "const": 33
-    },
-    "sparsePostgresSchema": {
-      "oneOf": [
-        { "$ref": "#/definitions/threePartVersion" },
-        { "$ref": "#/definitions/legacyPostgresSchema33" }
+      "minLength": 3,
+      "maxLength": 512,
+      "allOf": [
+        {
+          "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[0-9a-f]{64}$"
+        },
+        {
+          "not": {
+            "pattern": ":latest(@|$)"
+          }
+        }
       ]
     },
-    "redisKeyPrefix": {
+    "imagePullPolicy": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "pattern": "^[A-Za-z0-9._:-]+$"
-    },
-    "operationId": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{1,33}[a-z0-9]$"
+      "enum": ["IfNotPresent", "Always", "Never"]
     },
     "quantity": {
       "type": "string",
-      "pattern": "^[0-9]+(\\.[0-9]+)?(m|Ki|Mi|Gi|Ti|k|M|G|T)?$"
+      "allOf": [
+        { "pattern": "^[0-9]+(\\.[0-9]+)?(m|Ki|Mi|Gi|Ti|k|M|G|T)?$" },
+        { "not": { "pattern": "^0(\\.0+)?(m|Ki|Mi|Gi|Ti|k|M|G|T)?$" } }
+      ]
     },
-    "jvmHeap": {
-      "type": "string",
-      "pattern": "^[1-9][0-9]*[mMgG]$"
+    "resourcePair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": { "$ref": "#/definitions/quantity" },
+        "memory": { "$ref": "#/definitions/quantity" }
+      }
     },
-    "resourceSpec": {
+    "resources": {
       "type": "object",
       "additionalProperties": false,
       "required": ["requests", "limits"],
       "properties": {
-        "requests": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["cpu", "memory"],
-          "properties": {
-            "cpu": { "$ref": "#/definitions/quantity" },
-            "memory": { "$ref": "#/definitions/quantity" }
-          }
-        },
-        "limits": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["cpu", "memory"],
-          "properties": {
-            "cpu": { "$ref": "#/definitions/quantity" },
-            "memory": { "$ref": "#/definitions/quantity" }
-          }
-        }
+        "requests": { "$ref": "#/definitions/resourcePair" },
+        "limits": { "$ref": "#/definitions/resourcePair" }
       }
     },
-    "rollingStrategy": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["maxSurge", "maxUnavailable"],
-      "properties": {
-        "maxSurge": { "type": "integer", "minimum": 0, "maximum": 2 },
-        "maxUnavailable": { "type": "integer", "minimum": 0, "maximum": 2 }
-      }
-    },
-    "appImage": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["repository", "pullPolicy"],
-      "properties": {
-        "repository": {
-          "type": "string",
-          "pattern": "^([a-z0-9.-]+(:[0-9]+)?/)?[a-z0-9][a-z0-9._/-]*[a-z0-9]$"
-        },
-        "tag": {
-          "oneOf": [
-            { "type": "null" },
-            {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
-              "not": {
-                "pattern": "^[lL][aA][tT][eE][sS][tT]$"
-              }
-            }
-          ]
-        },
-        "digest": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/sha256Digest" }
-          ]
-        },
-        "pullPolicy": {
-          "type": "string",
-          "enum": ["IfNotPresent", "Always", "Never"]
-        }
-      }
+    "jvmHeap": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*[mMgG]$"
     },
     "jvmCloudRole": {
       "type": "object",
@@ -144,6 +99,7 @@
         "xmx": { "$ref": "#/definitions/jvmHeap" },
         "gcFlags": {
           "type": "array",
+          "maxItems": 16,
           "items": { "type": "string", "pattern": "^-XX:[+-][A-Za-z0-9]+(=[A-Za-z0-9._-]+)?$" }
         },
         "trustStore": {
@@ -152,626 +108,255 @@
           "required": ["path", "password"],
           "properties": {
             "path": { "type": "string", "pattern": "^/run/secrets/otel-trust/[A-Za-z0-9._-]+$" },
-            "password": { "type": "string", "minLength": 1 }
+            "password": { "type": "string", "minLength": 1, "maxLength": 64 }
           }
         },
         "proxy": {
           "type": "object",
           "additionalProperties": false,
           "required": ["enabled"],
-          "properties": {
-            "enabled": { "type": "boolean" },
-            "host": { "type": ["string", "null"], "minLength": 1 },
-            "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-            "nonProxyHosts": { "type": ["string", "null"], "minLength": 1 }
-          },
-          "if": {
-            "properties": { "enabled": { "const": true } }
-          },
+          "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
           "then": {
             "required": ["host", "port", "nonProxyHosts"],
             "properties": {
-              "host": { "type": "string", "minLength": 1 },
+              "host": { "$ref": "#/definitions/hostname" },
               "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-              "nonProxyHosts": { "type": "string", "minLength": 1 }
+              "nonProxyHosts": { "type": "string", "minLength": 1, "maxLength": 1024 }
             }
+          },
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "host": { "type": ["string", "null"] },
+            "port": { "type": ["integer", "null"] },
+            "nonProxyHosts": { "type": ["string", "null"] }
           }
         },
         "extraJvmArgs": {
           "type": "array",
+          "maxItems": 16,
           "items": { "type": "string", "pattern": "^-[^\\s]+$" }
         }
       }
     },
-    "jvmProfile": {
+    "jvmAdminRole": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["api", "worker", "admin"],
+      "required": ["xms", "xmx", "extraJvmArgs"],
       "properties": {
-        "api": { "$ref": "#/definitions/jvmCloudRole" },
-        "worker": { "$ref": "#/definitions/jvmCloudRole" },
-        "admin": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["xms", "xmx", "extraJvmArgs"],
-          "properties": {
-            "xms": { "$ref": "#/definitions/jvmHeap" },
-            "xmx": { "$ref": "#/definitions/jvmHeap" },
-            "extraJvmArgs": {
-              "type": "array",
-              "items": { "type": "string", "pattern": "^-[^\\s]+$" }
-            }
-          }
+        "xms": { "$ref": "#/definitions/jvmHeap" },
+        "xmx": { "$ref": "#/definitions/jvmHeap" },
+        "extraJvmArgs": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^-[^\\s]+$" }
         }
-      }
-    },
-    "frozenAotCloudRole": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["aotMode", "aotLog", "extraJavaOpts", "omitServiceAccount"],
-      "properties": {
-        "aotMode": { "type": "string", "enum": ["on", "off"] },
-        "aotLog": { "type": "string", "enum": ["true", "false"] },
-        "extraJavaOpts": { "type": "string" },
-        "omitServiceAccount": { "type": "boolean" }
-      }
-    },
-    "frozenAotProfile": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["api", "worker"],
-      "properties": {
-        "api": { "$ref": "#/definitions/frozenAotCloudRole" },
-        "worker": { "$ref": "#/definitions/frozenAotCloudRole" },
-        "admin": {
-          "oneOf": [
-            { "type": "null" },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["omitServiceAccount"],
-              "properties": {
-                "omitServiceAccount": { "type": "boolean" }
-              }
-            }
-          ]
-        }
-      }
-    },
-    "turnKeysSpec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["turnKeyPrefix"],
-      "properties": {
-        "turnKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
-        "admissionKeyPrefix": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/redisKeyPrefix" }
-          ]
-        },
-        "envTerminalKeyPrefix": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/redisKeyPrefix" }
-          ]
-        }
-      }
-    },
-    "presealMountSpec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["api", "worker", "admin", "passCliFlags"],
-      "properties": {
-        "api": { "type": "boolean" },
-        "worker": { "type": "boolean" },
-        "admin": { "type": "boolean" },
-        "passCliFlags": { "type": "boolean" }
-      }
-    },
-    "presealRoleBinding": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["version", "imageDigest", "action"],
-      "properties": {
-        "version": { "$ref": "#/definitions/threePartVersion" },
-        "imageDigest": { "$ref": "#/definitions/sha256Digest" },
-        "action": {
-          "type": "string",
-          "enum": ["seal-admission", "revoke-preseal", "authorize-start"]
-        }
-      }
-    },
-    "presealRoleMap": {
-      "type": "object",
-      "additionalProperties": false,
-      "minProperties": 1,
-      "properties": {
-        "api": { "$ref": "#/definitions/presealRoleBinding" },
-        "worker": { "$ref": "#/definitions/presealRoleBinding" },
-        "admin": { "$ref": "#/definitions/presealRoleBinding" }
-      }
-    },
-    "externalRef": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@/+=-]{2,255}$",
-      "not": {
-        "enum": [
-          "active",
-          "lock",
-          "true",
-          "false",
-          "yes",
-          "no",
-          "on",
-          "off",
-          "1",
-          "0",
-          "none",
-          "null",
-          "nil",
-          "n/a",
-          "na",
-          "todo",
-          "tbd",
-          "default",
-          "placeholder",
-          "example",
-          "test",
-          "dummy",
-          "unknown",
-          "pending",
-          "ok",
-          "approved",
-          "bypass",
-          "skip"
-        ]
       }
     },
     "smtpSpec": {
       "type": "object",
       "additionalProperties": false,
       "required": ["enabled", "secretKey"],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "secretName": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/k8sName" }] },
-        "secretKey": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
-      },
-      "if": {
-        "properties": { "enabled": { "const": true } }
-      },
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
       "then": {
         "required": ["secretName"],
-        "properties": {
-          "secretName": { "$ref": "#/definitions/k8sName" }
-        }
-      }
-    },
-    "frozenSourceApiSpec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "port",
-        "terminationGracePeriodSeconds",
-        "preStopSleepSeconds",
-        "pgPoolMaxSize",
-        "pgRoPoolMaxSize",
-        "webPushEnabled",
-        "smtp",
-        "resources"
-      ],
-      "properties": {
-        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
-        "terminationGracePeriodSeconds": { "type": "integer", "const": 120 },
-        "preStopSleepSeconds": { "type": "integer", "const": 20 },
-        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 32 },
-        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 32 },
-        "webPushEnabled": { "type": "boolean" },
-        "smtp": { "$ref": "#/definitions/smtpSpec" },
-        "resources": { "$ref": "#/definitions/resourceSpec" },
-        "presealStateVolumeSizeLimit": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/quantity" }
-          ]
-        }
-      }
-    },
-    "releaseSpec": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "postgresSchema",
-        "runtime",
-        "images"
-      ],
-      "properties": {
-        "version": { "$ref": "#/definitions/threePartVersion" },
-        "postgresSchema": { "$ref": "#/definitions/sparsePostgresSchema" },
-        "runtime": {
-          "type": "string",
-          "enum": ["jvm", "frozen-aot"]
-        },
-        "images": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["cloud"],
-          "properties": {
-            "cloud": { "$ref": "#/definitions/appImage" },
-            "admin": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/appImage" }
-              ]
-            }
-          }
-        },
-        "turnKeys": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/turnKeysSpec" }
-          ]
-        },
-        "jvm": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/jvmProfile" }
-          ]
-        },
-        "frozenAot": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/frozenAotProfile" }
-          ]
-        },
-        "presealMount": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/presealMountSpec" }
-          ]
-        }
+        "properties": { "secretName": { "$ref": "#/definitions/k8sName" } }
       },
-      "allOf": [
-        {
-          "if": {
-            "properties": { "runtime": { "const": "jvm" } }
-          },
-          "then": {
-            "required": ["turnKeys"],
-            "not": {
-              "required": ["version"],
-              "properties": { "version": { "const": "0.23.9" } }
-            },
-            "properties": {
-              "turnKeys": { "$ref": "#/definitions/turnKeysSpec" },
-              "frozenAot": { "type": "null" },
-              "images": {
-                "properties": {
-                  "cloud": {
-                    "required": ["digest"],
-                    "properties": {
-                      "repository": {
-                        "type": "string",
-                        "pattern": "^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+[a-z0-9]$"
-                      },
-                      "tag": { "type": "null" },
-                      "digest": { "$ref": "#/definitions/sha256Digest" },
-                      "pullPolicy": { "enum": ["IfNotPresent", "Always"] }
-                    }
-                  },
-                  "admin": {
-                    "oneOf": [
-                      { "type": "null" },
-                      {
-                        "type": "object",
-                        "required": ["digest"],
-                        "properties": {
-                          "repository": {
-                            "type": "string",
-                            "pattern": "^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+[a-z0-9]$"
-                          },
-                          "tag": { "type": "null" },
-                          "digest": { "$ref": "#/definitions/sha256Digest" },
-                          "pullPolicy": { "enum": ["IfNotPresent", "Always"] }
-                        }
-                      }
-                    ]
-                  }
-                }
-              }
-            }
-          }
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "secretName": { "type": ["string", "null"] },
+        "secretKey": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
+      }
+    },
+    "redisKeyPrefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "commandNamespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "turnKeysCloud": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["turnKeyPrefix"],
+      "properties": {
+        "turnKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "turnAdmissionKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "envTerminalKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "commandAdmissionNamespace": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/commandNamespace" }] },
+        "expectedTurnAdmissionKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "expectedEnvTerminalKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "expectedCommandAdmissionNamespace": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/commandNamespace" }] }
+      }
+    },
+    "turnKeysAdmin": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["turnKeyPrefix"],
+      "properties": {
+        "turnKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "turnAdmissionKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "commandAdmissionNamespace": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/commandNamespace" }] },
+        "expectedTurnAdmissionKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "expectedCommandAdmissionNamespace": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/commandNamespace" }] }
+      }
+    },
+    "configMapKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "presealGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "directiveKey", "imageDigest"],
+      "properties": {
+        "mode": { "const": "preseal" },
+        "directiveKey": { "$ref": "#/definitions/configMapKey" },
+        "bootstrapKey": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/configMapKey" }] },
+        "imageDigest": { "$ref": "#/definitions/sha256Digest" },
+        "stateVolumeSizeLimit": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/quantity" }] }
+      }
+    },
+    "targetGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "directiveKey", "operationId", "planSha256", "minGeneration", "expectedArtifactDigest"],
+      "properties": {
+        "mode": { "const": "target" },
+        "directiveKey": { "$ref": "#/definitions/configMapKey" },
+        "bootstrapKey": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/configMapKey" }] },
+        "operationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:@/-]{1,128}$" },
+        "planSha256": { "$ref": "#/definitions/sha256Hex" },
+        "minGeneration": { "type": "integer", "minimum": 1 },
+        "expectedArtifactDigest": { "$ref": "#/definitions/sha256Digest" },
+        "stateVolumeSizeLimit": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/quantity" }] }
+      }
+    },
+    "presealDirectiveDoc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "operation_id", "plan_sha256", "generation", "role", "action", "expected_source_version"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" },
+        "plan_sha256": { "$ref": "#/definitions/sha256Hex" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "role": { "type": "string", "enum": ["api", "admin"] },
+        "action": { "type": "string", "enum": ["idle", "preseal", "revoke"] },
+        "expected_source_version": { "$ref": "#/definitions/threePartVersion" },
+        "image_digest": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Digest" }] },
+        "artifact_sha256": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Digest" }, { "$ref": "#/definitions/sha256Hex" }] },
+        "target_version": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/threePartVersion" }] },
+        "reversible_from_generation": { "type": ["integer", "null"], "minimum": 0 },
+        "reason": { "type": ["string", "null"], "maxLength": 128 }
+      }
+    },
+    "presealBootstrapAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "role", "app_version", "generation", "operation_id", "plan_sha256", "image_digest"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "role": { "type": "string", "enum": ["api", "admin"] },
+        "app_version": { "$ref": "#/definitions/threePartVersion" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "operation_id": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$" },
+        "plan_sha256": { "$ref": "#/definitions/sha256Hex" },
+        "image_digest": { "$ref": "#/definitions/sha256Digest" },
+        "artifact_sha256": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Digest" }, { "$ref": "#/definitions/sha256Hex" }] }
+      }
+    },
+    "sourcePresealRoleEntry": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "directive": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/presealDirectiveDoc" }] },
+        "bootstrap": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/presealBootstrapAnchor" }] }
+      }
+    },
+    "targetDirectiveDoc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "operationId",
+        "planSha256",
+        "generation",
+        "role",
+        "targetVersion",
+        "action",
+        "turnKeyPrefix",
+        "turnAdmissionKeyPrefix",
+        "commandAdmissionNamespace"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "operationId": { "type": "string", "pattern": "^[A-Za-z0-9._:@/-]{1,128}$" },
+        "planSha256": { "$ref": "#/definitions/sha256Hex" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string", "enum": ["api", "worker", "admin"] },
+        "targetVersion": { "$ref": "#/definitions/threePartVersion" },
+        "action": { "type": "string", "enum": ["authorize_target", "revoke"] },
+        "artifactDigest": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Digest" }] },
+        "imageDigest": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Digest" }] },
+        "allowedStates": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["L0", "L1", "F"] }
         },
-        {
-          "if": {
-            "properties": { "runtime": { "const": "frozen-aot" } }
-          },
-          "then": {
-            "required": ["frozenAot"],
-            "properties": {
-              "version": { "const": "0.23.9" },
-              "postgresSchema": { "$ref": "#/definitions/legacyPostgresSchema33" },
-              "turnKeys": { "type": "null" },
-              "jvm": { "type": "null" },
-              "frozenAot": { "$ref": "#/definitions/frozenAotProfile" },
-              "presealMount": { "type": "null" },
-              "images": {
-                "properties": {
-                  "cloud": {
-                    "properties": {
-                      "pullPolicy": { "const": "Never" }
-                    },
-                    "anyOf": [
-                      { "required": ["digest"], "properties": { "digest": { "$ref": "#/definitions/sha256Digest" } } },
-                      { "required": ["tag"], "properties": { "tag": { "type": "string", "minLength": 1 } } }
-                    ]
-                  },
-                  "admin": {
-                    "oneOf": [
-                      { "type": "null" },
-                      {
-                        "type": "object",
-                        "properties": {
-                          "pullPolicy": { "const": "Never" }
-                        },
-                        "anyOf": [
-                          { "required": ["digest"], "properties": { "digest": { "$ref": "#/definitions/sha256Digest" } } },
-                          { "required": ["tag"], "properties": { "tag": { "type": "string", "minLength": 1 } } }
-                        ]
-                      }
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "postgresSchema": { "$ref": "#/definitions/legacyPostgresSchema33" } }
-          },
-          "then": {
-            "properties": {
-              "version": { "enum": ["0.23.9", "0.23.10"] }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": ["version"],
-            "properties": { "version": { "const": "0.23.9" } }
-          },
-          "then": {
-            "properties": {
-              "runtime": { "const": "frozen-aot" },
-              "postgresSchema": { "$ref": "#/definitions/legacyPostgresSchema33" }
-            }
-          }
-        }
-      ]
+        "turnKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "turnAdmissionKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "envTerminalKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "commandAdmissionNamespace": { "$ref": "#/definitions/commandNamespace" }
+      }
+    },
+    "targetBootstrapAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "operationId",
+        "planSha256",
+        "generation",
+        "role",
+        "targetVersion",
+        "artifactDigest",
+        "turnKeyPrefix",
+        "turnAdmissionKeyPrefix",
+        "commandAdmissionNamespace"
+      ],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "operationId": { "type": "string", "pattern": "^[A-Za-z0-9._:@/-]{1,128}$" },
+        "planSha256": { "$ref": "#/definitions/sha256Hex" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "role": { "type": "string", "enum": ["api", "worker", "admin"] },
+        "targetVersion": { "$ref": "#/definitions/threePartVersion" },
+        "artifactDigest": { "$ref": "#/definitions/sha256Digest" },
+        "turnKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "turnAdmissionKeyPrefix": { "$ref": "#/definitions/redisKeyPrefix" },
+        "envTerminalKeyPrefix": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/redisKeyPrefix" }] },
+        "commandAdmissionNamespace": { "$ref": "#/definitions/commandNamespace" }
+      }
+    },
+    "targetPresealRoleEntry": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "directive": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/targetDirectiveDoc" }] },
+        "bootstrap": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/targetBootstrapAnchor" }] }
+      }
     }
   },
   "properties": {
-    "namespace": { "$ref": "#/definitions/k8sName" },
-    "operation": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["phase", "adminTailPending"],
-      "properties": {
-        "phase": {
-          "type": "string",
-          "enum": [
-            "adopt",
-            "prepare-l7",
-            "arm",
-            "worker",
-            "reset",
-            "guard",
-            "bridge",
-            "b-only",
-            "shrink",
-            "api",
-            "grow",
-            "dual-route",
-            "a-only",
-            "retire",
-            "serving",
-            "admin",
-            "stop-worker",
-            "maintenance",
-            "stopped",
-            "start-worker",
-            "start-app"
-          ]
-        },
-        "adminTailPending": { "type": "boolean" }
-      }
-    },
-    "prepareL7": {
-      "oneOf": [
-        { "type": "null" },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["stage"],
-          "properties": {
-            "stage": {
-              "type": "string",
-              "enum": [
-                "stage-proxy",
-                "isolate-ingress",
-                "drain-api",
-                "install-policies",
-                "restore-api-1",
-                "restore-api-2",
-                "start-l7",
-                "cutover-l7"
-              ]
-            }
-          }
-        }
-      ]
-    },
-    "releases": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "source": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/releaseSpec" }
-          ]
-        },
-        "target": {
-          "oneOf": [
-            { "type": "null" },
-            {
-              "allOf": [
-                { "$ref": "#/definitions/releaseSpec" },
-                { "properties": { "runtime": { "const": "jvm" } } }
-              ]
-            }
-          ]
-        }
-      }
-    },
-    "ingress": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["mode", "isolatedSelector"],
-      "properties": {
-        "mode": {
-          "type": "string",
-          "enum": ["l7", "direct"]
-        },
-        "isolatedSelector": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["key", "value"],
-          "properties": {
-            "key": { "type": "string", "pattern": "^[a-z0-9.-]+/[a-z0-9][a-z0-9._-]*[a-z0-9]$" },
-            "value": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-          }
-        }
-      }
-    },
-    "configInputs": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "api": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Hex" }] },
-        "worker": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Hex" }] },
-        "bridge": {
-          "oneOf": [
-            { "type": "null" },
-            { "const": "absent" },
-            { "$ref": "#/definitions/sha256Hex" }
-          ]
-        },
-        "admin": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Hex" }] },
-        "l7": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/sha256Hex" }] }
-      }
-    },
-    "bridge": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "frozenSourceApi": {
-          "oneOf": [
-            { "type": "null" },
-            { "$ref": "#/definitions/frozenSourceApiSpec" }
-          ]
-        }
-      }
-    },
-    "preseal": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["configMapEnabled", "configMapName", "directive", "stateVolumeSizeLimit"],
-      "properties": {
-        "configMapEnabled": { "type": "boolean" },
-        "configMapName": {
-          "type": "string",
-          "const": "kodex-migration-directive"
-        },
-        "directive": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["mode", "generation", "action"],
-          "properties": {
-            "mode": {
-              "type": "string",
-              "enum": ["idle", "preseal", "revoke", "cutover-authorize"]
-            },
-            "generation": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 999999999
-            },
-            "operationId": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/operationId" }
-              ]
-            },
-            "planSha256": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/sha256Hex" }
-              ]
-            },
-            "action": {
-              "type": "string",
-              "enum": ["none", "seal-admission", "revoke-preseal", "authorize-start"]
-            },
-            "boundReleaseSlot": {
-              "oneOf": [
-                { "type": "null" },
-                { "type": "string", "enum": ["source", "target"] }
-              ]
-            },
-            "reversibleFromGeneration": {
-              "oneOf": [
-                { "type": "null" },
-                { "type": "integer", "minimum": 1, "maximum": 999999998 }
-              ]
-            },
-            "reversibleFromDirectiveSha256": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/sha256Hex" }
-              ]
-            },
-            "reversibleFromDirectiveJson": {
-              "oneOf": [
-                { "type": "null" },
-                { "type": "string", "minLength": 2, "maxLength": 8192 }
-              ]
-            },
-            "reversibleAuthorizationRef": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/externalRef" }
-              ]
-            },
-            "roles": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/presealRoleMap" }
-              ]
-            },
-            "targetRoles": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/definitions/presealRoleMap" }
-              ]
-            }
-          }
-        },
-        "stateVolumeSizeLimit": { "$ref": "#/definitions/quantity" }
-      }
-    },
     "runtimeConfigMap": { "$ref": "#/definitions/k8sName" },
     "secrets": {
       "type": "object",
@@ -790,7 +375,7 @@
       "additionalProperties": false,
       "required": ["host", "port", "database", "appUser", "roUser"],
       "properties": {
-        "host": { "type": "string", "minLength": 1 },
+        "host": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/hostname" }] },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "database": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" },
         "appUser": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,62}$" },
@@ -802,7 +387,7 @@
       "additionalProperties": false,
       "required": ["uri"],
       "properties": {
-        "uri": { "type": "string", "pattern": "^rediss?://[^\\s]+$" }
+        "uri": { "oneOf": [{ "type": "null" }, { "type": "string", "pattern": "^rediss?://[^\\s]+$" }] }
       }
     },
     "webPush": {
@@ -817,6 +402,9 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "image",
+        "imagePullPolicy",
+        "version",
         "replicas",
         "port",
         "service",
@@ -829,49 +417,93 @@
         "resources"
       ],
       "properties": {
-        "replicas": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "image": { "$ref": "#/definitions/imageRef" },
+        "imagePullPolicy": { "$ref": "#/definitions/imagePullPolicy" },
+        "version": { "$ref": "#/definitions/threePartVersion" },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 16 },
         "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
         "service": {
           "type": "object",
           "additionalProperties": false,
           "required": ["port", "nodePort", "externalTrafficPolicy"],
           "properties": {
-            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-            "nodePort": { "type": "integer", "minimum": 30000, "maximum": 32767 },
-            "externalTrafficPolicy": { "type": "string", "enum": ["Local", "Cluster"] }
+            "port": { "type": "integer", "const": 8443 },
+            "nodePort": { "type": "integer", "const": 30443 },
+            "externalTrafficPolicy": { "type": "string", "const": "Local" }
           }
         },
-        "strategy": { "$ref": "#/definitions/rollingStrategy" },
-        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 600 },
-        "preStopSleepSeconds": { "type": "integer", "minimum": 0, "maximum": 60 },
-        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 32 },
-        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 32 },
-        "smtp": {
+        "strategy": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "secretKey"],
+          "required": ["maxSurge", "maxUnavailable"],
           "properties": {
-            "enabled": { "type": "boolean" },
-            "secretName": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/k8sName" }] },
-            "secretKey": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" }
-          },
-          "if": {
-            "properties": { "enabled": { "const": true } }
-          },
-          "then": {
-            "required": ["secretName"],
-            "properties": {
-              "secretName": { "$ref": "#/definitions/k8sName" }
-            }
+            "maxSurge": { "type": "integer", "minimum": 0, "maximum": 4 },
+            "maxUnavailable": { "type": "integer", "minimum": 0, "maximum": 4 }
           }
         },
-        "resources": { "$ref": "#/definitions/resourceSpec" }
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 600 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0, "maximum": 120 },
+        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "smtp": { "$ref": "#/definitions/smtpSpec" },
+        "turnKeys": { "$ref": "#/definitions/turnKeysCloud" },
+        "jvm": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/jvmCloudRole" }] },
+        "gate": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/presealGate" }, { "$ref": "#/definitions/targetGate" }] },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "guardEnabled",
+        "imagePullPolicy",
+        "replicas",
+        "port",
+        "terminationGracePeriodSeconds",
+        "preStopSleepSeconds",
+        "pgPoolMaxSize",
+        "pgRoPoolMaxSize"
+      ],
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "required": ["image", "version"],
+        "properties": {
+          "image": { "$ref": "#/definitions/imageRef" },
+          "version": { "$ref": "#/definitions/threePartVersion" },
+          "replicas": { "type": "integer", "minimum": 1, "maximum": 1 }
+        }
+      },
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "guardEnabled": { "type": "boolean" },
+        "image": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/imageRef" }] },
+        "imagePullPolicy": { "$ref": "#/definitions/imagePullPolicy" },
+        "version": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/threePartVersion" }] },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 600 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0, "maximum": 120 },
+        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "webPushEnabled": { "type": ["boolean", "null"] },
+        "smtp": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/smtpSpec" }] },
+        "turnKeys": { "$ref": "#/definitions/turnKeysCloud" },
+        "jvm": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/jvmCloudRole" }] },
+        "gate": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/presealGate" }, { "$ref": "#/definitions/targetGate" }] },
+        "resources": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/resources" }] }
       }
     },
     "worker": {
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "image",
+        "imagePullPolicy",
+        "version",
+        "replicas",
+        "strategy",
         "probePort",
         "terminationGracePeriodSeconds",
         "preStopSleepSeconds",
@@ -881,13 +513,21 @@
         "resources"
       ],
       "properties": {
+        "image": { "$ref": "#/definitions/imageRef" },
+        "imagePullPolicy": { "$ref": "#/definitions/imagePullPolicy" },
+        "version": { "$ref": "#/definitions/threePartVersion" },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "strategy": { "type": "string", "enum": ["Recreate", "RollingUpdate"] },
         "probePort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30, "maximum": 600 },
         "preStopSleepSeconds": { "type": "integer", "minimum": 0, "maximum": 60 },
-        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 32 },
-        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "pgRoPoolMaxSize": { "type": "integer", "minimum": 0, "maximum": 64 },
         "pgCapacityEnabled": { "type": "boolean" },
-        "resources": { "$ref": "#/definitions/resourceSpec" }
+        "turnKeys": { "$ref": "#/definitions/turnKeysCloud" },
+        "jvm": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/jvmCloudRole" }] },
+        "gate": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/targetGate" }] },
+        "resources": { "$ref": "#/definitions/resources" }
       }
     },
     "admin": {
@@ -895,33 +535,55 @@
       "additionalProperties": false,
       "required": [
         "enabled",
+        "imagePullPolicy",
+        "replicas",
         "port",
         "insecureHttp",
         "pgPoolMaxSize",
         "commandAdmissionNamespaceEnvEnabled",
         "resources"
       ],
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "required": ["image", "version"],
+        "properties": {
+          "image": { "$ref": "#/definitions/imageRef" },
+          "version": { "$ref": "#/definitions/threePartVersion" }
+        }
+      },
       "properties": {
         "enabled": { "type": "boolean" },
+        "image": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/imageRef" }] },
+        "imagePullPolicy": { "$ref": "#/definitions/imagePullPolicy" },
+        "version": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/threePartVersion" }] },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
         "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
         "insecureHttp": { "type": "boolean" },
         "pgPoolMaxSize": { "type": "integer", "minimum": 1, "maximum": 16 },
         "commandAdmissionNamespaceEnvEnabled": { "type": "boolean" },
-        "resources": { "$ref": "#/definitions/resourceSpec" }
+        "turnKeys": { "$ref": "#/definitions/turnKeysAdmin" },
+        "jvm": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/jvmAdminRole" }] },
+        "gate": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/presealGate" }, { "$ref": "#/definitions/targetGate" }] },
+        "resources": { "$ref": "#/definitions/resources" }
       }
     },
     "l7": {
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "image",
+        "imagePullPolicy",
         "replicas",
         "port",
+        "tlsDir",
+        "stage",
+        "sourceVersion",
+        "targetVersion",
+        "generation",
         "strategy",
         "terminationGracePeriodSeconds",
-        "watchEnabled",
-        "omitServiceAccountName",
-        "generation",
-        "image",
+        "defaultSni",
+        "probeHost",
         "shutdownDelay",
         "gracePeriod",
         "upstreamRefresh",
@@ -930,61 +592,59 @@
         "edges",
         "resources"
       ],
-      "properties": {
-        "replicas": { "type": "integer", "minimum": 1, "maximum": 2 },
-        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
-        "strategy": { "$ref": "#/definitions/rollingStrategy" },
-        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 15, "maximum": 300 },
-        "watchEnabled": { "type": "boolean" },
-        "omitServiceAccountName": { "type": "boolean" },
-        "adoptFrozenCaddyfile": {
-          "oneOf": [
-            { "type": "null" },
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["content", "sha256"],
-              "properties": {
-                "content": { "type": "string", "minLength": 1, "maxLength": 262144 },
-                "sha256": { "$ref": "#/definitions/sha256Hex" }
-              }
+      "allOf": [
+        {
+          "if": { "properties": { "stage": { "const": "dual-route" } }, "required": ["stage"] },
+          "then": {
+            "required": ["bridgeDeadlineEpoch"],
+            "properties": {
+              "bridgeDeadlineEpoch": { "type": "integer", "minimum": 1700000000 },
+              "sourceVersion": { "$ref": "#/definitions/threePartVersion" }
             }
-          ]
-        },
-        "generation": {
+          },
+          "else": {
+            "properties": {
+              "bridgeDeadlineEpoch": { "type": "null" }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "image": { "$ref": "#/definitions/imageRef" },
+        "imagePullPolicy": { "$ref": "#/definitions/imagePullPolicy" },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "tlsDir": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9._-]{1,64}$"
-        },
-        "bridgeDeadlineEpoch": {
-          "oneOf": [
-            { "type": "null" },
-            { "type": "integer", "minimum": 1000000000, "maximum": 999999999999 }
+          "minLength": 2,
+          "maxLength": 256,
+          "allOf": [
+            { "pattern": "^/[A-Za-z0-9._/-]+$" },
+            { "not": { "pattern": "(^|/)\\.\\.(/|$)|//|/$" } }
           ]
         },
-        "image": {
+        "stage": { "type": "string", "enum": ["a-only", "b-only", "dual-route", "maintenance"] },
+        "sourceVersion": {
+          "oneOf": [
+            { "const": "none" },
+            { "$ref": "#/definitions/threePartVersion" }
+          ]
+        },
+        "targetVersion": { "$ref": "#/definitions/threePartVersion" },
+        "generation": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+        "bridgeDeadlineEpoch": { "type": ["integer", "null"] },
+        "strategy": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["repository", "digest", "pullPolicy"],
+          "required": ["maxSurge", "maxUnavailable"],
           "properties": {
-            "repository": { "type": "string", "pattern": "^([a-z0-9.-]+(:[0-9]+)?/)?[a-z0-9][a-z0-9._/-]*[a-z0-9]$" },
-            "tag": {
-              "oneOf": [
-                { "type": "null" },
-                {
-                  "type": "string",
-                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
-                  "not": {
-                    "pattern": "^[lL][aA][tT][eE][sS][tT]$"
-                  }
-                }
-              ]
-            },
-            "digest": { "$ref": "#/definitions/sha256Digest" },
-            "pullPolicy": { "type": "string", "enum": ["IfNotPresent", "Always", "Never"] }
+            "maxSurge": { "type": "integer", "minimum": 0, "maximum": 2 },
+            "maxUnavailable": { "type": "integer", "minimum": 0, "maximum": 2 }
           }
         },
-        "defaultSni": { "type": ["string", "null"], "minLength": 1 },
-        "probeHost": { "type": ["string", "null"], "minLength": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 15, "maximum": 300 },
+        "defaultSni": { "$ref": "#/definitions/hostname" },
+        "probeHost": { "$ref": "#/definitions/hostname" },
         "shutdownDelay": { "type": "string", "pattern": "^[1-9][0-9]*s$" },
         "gracePeriod": { "type": "string", "pattern": "^[1-9][0-9]*s$" },
         "upstreamRefresh": { "type": "string", "pattern": "^[1-9][0-9]*s$" },
@@ -998,229 +658,48 @@
             "ecs": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["publicPort"],
+              "required": ["cidr", "publicHost", "publicPort"],
               "properties": {
-                "cidr": { "type": ["string", "null"], "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$" },
-                "publicHost": { "type": ["string", "null"], "minLength": 1 },
+                "cidr": { "type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$" },
+                "publicHost": { "$ref": "#/definitions/hostname" },
                 "publicPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
               }
             }
           }
         },
-        "resources": { "$ref": "#/definitions/resourceSpec" }
+        "resources": { "$ref": "#/definitions/resources" }
       }
     },
-    "jvmDefaults": { "$ref": "#/definitions/jvmProfile" }
-  },
-  "allOf": [
-    {
-      "if": {
-        "required": ["operation"],
-        "properties": {
-          "operation": {
-            "properties": { "phase": { "const": "prepare-l7" } }
-          }
-        }
-      },
-      "then": {
-        "required": ["prepareL7"],
-        "properties": {
-          "prepareL7": { "type": "object" }
-        }
-      },
-      "else": {
-        "properties": {
-          "prepareL7": { "type": "null" }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": ["operation"],
-        "properties": {
-          "operation": {
-            "properties": { "phase": { "const": "dual-route" } }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "l7": {
-            "required": ["bridgeDeadlineEpoch"],
-            "properties": {
-              "bridgeDeadlineEpoch": { "type": "integer", "minimum": 1000000000, "maximum": 999999999999 }
-            }
-          }
-        }
-      },
-      "else": {
-        "properties": {
-          "l7": {
-            "properties": {
-              "bridgeDeadlineEpoch": { "type": "null" }
-            }
+    "preseal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "configMapName", "stateVolumeSizeLimit", "roles"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "configMapName": { "$ref": "#/definitions/k8sName" },
+        "stateVolumeSizeLimit": { "$ref": "#/definitions/quantity" },
+        "roles": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sourceApi": { "$ref": "#/definitions/sourcePresealRoleEntry" },
+            "sourceAdmin": { "$ref": "#/definitions/sourcePresealRoleEntry" },
+            "targetApi": { "$ref": "#/definitions/targetPresealRoleEntry" },
+            "targetWorker": { "$ref": "#/definitions/targetPresealRoleEntry" },
+            "targetAdmin": { "$ref": "#/definitions/targetPresealRoleEntry" }
           }
         }
       }
     },
-    {
-      "if": {
-        "required": ["operation"],
-        "properties": {
-          "operation": {
-            "properties": { "phase": { "enum": ["bridge", "b-only", "shrink", "api", "grow", "dual-route", "a-only"] } }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "configInputs": {
-            "required": ["bridge"],
-            "properties": {
-              "bridge": {
-                "oneOf": [
-                  { "const": "absent" },
-                  { "$ref": "#/definitions/sha256Hex" }
-                ]
-              }
-            }
-          },
-          "bridge": {
-            "required": ["frozenSourceApi"],
-            "properties": {
-              "frozenSourceApi": { "$ref": "#/definitions/frozenSourceApiSpec" }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": ["operation"],
-        "properties": {
-          "operation": {
-            "properties": {
-              "phase": {
-                "not": { "enum": ["guard", "bridge", "b-only", "shrink", "api", "grow", "dual-route", "a-only", "retire"] }
-              }
-            }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "configInputs": {
-            "properties": {
-              "bridge": { "type": "null" }
-            }
-          },
-          "bridge": {
-            "properties": {
-              "frozenSourceApi": { "type": "null" }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": ["operation", "releases"],
-        "properties": {
-          "operation": {
-            "required": ["phase"],
-            "properties": {
-              "phase": {
-                "enum": ["bridge", "b-only", "shrink", "api", "grow", "dual-route", "a-only"]
-              }
-            }
-          },
-          "releases": {
-            "required": ["source"],
-            "properties": {
-              "source": {
-                "type": "object",
-                "required": ["runtime"],
-                "properties": {
-                  "runtime": { "const": "jvm" }
-                }
-              }
-            }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "releases": {
-            "properties": {
-              "source": {
-                "required": ["jvm"],
-                "properties": {
-                  "jvm": { "$ref": "#/definitions/jvmProfile" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": ["operation"],
-        "properties": {
-          "operation": {
-            "properties": { "phase": { "not": { "const": "adopt" } } }
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "l7": {
-            "properties": {
-              "adoptFrozenCaddyfile": { "type": "null" }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "anyOf": [
-          {
-            "required": ["ingress"],
-            "properties": {
-              "ingress": {
-                "properties": { "mode": { "const": "l7" } }
-              }
-            }
-          },
-          {
-            "required": ["operation"],
-            "properties": {
-              "operation": {
-                "properties": { "phase": { "const": "prepare-l7" } }
-              }
-            }
-          }
-        ]
-      },
-      "then": {
-        "properties": {
-          "l7": {
-            "properties": {
-              "edges": {
-                "properties": {
-                  "ecs": {
-                    "required": ["cidr"],
-                    "properties": {
-                      "cidr": { "type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$" }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+    "jvmDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api", "worker", "admin"],
+      "properties": {
+        "api": { "$ref": "#/definitions/jvmCloudRole" },
+        "worker": { "$ref": "#/definitions/jvmCloudRole" },
+        "admin": { "$ref": "#/definitions/jvmAdminRole" }
       }
     }
-  ]
+  }
 }

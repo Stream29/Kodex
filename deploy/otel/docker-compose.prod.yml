@@ -59,9 +59,9 @@ services:
 
   probe:
     cpus: "${KODEX_OTEL_PROBE_CPUS:-0.25}"
-    mem_limit: "${KODEX_OTEL_PROBE_MEM_LIMIT:-64m}"
+    mem_limit: "${KODEX_OTEL_PROBE_MEM_LIMIT:-192m}"
     # Desktop supplies host.docker.internal. Preserve the backend's real TLS name.
-    command: [python3, -B, /opt/probe-kodex.py, --desktop-host, --listen, "0.0.0.0", --port, "9115"]
+    command: [java, -Xms16m, -Xmx64m, -Djava.io.tmpdir=/tmp, -jar, /opt/kodex/probe.jar, --desktop-host, --listen, "0.0.0.0", --port, "9115"]
     logging:
       driver: local
       options:

@@ -10,7 +10,9 @@ Production uses the existing macOS Docker Desktop engine (`desktop-linux`), not 
 | Prometheus | `prom/prometheus:v3.5.3` | 30 days or 2 GB of TSDB blocks, whichever is reached first; 10,000 exemplars in memory |
 | Tempo | `grafana/tempo:2.9.2` | 7 days, subject to a separate hard filesystem quota; start with 4 GiB for blocks and WAL combined |
 | Grafana | `grafana/grafana:12.3.6` | Provisioned dashboards, datasources and alert rules; no plugin downloads needed |
-| Independent probe | `python:3.13.12-alpine3.23` | Every 10 s, at most 3 s per endpoint; stale results omitted after 30 s |
+| Independent probe | `eclipse-temurin:25-jre-noble` (arm64 digest) + `:probe:shadowJar` (`probe-all.jar`) | 192 MiB container (`-Xms16m -Xmx64m`); every 10 s, at most 3 s per endpoint; stale results omitted after 30 s |
+
+The nine shared Phase 1 config/alert/dashboard files live solely under `../helm/kodex-infra/files/otel/` and are reverse-mounted by `docker-compose.yml` (no duplicate copies under `deploy/otel/`). Build `./gradlew :probe:shadowJar` (or set `KODEX_PROBE_JAR`) before starting Compose.
 
 Tempo's time retention does not enforce a byte cap. Place the entire `/var/tempo` mount on a dedicated **quota-backed** directory or filesystem (see below). When the cap is reached, retention may fall short of 7 days or writes may fail; do not use an unbounded shared directory. Prometheus's size cap is not a filesystem quota: reserve additional space for its active head, WAL and compaction, and monitor the backing filesystem. Neither service ever writes telemetry to the application's databases.
 
@@ -108,7 +110,7 @@ cat > "$D/probe.yml" <<'YAML'
 services:
   probe:
     environment:
-      SSL_CERT_FILE: /opt/backend-ca.pem
+      KODEX_PROBE_CA_FILE: /opt/backend-ca.pem
     volumes:
       - ${D}/backend-ca.pem:/opt/backend-ca.pem:ro
 YAML
@@ -281,6 +283,6 @@ Required production setup before starting (after Phase D passes and Phase E auth
    - `KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN` (from protected deployment secret storage)
    - `KODEX_DEPLOYMENT_ENVIRONMENT=production`
    - `KODEX_OTEL_ROOT_SAMPLE_RATIO=<approved-ratio>`
-4. **Expected Prometheus names** (`UnderscoreEscapingWithSuffixes`, to be confirmed against Phase D real samples): `kodex_http_server_completions_total`, `kodex_agents_running`, `kodex_agents_observed_at_seconds`, and `kodex_telemetry_heartbeat_seconds`. All coverage and window-validity rules run in the `kodex-coverage` group of `alerts/kodex-alerts.yml`; both `KodexInstancesMissing` and `KodexAgentSnapshotMissing` are separated from Collector/drop alerts, handle empty vectors explicitly, and use `noDataState: Alerting` in Grafana (only Grafana dispatches notifications to approved recipients).
+4. **Expected Prometheus names** (`UnderscoreEscapingWithSuffixes`, to be confirmed against Phase D real samples): `kodex_http_server_completions_total`, `kodex_agents_running`, `kodex_agents_observed_at_seconds`, and `kodex_telemetry_heartbeat_seconds`. All coverage and window-validity rules run in the `kodex-coverage` group of `../helm/kodex-infra/files/otel/alerts/kodex-alerts.yml`; both `KodexInstancesMissing` and `KodexAgentSnapshotMissing` are separated from Collector/drop alerts, handle empty vectors explicitly, and use `noDataState: Alerting` in Grafana (only Grafana dispatches notifications to approved recipients).
 5. **Executor coverage note**: `kodex_provider_attempts_total`, `kodex_provider_attempt_duration_seconds`, and `kodex_model_calls_total` cover JVM `OpenAiClient` HTTP / WS v2 Responses and compaction calls; external ACP subprocess executions are not covered by provider attempt metrics.
 6. **Rollback**: save the previous configuration and other containers' IDs, start times and restart counts before switching. If export was switched, restore the previous disabled configuration and restart only the authorized `launchd` backend on the same artifact. Verify readiness, requests, SSE, logs and no new exports. If not switched, do not restart it. Stop only newly started services by name with the same context, project and files. Preserve data and recheck unrelated containers.

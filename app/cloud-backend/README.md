@@ -190,28 +190,9 @@ Stop writes, drain in-flight work (including API SMTP delivery slots), back up t
      -f scripts/maintenance/v29-to-v30.sql
    ```
    Pass optional `-v login_map_json='[...]'` when defaults (lowercased trimmed old `user_id`, `email = NULL`, existing valid `display_name` or `username`) conflict or need emails; it must cover every row including `deleting_at IS NOT NULL` and accepts no new UUIDs. Re-running on `v30` is verify-only.
-2. **`v30 → v31` (revert clock key rename across history, `agent_frozen_outcomes`, `pending_events`, and unclaimed `pg_wakeup_outbox`)** — see `scripts/maintenance/v30-to-v31.md` (Python 3.9+ stdlib + `psql`, no third-party dependencies):
-   ```bash
-   # Read-only preflight (always rolls back; exit 2 blocks on claimed outbox or unquarantined recoverable dead letters)
-   python3 scripts/maintenance/v30-to-v31.py \
-     --target-database "$DB" \
-     --target-schema "$SCHEMA" \
-     --pg-host "$PGHOST" --pg-port "$PGPORT" --pg-user "$OWNER_USER" \
-     --redis-now-ms "$STOPPED_REDIS_MS" \
-     --report-json "$REPORT_DIR/v31-preflight.json"
-
-   # Single-transaction apply (add --quarantine-dead-letter-ids only after manual review)
-   python3 scripts/maintenance/v30-to-v31.py \
-     --target-database "$DB" \
-     --target-schema "$SCHEMA" \
-     --pg-host "$PGHOST" --pg-port "$PGPORT" --pg-user "$OWNER_USER" \
-     --redis-now-ms "$STOPPED_REDIS_MS" \
-     --batch-size 200 \
-     --lock-timeout 30s \
-     --statement-timeout 420s \
-     --idle-in-tx-timeout 120s \
-     --apply \
-     --report-json "$REPORT_DIR/v31-apply.json"
+2. **`v30 → v31` (revert clock key rename across history, `agent_frozen_outcomes`, `pending_events`, and unclaimed `pg_wakeup_outbox`)** — historical one-off migration retired from the active tree under TO42; retrieve the archived `v30-to-v31` step from Git history (see `scripts/maintenance/v30-to-v31.md` for historical context):
+   ```text
+   Archived in Git history prior to TO42 (v30 -> v31 one-off step; superseded by v31-to-v32.sql and v32-to-v33.sql).
    ```
    Exit `3` indicates `outcome_unknown`: keep writes stopped, check `schema_version` on a fresh connection, and do not blindly rerun. When chaining to `v32`, do not start `v31` services here.
 3. **`v31 → v32` (email verification timestamp, challenges, send limits, private-table isolation)** — see `scripts/maintenance/v31-to-v32.md`. Adds nullable `users.email_verified_at`, private `email_challenges`, and private `email_send_limits` (revoked from `PUBLIC` and `kodex_sql_ro`, excluded from `--schema`; `app_role` gets `SELECT, UPDATE` on `users.email_verified_at` and `SELECT, INSERT, UPDATE, DELETE` on both new tables; Worker/All `PostgresAuthTokenStore.runExpiryCleanup` cleans expired rows every 5 minutes in batches of 500 up to 100 batches per tick). Run with the full release tree so `\ir` resolves `cloud-v29-isolation.sql`, `cloud-v29-verify.sql`, and `cloud-v32.sql`:
@@ -234,7 +215,7 @@ All token/environment commands connect directly to PostgreSQL (pass `--pg-*` fla
 
 ### Frontend Client Tokens (`--role frontend`)
 
-Used by Native `kodex` CLI (`Authorization: Bearer`) and Browser login (`POST /api/v1/auth/login`):
+Used by Native `kodex` CLI/TUI (`Authorization: Bearer`) and Browser login (`POST /api/v1/auth/login`):
 
 ```bash
 java -jar kodex-cloud-backend-all.jar token create \
@@ -312,9 +293,9 @@ kodex daemon run \
   --backend-id "<backend_instance_id>"
 ```
 
-### B. Native CLI (`kodex`)
+### B. Native CLI & TUI (`kodex`)
 
-Sign in from a terminal or desktop device to obtain a `FrontendClient` token. `config login` accepts browser approval, a hidden password prompt (`--login <USERNAME_OR_EMAIL> --password`), a regular password file (`--login <USERNAME_OR_EMAIL> --file <path>`), or a preissued `--token` (mutually exclusive with `--login`, `--password`, and `--file`). `config status` displays `display_name`, `username`, `tenant_name`, and `role` without printing tokens or internal UUIDs. Auth endpoints enforce `X-Kodex-Protocol`; version mismatches fail with HTTP `426` and an upgrade message without replaying writes. Runtime CLI commands resolve credentials from environment variables (`KODEX_BACKEND_URL` / `KODEX_BACKEND_TOKEN`) or saved `~/.kodex/auth.yml` (`--config` / `KODEX_AUTH_CONFIG`), with tokens scoped to their backend URL.
+Sign in from a terminal or desktop device to obtain a `FrontendClient` token. `config login` accepts browser approval, a hidden password prompt (`--login <USERNAME_OR_EMAIL> --password`), a regular password file (`--login <USERNAME_OR_EMAIL> --file <path>`), or a preissued `--token` (mutually exclusive with `--login`, `--password`, and `--file`). `config status` displays `display_name`, `username`, `tenant_name`, and `role` without printing tokens or internal UUIDs. Auth endpoints enforce `X-Kodex-Protocol`; version mismatches fail with HTTP `426` and an upgrade message without replaying writes. Runtime `kodex tui` and CLI commands resolve credentials from environment variables (`KODEX_BACKEND_URL` / `KODEX_BACKEND_TOKEN`) or saved `~/.kodex/auth.yml` (`--config` / `KODEX_AUTH_CONFIG`), with tokens scoped to their backend URL.
 
 ```bash
 # Sign in via browser approval, or use a hidden password prompt on a headless terminal.
@@ -325,7 +306,8 @@ kodex config login --backend-url https://kodex.example.com:8443 --login alice --
 # Client credentials are saved to ~/.kodex/auth.yml (0600).
 kodex config status
 
-# Run CLI commands using saved auth.yml (open the backend URL in a browser for interactive sessions)
+# Launch TUI or CLI tools using saved auth.yml
+kodex tui
 kodex session list
 
 # Clear saved client credentials (retains any daemon registration in auth.yml)
@@ -334,10 +316,10 @@ kodex config logout
 # Or configure via environment variables without writing auth.yml:
 export KODEX_BACKEND_URL="https://kodex.example.com:8443"
 export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
-kodex session list
+kodex tui
 ```
 
-Run `kodex config login` to obtain or refresh CLI credentials; full-screen `kodex tui` has been retired (exit `2`). Password and device authorization require HTTPS except for an explicitly local loopback backend.
+Missing or rejected credentials open a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
 
 Inside daemon `spawn_terminal` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, prefix `kdx_cli_`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` access is governed by the authorization matrix. Agent-scoped operations use the bound `(agentId, invocationId)`; `kodex agent sql` instead uses the public read-only query model. For ACP session history onboarding, use `kodex agent sql` to read `agent_timeline_preview_view`.
 
@@ -351,7 +333,7 @@ Inside daemon `spawn_terminal` shells, Kodex automatically injects `KODEX_BACKEN
    - `AU01–AU17` enforce a unique `X-Kodex-Protocol` before reading the request body or authenticating; missing, duplicate, or mismatched versions return `426 UPGRADE_REQUIRED`. `AU17` and `AU15` validate `X-Kodex-Protocol` → `Origin` → no `Authorization` / no active session → bounded body read → `admitFirstCommand` (`X-Kodex-Command-Nonce`), and execute with `admission.runAnonymous(cancelWithCaller = false)` so caller disconnect cancels only the wait.
    - Account email routes `G147–G149` (`GET /api/access/email`, `POST /api/access/email/code`, `POST /api/access/email/confirm`) are explicitly approved account-security exceptions: `OperatorCookie`/`OperatorBearer` only, rejecting `AgentCli` and `EnvironmentAgent`, excluded from `/api/cli`, enforcing `X-Kodex-Protocol`, Cookie same-origin/CSRF, `requiresExpectedSubject`, and `W`/`NeverReplay` on the two writes.
 3. Browser password, invitation acceptance, and fallback `FrontendClient` token login all set an `HttpOnly; SameSite=Strict` cookie (`kodex_session`, also `Secure` on HTTPS). The backend verifies `Origin` before upgrading cookie-authenticated `/rpc/v1` WebSockets.
-4. Browser sessions have full operator Web workbench access, but browser cookies cannot call the read-only SQL operations `queryAgentSql` (`G46`) and `getAgentSqlSchema` (`G47`). Both operations accept operator `FrontendClient` bearer tokens and active `AgentCli` bearer tokens.
+4. Browser sessions have full operator Session/TUI access, but browser cookies cannot call the read-only SQL operations `queryAgentSql` (`G46`) and `getAgentSqlSchema` (`G47`). Both operations accept operator `FrontendClient` bearer tokens and active `AgentCli` bearer tokens.
 5. `kodex-cloud-backend user reset-password --login alice` (username or email, plus `--pg-*` or `KODEX_PG_*`) replaces that user's password and revokes only their browser sessions. It does not revoke CLI or daemon device tokens.
 6. Register a passkey under **Settings → Access / Security** while connected directly to the backend in a browser. Existing credentials retain their stored handle bytes; new registrations advertise `name = username` and `displayName = display_name` with an opaque handle. Passkeys use the public hostname as their RP ID, so configure `--public-base-url` when serving through a reverse proxy and use the same hostname for subsequent sign-in.
 
@@ -377,5 +359,5 @@ Before marking cross-device acceptance complete, verify on **at least two physic
 
 1. Deploy `kodex-cloud-backend` over real HTTPS/WSS with a public CA certificate (for example via Caddy reverse proxy forwarding `X-Forwarded-Proto: https` with `--trusted-proxies` and `--public-base-url https://...`, or Direct TLS).
 2. Connect physical **Device A** (`kodex daemon run`) and physical **Device B** (`kodex daemon run`) and verify both appear `Online` via `GlobalRpc.getEnvironments` with distinct hostnames, workspaces, and context files.
-3. Open the Browser Wasm UI from two browsers or devices simultaneously (and run ordinary `kodex` CLI commands from a terminal); verify session persistence continuity and independence when one frontend disconnects.
+3. Open the Browser Wasm UI from one device and Native `kodex tui` from another device simultaneously; verify session persistence continuity and independence when one frontend disconnects.
 4. Exercise real shell execution, file patching, media read, host-bound `AgentCli` subagent/ask/schedule/MCP CLI commands, cancellation (`CancelCall`), mid-command network drop (no failover / no auto-replay), and live environment revocation (`GlobalRpc.revokeEnvironment`).

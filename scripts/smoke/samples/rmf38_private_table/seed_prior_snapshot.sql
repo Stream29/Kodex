@@ -85,21 +85,36 @@ BEGIN
     INSERT INTO agent_commits (agent_id, commit_index, part_index, commit_type, created_at, payload)
     VALUES
         (
-            v_agent1, 1, 0, 'IndexEvent.Steer', now(),
+            v_agent1, 1, 0, 'Snapshot.LlmSettings', now(),
+            jsonb_build_object(
+                'type', 'Snapshot.LlmSettings',
+                'cwd', jsonb_build_object('environmentId', v_env1, 'path', '/prior/old/cwd/t1'),
+                'runner', jsonb_build_object(
+                    'type', 'responses',
+                    'providerConfig', jsonb_build_object(
+                        'providerId', v_prov1,
+                        'model', 'smoke-model-a',
+                        'reasoningEffort', 'medium'
+                    )
+                )
+            )
+        ),
+        (
+            v_agent1, 2, 0, 'IndexEvent.Steer', now(),
             jsonb_build_object(
                 'type', 'IndexEvent.Steer.UserMessage',
                 'content', jsonb_build_array(jsonb_build_object('type', 'input_text', 'text', 'prior user prompt __PRIOR_MARKER__'))
             )
         ),
         (
-            v_agent1, 2, 0, 'AssistantMessage.Final', now(),
+            v_agent1, 3, 0, 'AssistantMessage.Final', now(),
             jsonb_build_object(
                 'type', 'AssistantMessage.Final',
                 'content', jsonb_build_array(jsonb_build_object('type', 'output_text', 'text', 'prior assistant reply __PRIOR_MARKER__'))
             )
         ),
         (
-            v_agent1, 3, 0, 'Completed.Success', now(),
+            v_agent1, 4, 0, 'Completed.Success', now(),
             jsonb_build_object('type', 'Completed.Success')
         );
 
@@ -127,14 +142,29 @@ BEGIN
     INSERT INTO agent_commits (agent_id, commit_index, part_index, commit_type, created_at, payload)
     VALUES
         (
-            v_agent2, 1, 0, 'IndexEvent.Steer', now(),
+            v_agent2, 1, 0, 'Snapshot.LlmSettings', now(),
+            jsonb_build_object(
+                'type', 'Snapshot.LlmSettings',
+                'cwd', jsonb_build_object('environmentId', v_env2, 'path', '/prior/old/cwd/t2'),
+                'runner', jsonb_build_object(
+                    'type', 'responses',
+                    'providerConfig', jsonb_build_object(
+                        'providerId', v_prov2,
+                        'model', 'smoke-model-a',
+                        'reasoningEffort', 'medium'
+                    )
+                )
+            )
+        ),
+        (
+            v_agent2, 2, 0, 'IndexEvent.Steer', now(),
             jsonb_build_object(
                 'type', 'IndexEvent.Steer.UserMessage',
                 'content', jsonb_build_array(jsonb_build_object('type', 'input_text', 'text', 'tenant2 contrast row __T2_CONTRAST__'))
             )
         ),
         (
-            v_agent2, 2, 0, 'Completed.Success', now(),
+            v_agent2, 3, 0, 'Completed.Success', now(),
             jsonb_build_object('type', 'Completed.Success')
         );
 END $$;

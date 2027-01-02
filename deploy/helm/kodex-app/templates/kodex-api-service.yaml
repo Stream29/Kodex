@@ -1,9 +1,8 @@
-{{- $selectorMode := include "kodex-app.apiServiceSelectorMode" . -}}
 apiVersion: v1
 kind: Service
 metadata:
   name: kodex-api
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kodex-api
     app.kubernetes.io/part-of: kodex
@@ -16,20 +15,13 @@ spec:
       targetPort: https
       nodePort: {{ int .Values.api.service.nodePort }}
   selector:
-{{- if eq $selectorMode "isolated" }}
-    {{ .Values.ingress.isolatedSelector.key }}: {{ .Values.ingress.isolatedSelector.value | quote }}
-{{- else if eq $selectorMode "l7" }}
     app.kubernetes.io/name: kodex-l7
-{{- else }}
-    app.kubernetes.io/name: kodex-api
-{{- end }}
-{{- if include "kodex-app.l7Enabled" . }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: kodex-api-headless
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kodex-api
     app.kubernetes.io/part-of: kodex
@@ -42,4 +34,3 @@ spec:
       targetPort: https
   selector:
     app.kubernetes.io/name: kodex-api
-{{- end }}

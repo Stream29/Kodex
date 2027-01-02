@@ -1,8 +1,0 @@
-apiVersion: v2
-name: kodex-migrate
-description: Kodex one-shot unidirectional SQL migration and Exact schema verification Job Chart (HU39 R3; rendered per operation step via helm template, never a long-lived Release or Helm hook).
-type: application
-version: 0.1.0
-annotations:
-  org.opencontainers.image.source: https://github.com/Stream29/Kodex
-  kodex.stream29.github.io/handoff-stage: h4-finalized

@@ -232,7 +232,7 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
             "and run online two-segment Exact + parity checks without writing). " +
             "For existing older schemas, take a consistent full backup and verify an isolated restore first, " +
             "upgrade offline sequentially by source version to v29, then run scripts/maintenance/v29-to-v30.sql, " +
-            "scripts/maintenance/v30-to-v31.py, scripts/maintenance/v31-to-v32.sql, and " +
+            "the archived v30-to-v31 step (see Git history), scripts/maintenance/v31-to-v32.sql, and " +
             "scripts/maintenance/v32-to-v33.sql (do not start services at intermediate v30, v31, or v32) " +
             "before verifying v$PostgresSchemaVersion."
 

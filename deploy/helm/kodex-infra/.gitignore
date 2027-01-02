@@ -1,3 +1,2 @@
-# Temporary whitelist staging directory populated only during packaging.
-# Never commit duplicated deploy/otel or deploy/k8s/capacity files here.
-/files/
+# Local chart packaging artifacts only. files/ holds the sole committed originals.
+*.tgz

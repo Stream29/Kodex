@@ -1,5 +1,5 @@
 {{- include "kodex-infra.validateNamespace" . -}}
-{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.otelCollector" "mode" .Values.observability.otelCollector.serviceAccountMode "image" .Values.observability.otelCollector.image) -}}
+{{- include "kodex-infra.validateImage" (dict "name" "observability.otelCollector" "image" .Values.observability.otelCollector.image) -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -47,9 +47,7 @@ spec:
         app.kubernetes.io/name: otel-collector
         app.kubernetes.io/part-of: kodex
     spec:
-      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.otelCollector.serviceAccountMode "legacyAutomountFalse" false)) }}
-      {{- . | nindent 6 }}
-      {{- end }}
+      {{- include "kodex-infra.workloadServiceAccount" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

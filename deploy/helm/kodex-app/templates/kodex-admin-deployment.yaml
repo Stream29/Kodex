@@ -1,20 +1,16 @@
-{{- include "kodex-app.validate" . -}}
 {{- if .Values.admin.enabled }}
-{{- $slot := include "kodex-app.adminReleaseSlot" . -}}
-{{- $rel := index .Values.releases $slot -}}
-{{- $jvm := default .Values.jvmDefaults $rel.jvm -}}
-{{- $presealEnabled := and (eq $rel.runtime "jvm") (not (kindIs "invalid" $rel.presealMount)) $rel.presealMount.admin -}}
-{{- $presealCli := and $presealEnabled $rel.presealMount.passCliFlags -}}
+{{- $img := include "kodex-app.requirePinnedImage" (dict "name" "admin" "image" .Values.admin.image) -}}
+{{- $jvm := default .Values.jvmDefaults.admin .Values.admin.jvm -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: kodex-admin
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: kodex-admin
     app.kubernetes.io/part-of: kodex
 spec:
-  replicas: {{ include "kodex-app.adminReplicas" . }}
+  replicas: {{ int .Values.admin.replicas }}
   strategy:
     type: Recreate
   selector:
@@ -26,34 +22,23 @@ spec:
         app.kubernetes.io/name: kodex-admin
         app.kubernetes.io/part-of: kodex
         kodex.stream29.github.io/role: admin
-{{- if not (kindIs "invalid" .Values.configInputs.admin) }}
-      annotations:
-        kodex.stream29.github.io/config-inputs-sha256: {{ .Values.configInputs.admin | quote }}
-{{- end }}
     spec:
-{{- if eq $rel.runtime "jvm" }}
       serviceAccountName: default
       automountServiceAccountToken: false
-{{- else if eq $rel.runtime "frozen-aot" }}
-{{- if not $rel.frozenAot.admin.omitServiceAccount }}
-      serviceAccountName: default
-{{- end }}
-{{- else }}
-{{- fail (printf "kodex-app: unsupported release runtime %q" $rel.runtime) }}
-{{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+{{- with (include "kodex-app.gateInitContainers" (dict "gate" .Values.admin.gate "image" $img "pullPolicy" .Values.admin.imagePullPolicy)) }}
+{{- . | nindent 6 }}
+{{- end }}
       containers:
         - name: kodex-admin
-          image: {{ include "kodex-app.imageRef" (dict "runtime" $rel.runtime "image" $rel.images.admin) | quote }}
-          imagePullPolicy: {{ $rel.images.admin.pullPolicy }}
+          image: {{ $img | quote }}
+          imagePullPolicy: {{ .Values.admin.imagePullPolicy }}
           args:
-{{- if eq $rel.runtime "jvm" }}
-{{- include "kodex-app.jvmAdminArgs" $jvm.admin | nindent 12 }}
-{{- end }}
+{{- include "kodex-app.jvmAdminArgs" $jvm | nindent 12 }}
             - serve
             - --host
             - 0.0.0.0
@@ -65,7 +50,7 @@ spec:
             - --admin-token-file
             - /run/secrets/admin/admin_token
             - --pg-host
-            - {{ .Values.postgres.host }}
+            - {{ include "kodex-app.postgresHost" . }}
             - --pg-port
             - {{ .Values.postgres.port | toString | quote }}
             - --pg-database
@@ -75,13 +60,7 @@ spec:
             - --pg-pool-max-size
             - {{ .Values.admin.pgPoolMaxSize | toString | quote }}
             - --redis-uri
-            - {{ .Values.redis.uri }}
-{{- if $presealCli }}
-            - --preseal-file
-            - /run/kodex/migration-directive/directive.json
-            - --preseal-status-file
-            - /var/lib/kodex-migration/status.json
-{{- end }}
+            - {{ include "kodex-app.redisUri" . }}
           ports:
             - name: http
               containerPort: {{ int .Values.admin.port }}
@@ -96,33 +75,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.app }}
                   key: KODEX_REDIS_PASSWORD
-{{- if .Values.admin.commandAdmissionNamespaceEnvEnabled }}
-            - name: KODEX_COMMAND_ADMISSION_NAMESPACE
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.runtimeConfigMap }}
-                  key: KODEX_COMMAND_ADMISSION_NAMESPACE
-                  optional: true
-{{- end }}
-{{- if eq $rel.runtime "frozen-aot" }}
-            - name: KODEX_TURN_KEY_PREFIX
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ .Values.runtimeConfigMap }}
-                  key: KODEX_TURN_KEY_PREFIX
-{{- else }}
-            - name: KODEX_TURN_KEY_PREFIX
-              value: {{ $rel.turnKeys.turnKeyPrefix | quote }}
-{{- if not (kindIs "invalid" $rel.turnKeys.admissionKeyPrefix) }}
-            - name: KODEX_TURN_ADMISSION_KEY_PREFIX
-              value: {{ $rel.turnKeys.admissionKeyPrefix | quote }}
-{{- end }}
-{{- end }}
-{{- if $presealEnabled }}
-            - name: KODEX_PRESEAL_FILE
-              value: /run/kodex/migration-directive/directive.json
-            - name: KODEX_PRESEAL_STATUS_FILE
-              value: /var/lib/kodex-migration/status.json
+{{- include "kodex-app.turnKeysEnv" (dict "root" . "turnKeys" .Values.admin.turnKeys "includeEnvTerminal" false "includeAdmFromCm" .Values.admin.commandAdmissionNamespaceEnvEnabled) | nindent 12 }}
+{{- with (include "kodex-app.gateEnv" .Values.admin.gate) }}
+{{- . | nindent 12 }}
 {{- end }}
           startupProbe:
             httpGet:
@@ -162,40 +117,23 @@ spec:
             - name: admin-token
               mountPath: /run/secrets/admin
               readOnly: true
-{{- if eq $rel.runtime "jvm" }}
             - name: kodex-home
               mountPath: /var/lib/kodex
-{{- end }}
             - name: tmp
               mountPath: /tmp
-{{- if $presealEnabled }}
-            - name: migration-directive
-              mountPath: /run/kodex/migration-directive
-              readOnly: true
-            - name: migration-state
-              mountPath: /var/lib/kodex-migration
+{{- with (include "kodex-app.gateVolumeMounts" .Values.admin.gate) }}
+{{- . | nindent 12 }}
 {{- end }}
       volumes:
         - name: admin-token
           secret:
             secretName: {{ .Values.secrets.admin }}
             defaultMode: 0440
-{{- if eq $rel.runtime "jvm" }}
         - name: kodex-home
           emptyDir: {}
-{{- end }}
         - name: tmp
           emptyDir: {}
-{{- if $presealEnabled }}
-        - name: migration-directive
-          configMap:
-            name: {{ .Values.preseal.configMapName }}
-            defaultMode: 0444
-            items:
-              - key: directive.json
-                path: directive.json
-        - name: migration-state
-          emptyDir:
-            sizeLimit: {{ .Values.preseal.stateVolumeSizeLimit }}
+{{- with (include "kodex-app.gateVolumes" (dict "root" . "gate" .Values.admin.gate)) }}
+{{- . | nindent 8 }}
 {{- end }}
 {{- end }}

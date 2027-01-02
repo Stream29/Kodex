@@ -1,9 +1,6 @@
 # Baseline non-private defaults for kodex-infra.
-# Environment-specific files (environments/production/infra/values-prod.yaml,
-# environments/rehearsal/infra/values-rehearsal.yaml, and per-operation
-# release-values.yaml) must explicitly provide node affinity, host paths,
-# runtime URLs/proxies, PostgreSQL database/probe mode, Redis save/ACL state,
-# probe hostAliases/samplers, expected topology, and resource budgets.
+# All seven workload images default to null and MUST be supplied as pinned
+# @sha256:<64-hex> digests by CURRENT or 2A test values before rendering.
 
 storage:
   nodeHostname: "k3s-node"
@@ -30,10 +27,12 @@ runtimeConfig:
   trustedProxies: "127.0.0.1/32"
   deploymentEnvironment: "production"
   otelEnabled: true
-  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  # null derives https://collector.<.Release.Namespace>.svc.cluster.local:4318 dynamically.
+  otelExporterOtlpEndpoint: null
   otelRootSampleRatio: "1.0"
   jfrProfilingEnabled: false
-  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  # null derives https://kodex-api.<.Release.Namespace>.svc.cluster.local:8443 dynamically.
+  probeBaseUrl: null
   httpProxy: ""
   httpsProxy: ""
   noProxy: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
@@ -49,12 +48,8 @@ postgres:
   # "postgres" switches startup/readiness/liveness probes together to `-d postgres`.
   probeDatabase: null
   secretName: "kodex-postgres-secret"
-  # "legacy" preserves existing PodTemplate without adding ServiceAccount fields
-  # for zero-diff adoption; "hardened" adds serviceAccountName: default,
-  # automountServiceAccountToken: false, and requires a pinned @sha256 digest.
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 60
-  image: "postgres:17-bookworm"
+  image: null
   imagePullPolicy: "IfNotPresent"
   config:
     sharedBuffers: "384MB"
@@ -89,9 +84,8 @@ postgres:
 
 redis:
   appSecretName: "kodex-app-secrets"
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 30
-  image: "redis:8-alpine"
+  image: null
   imagePullPolicy: "IfNotPresent"
   config:
     maxmemory: "256mb"
@@ -131,16 +125,12 @@ observability:
     apiReplicas: 2
     workerReplicas: 1
     redisProbe: false
-  tls:
-    # When true, creates ConfigMap/kodex-expected-tls and adds kodex-tls.yaml to Grafana alerting.
-    rulesEnabled: false
   capacity:
     # Rule-before-collector gate: enable rulesEnabled before probeSamplerEnabled.
     rulesEnabled: false
     probeSamplerEnabled: false
   otelCollector:
-    serviceAccountMode: "legacy"
-    image: "otel/opentelemetry-collector-contrib:0.132.0"
+    image: null
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-secrets"
     tailSampling:
@@ -161,8 +151,7 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 3
   prometheus:
-    serviceAccountMode: "legacy"
-    image: "prom/prometheus:v3.5.3"
+    image: null
     imagePullPolicy: "IfNotPresent"
     retentionTime: "30d"
     retentionSize: "2GB"
@@ -182,8 +171,7 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   tempo:
-    serviceAccountMode: "legacy"
-    image: "grafana/tempo:2.9.2"
+    image: null
     imagePullPolicy: "IfNotPresent"
     resources:
       requests:
@@ -201,10 +189,7 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   grafana:
-    # "legacy" keeps existing automountServiceAccountToken: false without serviceAccountName;
-    # "hardened" adds serviceAccountName: default and requires a pinned @sha256 digest.
-    serviceAccountMode: "legacy"
-    image: "grafana/grafana:12.3.6"
+    image: null
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-grafana-secret"
     resources:
@@ -223,25 +208,26 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   probe:
-    serviceAccountMode: "legacy"
-    image: "python:3.13.12-alpine3.23"
+    image: null
     imagePullPolicy: "IfNotPresent"
     hostAliases: []
     redis:
       enabled: false
+      # null derives redis.<.Release.Namespace>.svc.cluster.local dynamically.
+      host: null
       secretName: "kodex-redis-probe"
     privateCa:
-      # Optional public CA ConfigMap projection via SSL_CERT_FILE (for isolated rehearsal).
+      # Optional private CA ConfigMap projection via KODEX_PROBE_CA_FILE.
       enabled: false
       configMapName: null
       key: null
     resources:
       requests:
         cpu: "50m"
-        memory: "32Mi"
+        memory: "96Mi"
       limits:
         cpu: "500m"
-        memory: "64Mi"
+        memory: "192Mi"
     probes:
       readiness:
         periodSeconds: 10

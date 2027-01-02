@@ -1,22 +1,8 @@
-# Layer 2 non-secret production environment baseline for `kodex-infra`.
-# Three-layer merge contract (H2.2):
-#   1. kodex-infra/values.yaml                                (packaged chart defaults)
-#   2. environments/production/infra/values-prod.yaml         (this file; never packaged into chart .tgz)
-#   3. <OP_ID>/inputs/release-values.yaml                     (H3 per-operation live-verified / approved inputs)
-#
-# Boundaries:
-# - No secrets, real private identities, forged @sha256 digests, or live-only ClusterIPs / Tailnet FQDNs here.
-# - Null-default Layer 1 fields (runtimeConfig.commandAdmissionNamespace, postgres.probeDatabase,
-#   observability.probe.privateCa.{configMapName,key}) are intentionally omitted here so Helm v3
-#   coalesceTables preserves their Layer 1 null values without deleting schema-required keys.
-# - Window-1 adoption uses serviceAccountMode: "legacy" and probeDatabase: null (inherited) for zero-diff
-#   takeover of existing objects. Hardening to serviceAccountMode: "hardened" (with pinned @sha256 digests)
-#   or switching postgres.probeDatabase to "postgres" happens only in an independently approved `infra-upgrade`
-#   Layer 3 release-values.yaml.
-# - Live-verified cluster overrides (such as actual KODEX_TRUSTED_PROXIES for the active ingress mode,
-#   live outbound proxy URIs, Tailnet probeBaseUrl + kodex-api ClusterIP hostAliases, active Redis probe ACL
-#   or non-empty save rules, and active TLS/capacity rule flags) MUST be supplied in Layer 3 release-values.yaml
-#   from live readback rather than assumed statically here.
+# Production non-secret environment baseline for `kodex-infra`.
+# Usage: helm upgrade --install kodex-infra ./deploy/helm/kodex-infra -n kodex \
+#   -f ./deploy/helm/environments/production/infra/values-prod.yaml -f CURRENT.yaml
+# All seven workload images MUST be pinned @sha256:<64-hex> digests in CURRENT.yaml
+# (approved linux/amd64 upstream digests + U3 read-back probe digest).
 
 storage:
   # Canonical k3s node hostname from Kodex/deploy/k8s/storage.yaml; H3 verifies live PV nodeAffinity before adoption.
@@ -48,12 +34,12 @@ runtimeConfig:
   trustedProxies: "127.0.0.1/32"
   deploymentEnvironment: "production"
   otelEnabled: true
-  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  otelExporterOtlpEndpoint: null
   otelRootSampleRatio: "1.0"
   jfrProfilingEnabled: false
   # In-cluster Service DNS baseline; if live probe targets a TLS SAN on kodex-tailnet-tls,
   # Layer 3 release-values.yaml overrides probeBaseUrl together with observability.probe.hostAliases.
-  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  probeBaseUrl: null
   # Explicit host proxy URIs (if configured on the live host) are supplied in Layer 3 release-values.yaml.
   httpProxy: ""
   httpsProxy: ""
@@ -63,14 +49,9 @@ runtimeConfig:
   # commandAdmissionNamespace inherits null from Layer 1 (omitted from ConfigMap unless explicitly approved).
 
 postgres:
-  # Non-secret database name; H3 verifies exact match with POSTGRES_DB in kodex-postgres-secret via approved receipt.
   database: "kodex"
-  # probeDatabase inherits null from Layer 1 (keeps `-d "$POSTGRES_DB"` on all 3 probes for Window-1 adoption).
-  # Switch to "postgres" only in a dedicated pre-migration `infra-upgrade` Layer 3 release-values.yaml.
   secretName: "kodex-postgres-secret"
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 60
-  image: "postgres:17-bookworm"
   imagePullPolicy: "IfNotPresent"
   config:
     sharedBuffers: "384MB"
@@ -105,9 +86,7 @@ postgres:
 
 redis:
   appSecretName: "kodex-app-secrets"
-  serviceAccountMode: "legacy"
   terminationGracePeriodSeconds: 30
-  image: "redis:8-alpine"
   imagePullPolicy: "IfNotPresent"
   config:
     maxmemory: "256mb"
@@ -148,16 +127,11 @@ observability:
     apiReplicas: 2
     workerReplicas: 1
     redisProbe: false
-  tls:
-    # Optional k3s-only TLS expected/alerting rules; enable in Layer 3 only when active/approved in production.
-    rulesEnabled: false
   capacity:
     # Rule-before-collector gate: rulesEnabled must be enabled before probeSamplerEnabled.
     rulesEnabled: false
     probeSamplerEnabled: false
   otelCollector:
-    serviceAccountMode: "legacy"
-    image: "otel/opentelemetry-collector-contrib:0.132.0"
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-secrets"
     tailSampling:
@@ -178,8 +152,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 3
   prometheus:
-    serviceAccountMode: "legacy"
-    image: "prom/prometheus:v3.5.3"
     imagePullPolicy: "IfNotPresent"
     retentionTime: "30d"
     retentionSize: "2GB"
@@ -199,8 +171,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   tempo:
-    serviceAccountMode: "legacy"
-    image: "grafana/tempo:2.9.2"
     imagePullPolicy: "IfNotPresent"
     resources:
       requests:
@@ -218,9 +188,6 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   grafana:
-    # "legacy" keeps existing automountServiceAccountToken: false without adding serviceAccountName.
-    serviceAccountMode: "legacy"
-    image: "grafana/grafana:12.3.6"
     imagePullPolicy: "IfNotPresent"
     secretName: "kodex-otel-grafana-secret"
     resources:
@@ -239,25 +206,21 @@ observability:
         periodSeconds: 20
         timeoutSeconds: 5
   probe:
-    serviceAccountMode: "legacy"
-    image: "python:3.13.12-alpine3.23"
     imagePullPolicy: "IfNotPresent"
-    # Never hardcode live or example kodex-api ClusterIP / private Tailnet hostnames here;
-    # Layer 3 release-values.yaml injects the live Service ClusterIP hostAlias if active on cluster.
+    # Supply pinned linux/amd64 probe digest and optional hostAliases in CURRENT.yaml.
     hostAliases: []
     redis:
       enabled: false
       secretName: "kodex-redis-probe"
     privateCa:
-      # configMapName and key inherit null from Layer 1 when disabled.
       enabled: false
     resources:
       requests:
         cpu: "50m"
-        memory: "32Mi"
+        memory: "96Mi"
       limits:
         cpu: "500m"
-        memory: "64Mi"
+        memory: "192Mi"
     probes:
       readiness:
         periodSeconds: 10
