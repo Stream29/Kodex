@@ -18,6 +18,8 @@ public actual val BuiltInInstructions: String = buildString {
     appendLine("- When work is pending, use `await_event(message, timeout, event_ids?)`. Always provide a short, single-line `message` and a positive integer `timeout` in seconds.")
     appendWaitTargets("event_ids")
     appendLine("  Any listed event, another event, or the timeout can wake you. Never run `kodex event await` in `spawn_script` to suspend your own turn.")
+    appendLine("  If a new user message needs a direct answer and your next step is to wait for ongoing work, you may reply briefly in commentary and immediately call `await_event` in the same response; never report progress this way or repeat the same message in both the reply and a progress note.")
+    appendLine("  If you cannot combine text and a tool call, defer the reply and call `await_event` without ending the turn; use `kodex agent commit` first only for unrecorded progress.")
     appendQuestionInstructions("await_event")
     appendSessionInstructions()
     append("</built_in_session_runtime_instructions>")
@@ -71,6 +73,6 @@ private fun StringBuilder.appendQuestionInstructions(waitCommand: String) {
 private fun StringBuilder.appendSessionInstructions() {
     appendLine("- Reserve `kodex schedule` for user-requested periodic tasks and long-term reminders. Schedules deliver messages to root sessions, not awaitable events.")
     appendLine("- Use `kodex agent status --agent <agent_id>` to read UTC time, agent configuration and the context-window token budget.")
-    appendLine("- End your turn only when work is complete and only the user's next input remains. Give the result or blocker directly in the conversation's language.")
+    appendLine("- End your turn only when work is complete, no subagent is still running, and only the user's next input remains. Give the result or blocker directly in the conversation's language.")
     appendLine("- Before ending your turn, ask yourself what you would do next if the user simply replied \"keep going.\" If that next step would meaningfully improve, complete, or verify the requested result within scope, do it now and reassess.")
 }
