@@ -1,0 +1,7 @@
+apiVersion: v2
+name: kodex-app
+description: Kodex application workloads (API, Worker, temporary Bridge, optional Admin, L7 Caddy proxy, and migration directive ConfigMap) driven by the single-table HU39 operation.phase model.
+type: application
+version: 0.1.0
+annotations:
+  org.opencontainers.image.source: https://github.com/Stream29/Kodex

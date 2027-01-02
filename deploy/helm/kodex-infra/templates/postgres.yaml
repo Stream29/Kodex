@@ -1,0 +1,136 @@
+{{- include "kodex-infra.validatePostgres" . -}}
+{{- $probeCmd := include "kodex-infra.postgresProbeCommand" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: kodex
+spec:
+  clusterIP: None
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+  selector:
+    app.kubernetes.io/name: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: kodex
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.postgres.serviceAccountMode "legacyAutomountFalse" false)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ int .Values.postgres.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          imagePullPolicy: {{ .Values.postgres.imagePullPolicy }}
+          args:
+            - -c
+            - {{ printf "shared_buffers=%s" .Values.postgres.config.sharedBuffers }}
+            - -c
+            - {{ printf "work_mem=%s" .Values.postgres.config.workMem }}
+            - -c
+            - {{ printf "max_connections=%d" (int .Values.postgres.config.maxConnections) }}
+            - -c
+            - {{ printf "effective_cache_size=%s" .Values.postgres.config.effectiveCacheSize }}
+            - -c
+            - {{ printf "wal_level=%s" .Values.postgres.config.walLevel }}
+            - -c
+            - {{ printf "max_wal_size=%s" .Values.postgres.config.maxWalSize }}
+            - -c
+            - {{ printf "listen_addresses=%s" .Values.postgres.config.listenAddresses }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.secretName }}
+                  key: POSTGRES_DB
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.secretName }}
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.secretName }}
+                  key: POSTGRES_PASSWORD
+          resources:
+            {{- include "kodex-infra.resources" .Values.postgres.resources | nindent 12 }}
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - {{ $probeCmd }}
+            periodSeconds: {{ int .Values.postgres.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ int .Values.postgres.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ int .Values.postgres.probes.startup.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - {{ $probeCmd }}
+            periodSeconds: {{ int .Values.postgres.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.postgres.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ int .Values.postgres.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - {{ $probeCmd }}
+            initialDelaySeconds: {{ int .Values.postgres.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.postgres.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.postgres.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ int .Values.postgres.probes.liveness.failureThreshold }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: postgres-data
+          persistentVolumeClaim:
+            claimName: postgres-data
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.postgres.dshmSizeLimit }}

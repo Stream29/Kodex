@@ -1,0 +1,285 @@
+{
+  "format": "kodex-helm-packaging/v1",
+  "baseline": {
+    "planningBaseline": "HU39 R3 (0.23.9 / PG33 live adoption -> 0.23.10 JVM first rolling -> 0.24.0+ unified engine)",
+    "note": "Official Helm 3.20.2 binary checksums remain fail-closed null until externally verified and locked per host."
+  },
+  "pinnedHelm": {
+    "version": "3.20.2",
+    "driver": "configmap",
+    "paths": {
+      "darwin/arm64": "/Users/stream/.local/lib/kodex-deploy/bin/helm-3.20.2",
+      "linux/amd64": "/home/stream/.local/lib/kodex-deploy/bin/helm-3.20.2"
+    },
+    "officialBinarySha256": {
+      "darwin/arm64": null,
+      "linux/amd64": null
+    },
+    "forbidPathFallback": true,
+    "forbidPlugins": true
+  },
+  "oci": {
+    "productionRegistry": "ghcr.io/stream29",
+    "chartPathPrefix": "charts",
+    "sourceAnnotationKey": "org.opencontainers.image.source",
+    "sourceAnnotationValue": "https://github.com/Stream29/Kodex",
+    "expectedMediaTypes": {
+      "manifest": "application/vnd.oci.image.manifest.v1+json",
+      "config": "application/vnd.cncf.helm.config.v1+json",
+      "layer": "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+    }
+  },
+  "rejectionRules": {
+    "forbiddenSubtrees": [
+      "access",
+      "environments",
+      "charts",
+      ".git",
+      ".ssh",
+      ".aws",
+      ".kube",
+      ".kodex"
+    ],
+    "forbiddenFileNames": [
+      "decision.sh",
+      ".env",
+      ".netrc",
+      ".npmrc",
+      ".git-credentials",
+      ".DS_Store",
+      ".gitignore",
+      ".helmignore",
+      "allowed_signers",
+      "kubeconfig",
+      "app.kubeconfig",
+      "infra.kubeconfig",
+      "values-prod.yaml",
+      "values-rehearsal.yaml",
+      "release-values.yaml",
+      "smtp.json",
+      "smtp-config.json",
+      "shadow",
+      "gshadow",
+      "id_rsa",
+      "id_ed25519",
+      "id_ecdsa",
+      "release.json.sig",
+      "plan.json.sig"
+    ],
+    "forbiddenExtensions": [
+      ".pem",
+      ".key",
+      ".p12",
+      ".pfx",
+      ".jks",
+      ".keystore",
+      ".kdbx",
+      ".sig",
+      ".kubeconfig",
+      ".swp",
+      ".bak",
+      ".tmp",
+      ".orig"
+    ]
+  },
+  "charts": {
+    "infra": {
+      "chartName": "kodex-infra",
+      "dir": "kodex-infra",
+      "requiresH4Handoff": false,
+      "allowedNonPackagedRepoFiles": [
+        ".gitignore",
+        ".helmignore"
+      ],
+      "chartFiles": [
+        "Chart.yaml",
+        "templates/_helpers.tpl",
+        "templates/grafana.yaml",
+        "templates/observability-configmaps.yaml",
+        "templates/otel-collector.yaml",
+        "templates/postgres.yaml",
+        "templates/probe.yaml",
+        "templates/prometheus.yaml",
+        "templates/redis.yaml",
+        "templates/runtime-config.yaml",
+        "templates/storage.yaml",
+        "templates/tempo.yaml",
+        "values.schema.json",
+        "values.yaml"
+      ],
+      "stagedSourceFiles": [
+        {
+          "group": "base",
+          "source": "deploy/otel/otel-collector-config.yaml",
+          "target": "files/otel/otel-collector-config.yaml",
+          "size": 7459,
+          "sha256": "f1818e9d0cb55dca5534e4cfb05aa9520f4947ee06ca2ebb4e06fad04432010a"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/prometheus.yml",
+          "target": "files/otel/prometheus.yml",
+          "size": 800,
+          "sha256": "9dff690b8cf67a251dbbd1ac1d6c50ce9246554ea0f31a558406b63def8bf04d"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/alerts/kodex-alerts.yml",
+          "target": "files/otel/alerts/kodex-alerts.yml",
+          "size": 31566,
+          "sha256": "6d51c8b285e493ad88e9cf20bc62ee434e370442f175e395279d9f008f057726"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/tempo.yaml",
+          "target": "files/otel/tempo.yaml",
+          "size": 705,
+          "sha256": "d65bdcaa1179e366886d7614534380ca951eb04601986b8548a96da4b2eb75f4"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/scripts/probe-kodex.py",
+          "target": "files/otel/scripts/probe-kodex.py",
+          "size": 21986,
+          "sha256": "7b998a5a9053ac9ce8ca4d66b6dbd8808cebb619d765cb479351f08196cdd5a2"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/grafana/provisioning/alerting/kodex.yaml",
+          "target": "files/otel/grafana/provisioning/alerting/kodex.yaml",
+          "size": 8880,
+          "sha256": "42ab43ea97c2ffa0ca4f0264ba83705bb38d52933b438a8d030cf43d5d55a848"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/grafana/provisioning/dashboards/kodex.yaml",
+          "target": "files/otel/grafana/provisioning/dashboards/kodex.yaml",
+          "size": 167,
+          "sha256": "5f2a0a747b288f101aea7a4e8656bf6e82506de3326d6ac199ecf8a63d58ce57"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/grafana/provisioning/datasources/prometheus.yaml",
+          "target": "files/otel/grafana/provisioning/datasources/prometheus.yaml",
+          "size": 413,
+          "sha256": "65ed75a993e4c851e6844dc731a19267695704079233dbef109189bf043b26a1"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/grafana/provisioning/datasources/tempo.yaml",
+          "target": "files/otel/grafana/provisioning/datasources/tempo.yaml",
+          "size": 151,
+          "sha256": "98a4c687123fc0e9033aae61bcea4442e6f80a1ddce667db157465156a83e853"
+        },
+        {
+          "group": "base",
+          "source": "deploy/otel/grafana/dashboards/kodex-phase1.json",
+          "target": "files/otel/grafana/dashboards/kodex-phase1.json",
+          "size": 24876,
+          "sha256": "7b277078da793a6182f2e1c6196b3bbb9780910ca70d415985cdeb8e290d448c"
+        },
+        {
+          "group": "optional_tls",
+          "source": "deploy/otel/k3s-only/kodex-expected-tls.yml",
+          "target": "files/otel/k3s-only/kodex-expected-tls.yml",
+          "size": 4650,
+          "sha256": "18b1a5bc4c8c4823e076358ab65b13574ec1d9440ed8bc736f8c7da56e6f0a85"
+        },
+        {
+          "group": "optional_tls",
+          "source": "deploy/otel/k3s-only/kodex-tls.yaml",
+          "target": "files/otel/k3s-only/kodex-tls.yaml",
+          "size": 3189,
+          "sha256": "826bb5df923d7ba4da12e306888c6a8b26cbd99ece1635e3434c92ff89f52c03"
+        },
+        {
+          "group": "optional_capacity",
+          "source": "deploy/k8s/capacity/kodex-expected-capacity.yml",
+          "target": "files/k8s/capacity/kodex-expected-capacity.yml",
+          "size": 6905,
+          "sha256": "d5bb01c1186709765ec1d58da2a70ac8fdcfd883502eeba169ff22b2d5848ebd"
+        },
+        {
+          "group": "optional_capacity",
+          "source": "deploy/k8s/capacity/grafana.yaml",
+          "target": "files/k8s/capacity/grafana.yaml",
+          "size": 2655,
+          "sha256": "fbcffb1520f96683a0ef765d799e444e7ffe1339a6beb3cab06c37deaa0dc892"
+        }
+      ]
+    },
+    "app": {
+      "chartName": "kodex-app",
+      "dir": "kodex-app",
+      "requiresH4Handoff": false,
+      "allowedNonPackagedRepoFiles": [],
+      "chartFiles": [
+        "Chart.yaml",
+        "templates/_helpers.tpl",
+        "templates/kodex-admin-deployment.yaml",
+        "templates/kodex-admin-networkpolicy.yaml",
+        "templates/kodex-admin-service.yaml",
+        "templates/kodex-api-deployment.yaml",
+        "templates/kodex-api-service.yaml",
+        "templates/kodex-bridge-deployment.yaml",
+        "templates/kodex-bridge-service.yaml",
+        "templates/kodex-l7-configmap.yaml",
+        "templates/kodex-l7-deployment.yaml",
+        "templates/kodex-l7-networkpolicies.yaml",
+        "templates/kodex-preseal-configmap.yaml",
+        "templates/kodex-worker-deployment.yaml",
+        "templates/kodex-worker-service.yaml",
+        "templates/validate.yaml",
+        "values.schema.json",
+        "values.yaml"
+      ],
+      "stagedSourceFiles": []
+    },
+    "migrate": {
+      "chartName": "kodex-migrate",
+      "dir": "kodex-migrate",
+      "requiresH4Handoff": false,
+      "allowedNonPackagedRepoFiles": [],
+      "skeletonFiles": [
+        "Chart.yaml",
+        "templates/_helpers.tpl",
+        "templates/validate.yaml",
+        "values.schema.json",
+        "values.yaml"
+      ],
+      "h4FinalizedChartFiles": [
+        "Chart.yaml",
+        "driver/driver.sh",
+        "templates/_helpers.tpl",
+        "templates/material-configmap.yaml",
+        "templates/sql-job.yaml",
+        "templates/validate.yaml",
+        "templates/verify-job.yaml",
+        "values.schema.json",
+        "values.yaml"
+      ],
+      "h4FinalizationGate": {
+        "handoffAnnotationKey": "kodex.stream29.github.io/handoff-stage",
+        "forbiddenHandoffTokens": [
+          "h2-skeleton-awaiting-h4",
+          "skeleton",
+          "awaiting-h4"
+        ],
+        "forbiddenValidateSubstrings": [
+          "H2 skeleton only",
+          "before H4 handoff completes"
+        ],
+        "requiredBaseFiles": [
+          "Chart.yaml",
+          "driver/driver.sh",
+          "templates/_helpers.tpl",
+          "templates/validate.yaml",
+          "values.schema.json",
+          "values.yaml"
+        ],
+        "requiredAdditionalTemplateMinCount": 3
+      },
+      "stagedSourceFiles": []
+    }
+  }
+}

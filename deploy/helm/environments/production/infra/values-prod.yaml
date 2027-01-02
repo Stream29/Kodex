@@ -1,0 +1,268 @@
+# Layer 2 non-secret production environment baseline for `kodex-infra`.
+# Three-layer merge contract (H2.2):
+#   1. kodex-infra/values.yaml                                (packaged chart defaults)
+#   2. environments/production/infra/values-prod.yaml         (this file; never packaged into chart .tgz)
+#   3. <OP_ID>/inputs/release-values.yaml                     (H3 per-operation live-verified / approved inputs)
+#
+# Boundaries:
+# - No secrets, real private identities, forged @sha256 digests, or live-only ClusterIPs / Tailnet FQDNs here.
+# - Null-default Layer 1 fields (runtimeConfig.commandAdmissionNamespace, postgres.probeDatabase,
+#   observability.probe.privateCa.{configMapName,key}) are intentionally omitted here so Helm v3
+#   coalesceTables preserves their Layer 1 null values without deleting schema-required keys.
+# - Window-1 adoption uses serviceAccountMode: "legacy" and probeDatabase: null (inherited) for zero-diff
+#   takeover of existing objects. Hardening to serviceAccountMode: "hardened" (with pinned @sha256 digests)
+#   or switching postgres.probeDatabase to "postgres" happens only in an independently approved `infra-upgrade`
+#   Layer 3 release-values.yaml.
+# - Live-verified cluster overrides (such as actual KODEX_TRUSTED_PROXIES for the active ingress mode,
+#   live outbound proxy URIs, Tailnet probeBaseUrl + kodex-api ClusterIP hostAliases, active Redis probe ACL
+#   or non-empty save rules, and active TLS/capacity rule flags) MUST be supplied in Layer 3 release-values.yaml
+#   from live readback rather than assumed statically here.
+
+storage:
+  # Canonical k3s node hostname from Kodex/deploy/k8s/storage.yaml; H3 verifies live PV nodeAffinity before adoption.
+  nodeHostname: "xiaoxin-ubuntu"
+  volumes:
+    postgres:
+      hostPath: "/var/lib/kodex-k3s/postgres"
+      capacity: "64Gi"
+    redis:
+      hostPath: "/var/lib/kodex-k3s/redis"
+      capacity: "8Gi"
+    prometheus:
+      hostPath: "/var/lib/kodex-k3s/otel-prometheus"
+      capacity: "8Gi"
+    tempo:
+      # Backed by a dedicated hard-quota mount on the host (WAL + blocks share the 4Gi cap).
+      hostPath: "/var/lib/kodex-k3s/otel-tempo"
+      capacity: "4Gi"
+    grafana:
+      hostPath: "/var/lib/kodex-k3s/otel-grafana"
+      capacity: "2Gi"
+
+runtimeConfig:
+  publicBaseUrl: "https://kodex.stream0.top"
+  publicStaticBaseUrl: "https://assets.kodex.stream0.top"
+  # Fail-closed loopback baseline; Layer 3 release-values.yaml MUST supply the verified CIDR set
+  # matching the active ingress mode (authorized edge CIDR in direct mode; allocatable Pod IPAM CIDRs
+  # only after kodex-api-from-l7 isolation is enforced in l7 mode).
+  trustedProxies: "127.0.0.1/32"
+  deploymentEnvironment: "production"
+  otelEnabled: true
+  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  otelRootSampleRatio: "1.0"
+  jfrProfilingEnabled: false
+  # In-cluster Service DNS baseline; if live probe targets a TLS SAN on kodex-tailnet-tls,
+  # Layer 3 release-values.yaml overrides probeBaseUrl together with observability.probe.hostAliases.
+  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  # Explicit host proxy URIs (if configured on the live host) are supplied in Layer 3 release-values.yaml.
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
+  turnKeyPrefix: "kodex:v7:turn"
+  redisAppendOnly: "yes"
+  # commandAdmissionNamespace inherits null from Layer 1 (omitted from ConfigMap unless explicitly approved).
+
+postgres:
+  # Non-secret database name; H3 verifies exact match with POSTGRES_DB in kodex-postgres-secret via approved receipt.
+  database: "kodex"
+  # probeDatabase inherits null from Layer 1 (keeps `-d "$POSTGRES_DB"` on all 3 probes for Window-1 adoption).
+  # Switch to "postgres" only in a dedicated pre-migration `infra-upgrade` Layer 3 release-values.yaml.
+  secretName: "kodex-postgres-secret"
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 60
+  image: "postgres:17-bookworm"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    sharedBuffers: "384MB"
+    workMem: "2MB"
+    maxConnections: 80
+    effectiveCacheSize: "1GB"
+    walLevel: "logical"
+    maxWalSize: "2GB"
+    listenAddresses: "*"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "768Mi"
+    limits:
+      cpu: "3"
+      memory: "1536Mi"
+  dshmSizeLimit: "256Mi"
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 24
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+redis:
+  appSecretName: "kodex-app-secrets"
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 30
+  image: "redis:8-alpine"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    maxmemory: "256mb"
+    maxmemoryPolicy: "noeviction"
+    appendonly: "yes"
+    appendfsync: "everysec"
+    # Matches deploy/k8s/redis.yaml; if pre-Gate-A live redis.conf omits this directive, align before adoption.
+    aofUseRdbPreamble: "yes"
+    autoAofRewritePercentage: 100
+    autoAofRewriteMinSize: "64mb"
+    # Explicit empty list renders `save ""` (matching deploy/k8s/redis.yaml); override in Layer 3 only if live differs.
+    save: []
+  # Gate A must precede Gate B (observability.probe.redis.enabled); align with live readback in Layer 3.
+  probeAcl:
+    enabled: false
+    secretName: "kodex-redis-probe"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "1"
+      memory: "768Mi"
+  probes:
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+observability:
+  expectedTopology:
+    apiReplicas: 2
+    workerReplicas: 1
+    redisProbe: false
+  tls:
+    # Optional k3s-only TLS expected/alerting rules; enable in Layer 3 only when active/approved in production.
+    rulesEnabled: false
+  capacity:
+    # Rule-before-collector gate: rulesEnabled must be enabled before probeSamplerEnabled.
+    rulesEnabled: false
+    probeSamplerEnabled: false
+  otelCollector:
+    serviceAccountMode: "legacy"
+    image: "otel/opentelemetry-collector-contrib:0.132.0"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-secrets"
+    tailSampling:
+      enabled: false
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3
+  prometheus:
+    serviceAccountMode: "legacy"
+    image: "prom/prometheus:v3.5.3"
+    imagePullPolicy: "IfNotPresent"
+    retentionTime: "30d"
+    retentionSize: "2GB"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "192Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  tempo:
+    serviceAccountMode: "legacy"
+    image: "grafana/tempo:2.9.2"
+    imagePullPolicy: "IfNotPresent"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "384Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  grafana:
+    # "legacy" keeps existing automountServiceAccountToken: false without adding serviceAccountName.
+    serviceAccountMode: "legacy"
+    image: "grafana/grafana:12.3.6"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-grafana-secret"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "96Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  probe:
+    serviceAccountMode: "legacy"
+    image: "python:3.13.12-alpine3.23"
+    imagePullPolicy: "IfNotPresent"
+    # Never hardcode live or example kodex-api ClusterIP / private Tailnet hostnames here;
+    # Layer 3 release-values.yaml injects the live Service ClusterIP hostAlias if active on cluster.
+    hostAliases: []
+    redis:
+      enabled: false
+      secretName: "kodex-redis-probe"
+    privateCa:
+      # configMapName and key inherit null from Layer 1 when disabled.
+      enabled: false
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "500m"
+        memory: "64Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3

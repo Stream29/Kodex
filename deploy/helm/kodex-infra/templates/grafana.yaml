@@ -1,0 +1,133 @@
+{{- include "kodex-infra.validateNamespace" . -}}
+{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.grafana" "mode" .Values.observability.grafana.serviceAccountMode "image" .Values.observability.grafana.image) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: grafana
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: grafana
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.grafana.serviceAccountMode "legacyAutomountFalse" true)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: {{ .Values.observability.grafana.image }}
+          imagePullPolicy: {{ .Values.observability.grafana.imagePullPolicy }}
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD__FILE
+              value: /run/secrets/grafana_password
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES
+              value: "false"
+            - name: GF_PLUGINS_PREINSTALL_DISABLED
+              value: "true"
+          resources:
+            {{- include "kodex-infra.resources" .Values.observability.grafana.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: {{ int .Values.observability.grafana.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.grafana.probes.readiness.timeoutSeconds }}
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: {{ int .Values.observability.grafana.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.observability.grafana.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.grafana.probes.liveness.timeoutSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: grafana-secret
+              mountPath: /run/secrets
+              readOnly: true
+            - name: grafana-alerting
+              mountPath: /etc/grafana/provisioning/alerting
+              readOnly: true
+            - name: grafana-dashboards-prov
+              mountPath: /etc/grafana/provisioning/dashboards
+              readOnly: true
+            - name: grafana-datasources
+              mountPath: /etc/grafana/provisioning/datasources
+              readOnly: true
+            - name: grafana-dashboard-json
+              mountPath: /var/lib/grafana/dashboards
+              readOnly: true
+            - name: grafana-data
+              mountPath: /var/lib/grafana
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: grafana-secret
+          secret:
+            secretName: {{ .Values.observability.grafana.secretName }}
+            defaultMode: 0440
+        - name: grafana-alerting
+          configMap:
+            name: kodex-otel-grafana-alerting
+        - name: grafana-dashboards-prov
+          configMap:
+            name: kodex-otel-grafana-dashboards-prov
+        - name: grafana-datasources
+          configMap:
+            name: kodex-otel-grafana-datasources
+        - name: grafana-dashboard-json
+          configMap:
+            name: kodex-otel-grafana-dashboard-json
+        - name: grafana-data
+          persistentVolumeClaim:
+            claimName: otel-grafana-data
+        - name: tmp
+          emptyDir: {}

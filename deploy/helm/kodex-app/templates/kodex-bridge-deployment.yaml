@@ -1,0 +1,34 @@
+{{- include "kodex-app.validate" . -}}
+{{- if include "kodex-app.bridgeDeploymentEnabled" . }}
+{{- $rel := .Values.releases.source -}}
+{{- $cfgInput := .Values.configInputs.bridge -}}
+{{- $frozenApi := .Values.bridge.frozenSourceApi -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kodex-bridge
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-bridge
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/role: api
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-bridge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-bridge
+        app.kubernetes.io/part-of: kodex
+        kodex.stream29.github.io/role: api
+{{- if ne $cfgInput "absent" }}
+      annotations:
+        kodex.stream29.github.io/config-inputs-sha256: {{ $cfgInput | quote }}
+{{- end }}
+    spec:
+{{- include "kodex-app.apiLikePodSpec" (dict "root" . "release" $rel "apiSpec" $frozenApi "webPushEnabled" $frozenApi.webPushEnabled "forbidJvmDefaultsFallback" true) | nindent 6 }}
+{{- end }}

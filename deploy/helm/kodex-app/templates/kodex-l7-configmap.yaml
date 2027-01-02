@@ -1,0 +1,232 @@
+{{- include "kodex-app.validate" . -}}
+{{- if include "kodex-app.l7Enabled" . }}
+{{- if and (eq .Values.operation.phase "adopt") (not (kindIs "invalid" .Values.l7.adoptFrozenCaddyfile)) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-l7
+  namespace: {{ .Values.namespace }}
+data:
+  Caddyfile: {{ .Values.l7.adoptFrozenCaddyfile.content | toJson }}
+{{- else }}
+{{- $stage := include "kodex-app.l7Stage" . -}}
+{{- $gen := .Values.l7.generation -}}
+{{- $srcVer := include "kodex-app.l7SourceVersionHeader" . -}}
+{{- $tgtVer := include "kodex-app.l7TargetVersionHeader" . -}}
+{{- $deadline := include "kodex-app.l7BridgeDeadlineHeader" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-l7
+  namespace: {{ .Values.namespace }}
+data:
+  Caddyfile: |
+    {
+        admin off
+        persist_config off
+        auto_https off
+        default_sni {{ .Values.l7.defaultSni }}
+        shutdown_delay {{ .Values.l7.shutdownDelay }}
+        grace_period {{ .Values.l7.gracePeriod }}
+        # No access logs or error request dumps (including expected-subject headers).
+        log default {
+            exclude http.log.error
+        }
+        servers {
+            protocols h1 h2
+            trusted_proxies static {{ .Values.l7.edges.ecs.cidr }}
+            client_ip_headers X-Forwarded-For
+        }
+    }
+{{- if or (eq $stage "a-only") (eq $stage "dual-route") }}
+
+    (api) {
+        dynamic a kodex-api-headless.{{ .Values.namespace }}.svc.cluster.local. {{ int .Values.api.port }} {
+            versions ipv4
+            refresh {{ .Values.l7.upstreamRefresh }}
+        }
+        lb_policy round_robin
+        transport http {
+            tls
+            tls_server_name {{ .Values.l7.defaultSni }}
+            versions 1.1 2
+            compression off
+        }
+        header_up -Forwarded
+        header_up -X-Real-IP
+        header_up -X-Forwarded-Server
+        header_up -X-Forwarded-Protocol
+        header_up -X-Forwarded-SSL
+        header_up -Front-End-Https
+    }
+
+    (edge_api) {
+        reverse_proxy {
+            import api
+            header_up Host {args[0]}
+            header_up X-Forwarded-Host {args[0]}
+            header_up X-Forwarded-Port {args[1]}
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-For {client_ip}
+        }
+    }
+{{- end }}
+{{- if or (eq $stage "b-only") (eq $stage "dual-route") }}
+
+    (bridge) {
+        dynamic a kodex-bridge-headless.{{ .Values.namespace }}.svc.cluster.local. {{ include "kodex-app.bridgePort" . }} {
+            versions ipv4
+            refresh {{ .Values.l7.upstreamRefresh }}
+        }
+        lb_policy round_robin
+        transport http {
+            tls
+            tls_server_name {{ .Values.l7.defaultSni }}
+            versions 1.1 2
+            compression off
+        }
+        header_up -Forwarded
+        header_up -X-Real-IP
+        header_up -X-Forwarded-Server
+        header_up -X-Forwarded-Protocol
+        header_up -X-Forwarded-SSL
+        header_up -Front-End-Https
+    }
+
+    (edge_bridge) {
+        reverse_proxy {
+            import bridge
+            header_up Host {args[0]}
+            header_up X-Forwarded-Host {args[0]}
+            header_up X-Forwarded-Port {args[1]}
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-For {client_ip}
+        }
+    }
+{{- end }}
+
+    https://:{{ int .Values.l7.port }} {
+        tls /run/secrets/tls/tls.crt /run/secrets/tls/tls.key
+        @ecs remote_ip {{ .Values.l7.edges.ecs.cidr }}
+        # The request placeholder joins repeated header values with commas.
+        @invalid expression `{http.request.header.X-Forwarded-For} != {client_ip}`
+        @probe {
+            method GET
+            expression `{http.request.orig_uri} in ["/healthz", "/readyz"]`
+        }
+{{- if eq $stage "dual-route" }}
+        @route_b_api {
+            path /api /api/*
+            expression `int({time.now.unix}) < {{ $deadline }} && ({http.request.uri.path} == "/api" || {http.request.uri.path}.startsWith("/api/")) && {http.request.header.X-Kodex-Protocol} == "{{ $srcVer }}"`
+        }
+        @route_b_ws_healthz_exact {
+            path /agent/v1/connect /healthz
+            expression `int({time.now.unix}) < {{ $deadline }} && {http.request.uri.path} in ["/agent/v1/connect", "/healthz"] && {http.request.header.X-Kodex-Protocol} == "{{ $srcVer }}"`
+        }
+        @route_b_ws_healthz_absent {
+            path /agent/v1/connect /healthz
+            header !X-Kodex-Protocol
+            expression `int({time.now.unix}) < {{ $deadline }} && {http.request.uri.path} in ["/agent/v1/connect", "/healthz"]`
+        }
+{{- end }}
+        route {
+{{- if eq $stage "a-only" }}
+            handle @ecs {
+                respond @invalid 403
+                import edge_api {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+            }
+            handle @probe {
+                reverse_proxy {
+                    import api
+                    header_up Host {{ .Values.l7.probeHost }}
+                    header_up -X-Forwarded-For
+                    header_up -X-Forwarded-Host
+                    header_up -X-Forwarded-Proto
+                    header_up -X-Forwarded-Port
+                    header_down X-Kodex-L7-Stage "a-only"
+                    header_down X-Kodex-L7-Generation "{{ $gen }}"
+                    header_down X-Kodex-L7-Source-Version "{{ $srcVer }}"
+                    header_down X-Kodex-L7-Target-Version "{{ $tgtVer }}"
+                    header_down X-Kodex-L7-Bridge-Deadline "0"
+                }
+            }
+{{- else if eq $stage "b-only" }}
+            handle @ecs {
+                respond @invalid 403
+                import edge_bridge {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+            }
+            handle @probe {
+                reverse_proxy {
+                    import bridge
+                    header_up Host {{ .Values.l7.probeHost }}
+                    header_up -X-Forwarded-For
+                    header_up -X-Forwarded-Host
+                    header_up -X-Forwarded-Proto
+                    header_up -X-Forwarded-Port
+                    header_down X-Kodex-L7-Stage "b-only"
+                    header_down X-Kodex-L7-Generation "{{ $gen }}"
+                    header_down X-Kodex-L7-Source-Version "{{ $srcVer }}"
+                    header_down X-Kodex-L7-Target-Version "{{ $tgtVer }}"
+                    header_down X-Kodex-L7-Bridge-Deadline "0"
+                }
+            }
+{{- else if eq $stage "dual-route" }}
+            handle @ecs {
+                route {
+                    respond @invalid 403
+                    handle @route_b_api {
+                        import edge_bridge {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+                    }
+                    handle @route_b_ws_healthz_exact {
+                        import edge_bridge {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+                    }
+                    handle @route_b_ws_healthz_absent {
+                        import edge_bridge {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+                    }
+                    handle {
+                        import edge_api {{ .Values.l7.edges.ecs.publicHost }} {{ int .Values.l7.edges.ecs.publicPort }}
+                    }
+                }
+            }
+            handle @probe {
+                reverse_proxy {
+                    import api
+                    header_up Host {{ .Values.l7.probeHost }}
+                    header_up -X-Forwarded-For
+                    header_up -X-Forwarded-Host
+                    header_up -X-Forwarded-Proto
+                    header_up -X-Forwarded-Port
+                    header_down X-Kodex-L7-Stage "dual-route"
+                    header_down X-Kodex-L7-Generation "{{ $gen }}"
+                    header_down X-Kodex-L7-Source-Version "{{ $srcVer }}"
+                    header_down X-Kodex-L7-Target-Version "{{ $tgtVer }}"
+                    header_down X-Kodex-L7-Bridge-Deadline "{{ $deadline }}"
+                }
+            }
+{{- else if eq $stage "maintenance" }}
+            handle @ecs {
+                route {
+                    respond @invalid 403
+                    header Cache-Control "no-store"
+                    respond "Service temporarily in maintenance" 503
+                }
+            }
+            handle @probe {
+                route {
+                    header X-Kodex-L7-Stage "maintenance"
+                    header X-Kodex-L7-Generation "{{ $gen }}"
+                    header X-Kodex-L7-Source-Version "{{ $srcVer }}"
+                    header X-Kodex-L7-Target-Version "{{ $tgtVer }}"
+                    header X-Kodex-L7-Bridge-Deadline "0"
+                    header Cache-Control "no-store"
+                    respond "ok" 200
+                }
+            }
+{{- else }}
+{{- fail (printf "kodex-app: unsupported l7 stage %q" $stage) }}
+{{- end }}
+            respond 403
+        }
+    }
+{{- end }}
+{{- end }}

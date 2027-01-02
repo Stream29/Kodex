@@ -101,7 +101,6 @@ internal fun buildCloudBackendCli(serve: ServeCommand = ServeCommand()): CoreCli
         serve,
         MigrateCommand(),
         PreflightSharedSettingsCommand(),
-        AotTrainCommand(),
         UserCommand().subcommands(UserInitCommand(), UserResetPasswordCommand()),
         TokenCommand().subcommands(
             TokenCreateCommand(),
@@ -276,11 +275,6 @@ private class PreflightSharedSettingsCommand : PostgresCliCommand(name = "prefli
         }
         if (!valid) throw UsageError("Shared settings preflight rejected one or more layers.")
     }
-}
-
-private class AotTrainCommand : CoreCliktCommand(name = "aot-train") {
-    override fun help(context: Context): String = "Train the cloud backend AOT cache and exit."
-    override fun run() = runCloudAotTrain()
 }
 
 internal class UserCommand : CoreCliktCommand(name = "user") {

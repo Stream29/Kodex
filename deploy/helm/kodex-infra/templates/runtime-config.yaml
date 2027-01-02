@@ -1,0 +1,27 @@
+{{- include "kodex-infra.validateNamespace" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-runtime-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: kodex
+data:
+  KODEX_PUBLIC_BASE_URL: {{ .Values.runtimeConfig.publicBaseUrl | quote }}
+  KODEX_PUBLIC_STATIC_BASE_URL: {{ .Values.runtimeConfig.publicStaticBaseUrl | quote }}
+  KODEX_TRUSTED_PROXIES: {{ .Values.runtimeConfig.trustedProxies | quote }}
+  KODEX_DEPLOYMENT_ENVIRONMENT: {{ .Values.runtimeConfig.deploymentEnvironment | quote }}
+  KODEX_OTEL_ENABLED: {{ printf "%t" .Values.runtimeConfig.otelEnabled | quote }}
+  KODEX_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.runtimeConfig.otelExporterOtlpEndpoint | quote }}
+  KODEX_OTEL_ROOT_SAMPLE_RATIO: {{ .Values.runtimeConfig.otelRootSampleRatio | quote }}
+  KODEX_JFR_PROFILING_ENABLED: {{ printf "%t" .Values.runtimeConfig.jfrProfilingEnabled | quote }}
+  KODEX_PROBE_BASE_URL: {{ .Values.runtimeConfig.probeBaseUrl | quote }}
+  HTTP_PROXY: {{ .Values.runtimeConfig.httpProxy | quote }}
+  HTTPS_PROXY: {{ .Values.runtimeConfig.httpsProxy | quote }}
+  NO_PROXY: {{ .Values.runtimeConfig.noProxy | quote }}
+  KODEX_TURN_KEY_PREFIX: {{ .Values.runtimeConfig.turnKeyPrefix | quote }}
+  KODEX_REDIS_APPENDONLY: {{ .Values.runtimeConfig.redisAppendOnly | quote }}
+{{- $admNs := default "" .Values.runtimeConfig.commandAdmissionNamespace }}
+{{- if ne $admNs "" }}
+  KODEX_COMMAND_ADMISSION_NAMESPACE: {{ $admNs | quote }}
+{{- end }}

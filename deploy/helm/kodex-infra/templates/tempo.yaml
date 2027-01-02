@@ -1,0 +1,101 @@
+{{- include "kodex-infra.validateNamespace" . -}}
+{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.tempo" "mode" .Values.observability.tempo.serviceAccountMode "image" .Values.observability.tempo.image) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3200
+      targetPort: http
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+  selector:
+    app.kubernetes.io/name: tempo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tempo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tempo
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.tempo.serviceAccountMode "legacyAutomountFalse" false)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: tempo
+          image: {{ .Values.observability.tempo.image }}
+          imagePullPolicy: {{ .Values.observability.tempo.imagePullPolicy }}
+          args:
+            - -config.file=/etc/tempo.yaml
+          ports:
+            - name: http
+              containerPort: 3200
+            - name: otlp-grpc
+              containerPort: 4317
+          resources:
+            {{- include "kodex-infra.resources" .Values.observability.tempo.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: {{ int .Values.observability.tempo.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.tempo.probes.readiness.timeoutSeconds }}
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: {{ int .Values.observability.tempo.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.observability.tempo.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.tempo.probes.liveness.timeoutSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tempo-config
+              mountPath: /etc/tempo.yaml
+              subPath: tempo.yaml
+              readOnly: true
+            - name: tempo-data
+              mountPath: /var/tempo
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tempo-config
+          configMap:
+            name: kodex-otel-tempo-config
+        - name: tempo-data
+          persistentVolumeClaim:
+            claimName: otel-tempo-data
+        - name: tmp
+          emptyDir: {}

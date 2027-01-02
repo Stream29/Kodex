@@ -1,0 +1,21 @@
+{{- include "kodex-migrate.validate" . -}}
+{{- if eq .Values.mode "sql" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kodex-migrate.materialConfigMapName" . }}
+  namespace: {{ .Values.namespace }}
+  labels:
+{{- include "kodex-migrate.labels" . | nindent 4 }}
+  annotations:
+{{- include "kodex-migrate.annotations" . | nindent 4 }}
+immutable: true
+data:
+{{- range $f := .Values.material.files }}
+{{- if eq $f.path "driver/driver.sh" }}
+  {{ $f.key }}: {{ $.Files.Get "driver/driver.sh" | toJson }}
+{{- else }}
+  {{ $f.key }}: {{ $f.content | toJson }}
+{{- end }}
+{{- end }}
+{{- end }}

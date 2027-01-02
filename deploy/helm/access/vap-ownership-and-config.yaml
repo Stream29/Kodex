@@ -1,0 +1,799 @@
+# External admin-owned ValidatingAdmissionPolicy & Binding manifests (NOT part of any Helm Release; HU39 R3):
+#   1. kodex-deployer-release-and-secret-guard:
+#        - Namespace-scoped to `kodex` for kodex-app-deployer and kodex-infra-deployer.
+#        - Denies Secret API, pods/exec, RBAC, and ServiceAccount mutations unconditionally.
+#        - Enforces App vs Infra release ownership, Helm history ConfigMap isolation
+#          (`sh.helm.release.v1.<release>.vN`), valid signed operation identity & window/phase alignment,
+#          step-scoped `approvedTargetActions`, `approvedTargetOldUids`, & `approvedTargetOldResourceVersions` CAS,
+#          Bridge B three-object exact legal phase lifecycle (guard/bridge..a-only/retire/serving),
+#          `.10`/`.0` preseal ConfigMap gate (`allowPresealMount="true"` + exact before/after directive JSON),
+#          `kodex-l7` exact before/after Caddyfile + stage invariant lock, full Service ports/targetPort/selector &
+#          complete NetworkPolicy ports/peers/DNS egress locks,
+#          and immutable migration material ConfigMap (`kodex-migrate-mat-<opId>-s<seq>`) full key/digest binding.
+#        - Enforces Branch 1 field-table lock on ConfigMaps and `.spec` lock on Services / NetworkPolicies
+#          during `window == adopt`.
+#   2. kodex-storage-and-cluster-guard:
+#        - Cluster-scoped for kodex-app-deployer and kodex-infra-deployer.
+#        - Denies Namespace, ClusterRole, and ClusterRoleBinding mutations unconditionally.
+#        - Denies all StorageClass / PersistentVolume / PersistentVolumeClaim CREATE and DELETE.
+#        - Allows adopt-infra metadata-only UPDATE on the exact 11 static storage objects ONLY
+#          for kodex-infra-deployer when `window == "adopt"` and `allowStorageAdoptionPatch == "true"`.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kodex-deployer-release-and-secret-guard
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: admission-ownership
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["secrets", "serviceaccounts", "configmaps", "services"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "CONNECT"]
+        resources: ["pods/exec"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["deployments", "statefulsets"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["roles", "rolebindings"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: only-kodex-deployers
+      expression: "request.userInfo.username in ['kodex-app-deployer', 'kodex-infra-deployer']"
+  variables:
+    - name: actor
+      expression: "request.userInfo.username"
+    - name: isApp
+      expression: "variables.actor == 'kodex-app-deployer'"
+    - name: isInfra
+      expression: "variables.actor == 'kodex-infra-deployer'"
+    - name: op
+      expression: "request.operation"
+    - name: res
+      expression: "request.resource.resource"
+    - name: subres
+      expression: "request.subResource"
+    - name: objName
+      expression: "request.operation == 'DELETE' ? oldObject.metadata.name : (object != null && has(object.metadata) && has(object.metadata.name) ? object.metadata.name : request.name)"
+    - name: window
+      expression: "has(params.data) && 'window' in params.data ? params.data['window'].trim() : ''"
+    - name: appPhase
+      expression: "has(params.data) && 'activeAppPhase' in params.data ? params.data['activeAppPhase'].trim() : ''"
+    - name: prepL7Stage
+      expression: "has(params.data) && 'activePrepareL7Stage' in params.data ? params.data['activePrepareL7Stage'].trim() : ''"
+    - name: targetActions
+      expression: "has(params.data) && 'approvedTargetActions' in params.data && params.data['approvedTargetActions'] != '' ? params.data['approvedTargetActions'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: targetOldUids
+      expression: "has(params.data) && 'approvedTargetOldUids' in params.data && params.data['approvedTargetOldUids'] != '' ? params.data['approvedTargetOldUids'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: targetOldRvs
+      expression: "has(params.data) && 'approvedTargetOldResourceVersions' in params.data && params.data['approvedTargetOldResourceVersions'] != '' ? params.data['approvedTargetOldResourceVersions'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: activeOpId
+      expression: "has(params.data) && 'activeOperationId' in params.data ? params.data['activeOperationId'].trim() : ''"
+    - name: activeStepSeq
+      expression: "has(params.data) && 'activeStepSeq' in params.data ? params.data['activeStepSeq'].trim() : ''"
+    - name: activePlanSha
+      expression: "has(params.data) && 'activePlanSha256' in params.data ? params.data['activePlanSha256'].trim() : ''"
+    - name: validOpBinding
+      expression: "variables.activeOpId.matches('^[a-z0-9][a-z0-9-]{1,33}[a-z0-9]$') && variables.activePlanSha.matches('^[0-9a-f]{64}$')"
+    - name: windowPhaseAligned
+      expression: >-
+        (variables.window == 'adopt' && variables.appPhase == 'adopt') ||
+        (variables.window == 'prepare-l7' && variables.appPhase == 'prepare-l7') ||
+        (variables.window == 'rolling' && variables.appPhase in ['arm', 'worker', 'reset', 'guard', 'bridge', 'b-only', 'shrink', 'api', 'grow', 'dual-route', 'a-only', 'retire', 'serving']) ||
+        (variables.window == 'migration' && variables.appPhase in ['stop-worker', 'maintenance', 'stopped', 'start-worker', 'start-app', 'serving']) ||
+        (variables.window == 'admin-tail' && variables.appPhase in ['admin', 'serving']) ||
+        (variables.window == 'infra-upgrade' && variables.appPhase == 'serving')
+    - name: allowOptApp
+      expression: "has(params.data) && 'allowOptionalAppCreateDelete' in params.data && params.data['allowOptionalAppCreateDelete'] == 'true'"
+    - name: allowBridge
+      expression: "has(params.data) && 'allowBridgeResources' in params.data && params.data['allowBridgeResources'] == 'true'"
+    - name: allowPreseal
+      expression: "has(params.data) && 'allowPresealMount' in params.data && params.data['allowPresealMount'] == 'true'"
+    - name: allowMig
+      expression: "has(params.data) && 'allowMigrationResources' in params.data && params.data['allowMigrationResources'] == 'true'"
+    - name: apiSvcPort
+      expression: "has(params.data) && 'approvedApiServicePort' in params.data && params.data['approvedApiServicePort'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedApiServicePort'].trim()) : 0"
+    - name: apiSvcNodePort
+      expression: "has(params.data) && 'approvedApiServiceNodePort' in params.data && params.data['approvedApiServiceNodePort'].trim().matches('^[1-9][0-9]{4}$') ? int(params.data['approvedApiServiceNodePort'].trim()) : 0"
+    - name: apiPort
+      expression: "has(params.data) && 'approvedApiPort' in params.data && params.data['approvedApiPort'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedApiPort'].trim()) : 0"
+    - name: bridgePort
+      expression: "has(params.data) && 'approvedBridgePort' in params.data && params.data['approvedBridgePort'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedBridgePort'].trim()) : 0"
+    - name: workerProbePort
+      expression: "has(params.data) && 'approvedWorkerProbePort' in params.data && params.data['approvedWorkerProbePort'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedWorkerProbePort'].trim()) : 0"
+    - name: adminPort
+      expression: "has(params.data) && 'approvedAdminPort' in params.data && params.data['approvedAdminPort'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedAdminPort'].trim()) : 0"
+    - name: l7Port
+      expression: "has(params.data) && 'approvedL7Port' in params.data && params.data['approvedL7Port'].trim().matches('^[1-9][0-9]{0,4}$') ? int(params.data['approvedL7Port'].trim()) : 0"
+    - name: apiSvcMode
+      expression: "has(params.data) && 'approvedApiServiceSelectorMode' in params.data ? params.data['approvedApiServiceSelectorMode'].trim() : ''"
+    - name: l7Stage
+      expression: "has(params.data) && 'approvedL7Stage' in params.data ? params.data['approvedL7Stage'].trim() : ''"
+    - name: l7Gen
+      expression: "has(params.data) && 'approvedL7Generation' in params.data ? params.data['approvedL7Generation'].trim() : ''"
+    - name: l7SrcVer
+      expression: "has(params.data) && 'approvedL7SourceVersion' in params.data ? params.data['approvedL7SourceVersion'].trim() : ''"
+    - name: l7TgtVer
+      expression: "has(params.data) && 'approvedL7TargetVersion' in params.data ? params.data['approvedL7TargetVersion'].trim() : ''"
+    - name: l7Deadline
+      expression: "has(params.data) && 'approvedL7BridgeDeadline' in params.data ? params.data['approvedL7BridgeDeadline'].trim() : '0'"
+    - name: l7DefaultSni
+      expression: "has(params.data) && 'approvedL7DefaultSni' in params.data ? params.data['approvedL7DefaultSni'].trim() : ''"
+    - name: l7EcsCidr
+      expression: "has(params.data) && 'approvedL7EcsCidr' in params.data ? params.data['approvedL7EcsCidr'].trim() : ''"
+    - name: l7OldCaddyfile
+      expression: "has(params.data) && 'approvedL7OldCaddyfile' in params.data ? params.data['approvedL7OldCaddyfile'] : ''"
+    - name: l7ExactCaddyfile
+      expression: "has(params.data) && 'approvedL7ExactCaddyfile' in params.data ? params.data['approvedL7ExactCaddyfile'] : ''"
+    - name: presealMode
+      expression: "has(params.data) && 'approvedPresealMode' in params.data ? params.data['approvedPresealMode'].trim() : ''"
+    - name: presealGen
+      expression: "has(params.data) && 'approvedPresealGeneration' in params.data && params.data['approvedPresealGeneration'].trim().matches('^(0|[1-9][0-9]{0,8})$') ? int(params.data['approvedPresealGeneration'].trim()) : -1"
+    - name: presealOldGen
+      expression: "has(params.data) && 'approvedPresealOldGeneration' in params.data && params.data['approvedPresealOldGeneration'].trim().matches('^(0|[1-9][0-9]{0,8})$') ? int(params.data['approvedPresealOldGeneration'].trim()) : -1"
+    - name: presealOldSha
+      expression: "has(params.data) && 'approvedPresealOldDirectiveSha256' in params.data ? params.data['approvedPresealOldDirectiveSha256'].trim() : ''"
+    - name: presealRevAuthRef
+      expression: "has(params.data) && 'approvedPresealReversibleAuthRef' in params.data ? params.data['approvedPresealReversibleAuthRef'].trim() : ''"
+    - name: presealOldJson
+      expression: "has(params.data) && 'approvedPresealOldDirectiveJson' in params.data ? params.data['approvedPresealOldDirectiveJson'] : ''"
+    - name: presealExactJson
+      expression: "has(params.data) && 'approvedPresealDirectiveJson' in params.data ? params.data['approvedPresealDirectiveJson'] : ''"
+    - name: presealRevokeExpectedOldPrefix
+      expression: >-
+        variables.presealOldGen >= 1 && variables.validOpBinding ?
+          ('{"action":"seal-admission","generation":' + string(variables.presealOldGen) +
+           ',"mode":"preseal","operationId":"' + variables.activeOpId +
+           '","planSha256":"' + variables.activePlanSha +
+           '","reversibleFromGeneration":null,"roles":{') : ''
+    - name: presealRevokeExpectedNewPrefix
+      expression: >-
+        variables.presealGen > variables.presealOldGen && variables.presealOldGen >= 1 &&
+        variables.validOpBinding && variables.presealOldSha.matches('^[0-9a-f]{64}$') &&
+        variables.presealRevAuthRef.matches('^[A-Za-z0-9][A-Za-z0-9._:@/+=-]{2,255}$') &&
+        variables.presealRevAuthRef != variables.activeOpId ?
+          ('{"action":"revoke-preseal","generation":' + string(variables.presealGen) +
+           ',"mode":"revoke","operationId":"' + variables.activeOpId +
+           '","planSha256":"' + variables.activePlanSha +
+           '","reversibleAuthorizationRef":"' + variables.presealRevAuthRef +
+           '","reversibleFromDirectiveSha256":"' + variables.presealOldSha +
+           '","reversibleFromGeneration":' + string(variables.presealOldGen) +
+           ',"roles":{') : ''
+    - name: migStepName
+      expression: "has(params.data) && 'approvedMigrationStepName' in params.data ? params.data['approvedMigrationStepName'].trim() : ''"
+    - name: migStepDir
+      expression: "has(params.data) && 'approvedMigrationStepDirection' in params.data ? params.data['approvedMigrationStepDirection'].trim() : ''"
+    - name: migStepStage
+      expression: "has(params.data) && 'approvedMigrationStepStage' in params.data ? params.data['approvedMigrationStepStage'].trim() : ''"
+    - name: migScriptPath
+      expression: "has(params.data) && 'approvedMigrationScriptPath' in params.data ? params.data['approvedMigrationScriptPath'].trim() : ''"
+    - name: migEdgeSqlPath
+      expression: "has(params.data) && 'approvedMigrationEdgeSqlPath' in params.data ? params.data['approvedMigrationEdgeSqlPath'].trim() : ''"
+    - name: migSourceSchema
+      expression: "has(params.data) && 'approvedMigrationSourceSchema' in params.data ? params.data['approvedMigrationSourceSchema'].trim() : ''"
+    - name: migTargetSchema
+      expression: "has(params.data) && 'approvedMigrationTargetSchema' in params.data ? params.data['approvedMigrationTargetSchema'].trim() : ''"
+    - name: migBundleSha
+      expression: "has(params.data) && 'approvedMigrationBundleSha256' in params.data ? params.data['approvedMigrationBundleSha256'].trim() : ''"
+    - name: migDriverSha
+      expression: "has(params.data) && 'approvedMigrationDriverSha256' in params.data ? params.data['approvedMigrationDriverSha256'].trim() : ''"
+    - name: migMaterialItems
+      expression: "has(params.data) && 'approvedMigrationMaterialItems' in params.data ? params.data['approvedMigrationMaterialItems'].trim() : ''"
+    - name: migMaterialKeys
+      expression: "variables.migMaterialItems != '' ? variables.migMaterialItems.split(',').map(x, x.split('=')[0].trim()).filter(x, x != '') : []"
+    - name: appHelmHistory
+      expression: "variables.objName.matches('^sh\\\\.helm\\\\.release\\\\.v1\\\\.kodex-app\\\\.v[1-9][0-9]*$')"
+    - name: infraHelmHistory
+      expression: "variables.objName.matches('^sh\\\\.helm\\\\.release\\\\.v1\\\\.kodex-infra\\\\.v[1-9][0-9]*$')"
+    - name: isHelmHistory
+      expression: "variables.res == 'configmaps' && ((variables.isApp && variables.appHelmHistory) || (variables.isInfra && variables.infraHelmHistory))"
+    - name: actionTag
+      expression: "variables.res + ':' + variables.objName + ':' + variables.op"
+    - name: oldUidTag
+      expression: "variables.op in ['UPDATE', 'DELETE'] && oldObject != null && has(oldObject.metadata) && has(oldObject.metadata.uid) ? (variables.res + ':' + variables.objName + ':' + oldObject.metadata.uid) : ''"
+    - name: oldRvTag
+      expression: "variables.op in ['UPDATE', 'DELETE'] && oldObject != null && has(oldObject.metadata) && has(oldObject.metadata.uid) && has(oldObject.metadata.resourceVersion) ? (variables.res + ':' + variables.objName + ':' + oldObject.metadata.uid + ':' + oldObject.metadata.resourceVersion) : ''"
+    - name: infraCoreConfigMaps
+      expression: "['kodex-runtime-config', 'redis-config', 'kodex-expected-jvms', 'kodex-otel-collector-config', 'kodex-otel-prometheus-config', 'kodex-otel-alerts', 'kodex-otel-tempo-config', 'kodex-otel-probe-script', 'kodex-otel-grafana-alerting', 'kodex-otel-grafana-dashboards-prov', 'kodex-otel-grafana-datasources', 'kodex-otel-grafana-dashboard-json']"
+    - name: infraOptionalConfigMaps
+      expression: "['kodex-expected-tls', 'kodex-expected-capacity']"
+    - name: stepSuffix
+      expression: "variables.activeOpId != '' && variables.activeStepSeq != '' ? (variables.activeOpId + '-s' + variables.activeStepSeq) : ''"
+    - name: isMigMaterialCm
+      expression: "variables.stepSuffix != '' && variables.objName == ('kodex-migrate-mat-' + variables.stepSuffix)"
+    - name: bridgeGuardPhases
+      expression: "['guard', 'bridge', 'b-only', 'shrink', 'api', 'grow', 'dual-route', 'a-only', 'retire']"
+    - name: bridgeDeployPhases
+      expression: "['bridge', 'b-only', 'shrink', 'api', 'grow', 'dual-route', 'a-only']"
+    - name: l7ContentApproved
+      expression: >-
+        variables.op == 'DELETE' ? (variables.allowOptApp && variables.window != 'adopt') :
+        ((variables.op != 'UPDATE' || (variables.l7OldCaddyfile != '' && has(oldObject.data) && 'Caddyfile' in oldObject.data && oldObject.data['Caddyfile'] == variables.l7OldCaddyfile)) &&
+         has(object.data) && size(object.data) == 1 && 'Caddyfile' in object.data &&
+         (!has(object.binaryData) || size(object.binaryData) == 0) &&
+         variables.l7ExactCaddyfile != '' &&
+         object.data['Caddyfile'] == variables.l7ExactCaddyfile &&
+         variables.l7Stage in ['a-only', 'b-only', 'dual-route', 'maintenance'] &&
+         variables.l7Gen != '' && variables.l7SrcVer != '' && variables.l7TgtVer != '' &&
+         variables.l7DefaultSni != '' && variables.l7EcsCidr != '' &&
+         object.data['Caddyfile'].contains('admin off') &&
+         object.data['Caddyfile'].contains('persist_config off') &&
+         object.data['Caddyfile'].contains('auto_https off') &&
+         object.data['Caddyfile'].contains('default_sni ' + variables.l7DefaultSni) &&
+         object.data['Caddyfile'].contains('trusted_proxies static ' + variables.l7EcsCidr) &&
+         object.data['Caddyfile'].contains('X-Kodex-L7-Stage "' + variables.l7Stage + '"') &&
+         object.data['Caddyfile'].contains('X-Kodex-L7-Generation "' + variables.l7Gen + '"') &&
+         object.data['Caddyfile'].contains('X-Kodex-L7-Source-Version "' + variables.l7SrcVer + '"') &&
+         object.data['Caddyfile'].contains('X-Kodex-L7-Target-Version "' + variables.l7TgtVer + '"') &&
+         object.data['Caddyfile'].contains('X-Kodex-L7-Bridge-Deadline "' + variables.l7Deadline + '"') &&
+         ((variables.l7Stage == 'a-only' &&
+           variables.l7Deadline == '0' &&
+           object.data['Caddyfile'].contains('kodex-api-headless.') &&
+           !object.data['Caddyfile'].contains('kodex-bridge-headless.') &&
+           !object.data['Caddyfile'].contains('import edge_bridge')) ||
+          (variables.l7Stage == 'b-only' &&
+           variables.l7Deadline == '0' &&
+           object.data['Caddyfile'].contains('kodex-bridge-headless.') &&
+           !object.data['Caddyfile'].contains('kodex-api-headless.') &&
+           !object.data['Caddyfile'].contains('import edge_api')) ||
+          (variables.l7Stage == 'dual-route' &&
+           variables.appPhase == 'dual-route' &&
+           variables.l7Deadline.matches('^[1-9][0-9]{9,11}$') &&
+           object.data['Caddyfile'].contains('kodex-api-headless.') &&
+           object.data['Caddyfile'].contains('kodex-bridge-headless.') &&
+           object.data['Caddyfile'].contains('int({time.now.unix}) < ' + variables.l7Deadline)) ||
+          (variables.l7Stage == 'maintenance' &&
+           variables.appPhase in ['maintenance', 'stopped', 'start-worker', 'start-app'] &&
+           variables.l7Deadline == '0' &&
+           object.data['Caddyfile'].contains('respond "Service temporarily in maintenance" 503') &&
+           object.data['Caddyfile'].contains('respond "ok" 200') &&
+           !object.data['Caddyfile'].contains('kodex-api-headless.') &&
+           !object.data['Caddyfile'].contains('kodex-bridge-headless.'))))
+    - name: presealContentApproved
+      expression: >-
+        variables.allowPreseal &&
+        variables.window != 'adopt' &&
+        (variables.op == 'DELETE' ? variables.allowOptApp :
+         (variables.presealMode in ['idle', 'preseal', 'revoke', 'cutover-authorize'] &&
+          variables.presealGen >= 0 &&
+          has(object.data) && size(object.data) == 1 && 'directive.json' in object.data &&
+          (!has(object.binaryData) || size(object.binaryData) == 0) &&
+          variables.presealExactJson != '' &&
+          object.data['directive.json'] == variables.presealExactJson &&
+          (variables.op != 'UPDATE' ||
+            (variables.presealOldJson != '' &&
+             has(oldObject.data) && 'directive.json' in oldObject.data &&
+             oldObject.data['directive.json'] == variables.presealOldJson)) &&
+          ((variables.presealMode == 'idle' &&
+            variables.presealGen == 0 &&
+            object.data['directive.json'].contains('"action":"none","generation":0,"mode":"idle"')) ||
+           (variables.presealMode == 'preseal' &&
+            variables.presealGen >= 1 &&
+            object.data['directive.json'].startsWith(
+              '{"action":"seal-admission","generation":' + string(variables.presealGen) +
+              ',"mode":"preseal","operationId":"' + variables.activeOpId +
+              '","planSha256":"' + variables.activePlanSha +
+              '","reversibleFromGeneration":null,"roles":{') &&
+            object.data['directive.json'].endsWith('},"schema":"kodex-migration-directive/v1"}') &&
+            (variables.op != 'UPDATE' ||
+              (variables.presealOldGen >= 0 && variables.presealGen > variables.presealOldGen &&
+               oldObject.data['directive.json'].contains('"generation":' + string(variables.presealOldGen) + ',')))) ||
+           (variables.presealMode == 'cutover-authorize' &&
+            variables.presealGen >= 1 &&
+            object.data['directive.json'].contains('"action":"authorize-start","generation":' + string(variables.presealGen) + ',"mode":"cutover-authorize"') &&
+            (object.data['directive.json'].endsWith(',"schema":"kodex-migration-directive/v1"}') ||
+             (object.data['directive.json'].contains(',"schema":"kodex-migration-directive/v1","targetRoles":{') &&
+              object.data['directive.json'].endsWith('}}'))) &&
+            (variables.op != 'UPDATE' ||
+              (object.data['directive.json'] == oldObject.data['directive.json'] && variables.presealOldGen == variables.presealGen) ||
+              (variables.presealOldGen >= 0 && variables.presealGen > variables.presealOldGen &&
+               oldObject.data['directive.json'].contains('"generation":' + string(variables.presealOldGen) + ',')))) ||
+           (variables.presealMode == 'revoke' &&
+            variables.op == 'UPDATE' &&
+            !(variables.appPhase in ['start-worker', 'start-app', 'serving', 'admin']) &&
+            variables.presealOldGen >= 1 &&
+            variables.presealGen > variables.presealOldGen &&
+            variables.presealRevokeExpectedOldPrefix != '' &&
+            variables.presealRevokeExpectedNewPrefix != '' &&
+            !oldObject.data['directive.json'].contains('"action":"revoke-preseal"') &&
+            oldObject.data['directive.json'].startsWith(variables.presealRevokeExpectedOldPrefix) &&
+            oldObject.data['directive.json'].endsWith('},"schema":"kodex-migration-directive/v1"}') &&
+            object.data['directive.json'] == (
+              variables.presealRevokeExpectedNewPrefix +
+              oldObject.data['directive.json']
+                .substring(size(variables.presealRevokeExpectedOldPrefix))
+                .replace('"action":"seal-admission"', '"action":"revoke-preseal"')
+            )))))
+    - name: apiServiceSelectorOk
+      expression: >-
+        object.spec.type == 'NodePort' &&
+        has(object.spec.externalTrafficPolicy) && object.spec.externalTrafficPolicy == 'Local' &&
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) &&
+        variables.apiSvcPort >= 1024 && variables.apiSvcPort <= 65535 &&
+        variables.apiSvcNodePort >= 30000 && variables.apiSvcNodePort <= 32767 &&
+        has(object.spec.ports) && size(object.spec.ports) == 1 &&
+        object.spec.ports[0].name == 'https' &&
+        (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP') &&
+        object.spec.ports[0].port == variables.apiSvcPort &&
+        object.spec.ports[0].targetPort == 'https' &&
+        has(object.spec.ports[0].nodePort) && object.spec.ports[0].nodePort == variables.apiSvcNodePort &&
+        has(object.spec.selector) &&
+        ((variables.apiSvcMode == 'api' &&
+          (variables.appPhase in ['serving', 'adopt'] || (variables.appPhase == 'prepare-l7' && variables.prepL7Stage == 'stage-proxy')) &&
+          object.spec.selector == {'app.kubernetes.io/name': 'kodex-api'}) ||
+         (variables.apiSvcMode == 'isolated' &&
+          variables.appPhase == 'prepare-l7' &&
+          variables.prepL7Stage in ['isolate-ingress', 'drain-api', 'install-policies', 'restore-api-1', 'restore-api-2', 'start-l7'] &&
+          object.spec.selector == {'kodex.stream29.github.io/ingress-isolated': 'true'}) ||
+         (variables.apiSvcMode == 'l7' &&
+          (variables.appPhase != 'prepare-l7' || variables.prepL7Stage == 'cutover-l7') &&
+          object.spec.selector == {'app.kubernetes.io/name': 'kodex-l7'}))
+    - name: nonAdoptServiceSpecOk
+      expression: >-
+        variables.op == 'DELETE' ||
+        (variables.isInfra && variables.op == 'UPDATE' && object.spec == oldObject.spec) ||
+        (variables.objName == 'kodex-api' && variables.apiServiceSelectorOk) ||
+        (variables.objName == 'kodex-api-headless' &&
+         variables.apiPort >= 1024 && variables.apiPort <= 65535 &&
+         has(object.spec.clusterIP) && object.spec.clusterIP == 'None' &&
+         (!has(object.spec.publishNotReadyAddresses) || !object.spec.publishNotReadyAddresses) &&
+         (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) &&
+         has(object.spec.ports) && size(object.spec.ports) == 1 &&
+         object.spec.ports[0].name == 'https' &&
+         (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP') &&
+         object.spec.ports[0].port == variables.apiPort &&
+         object.spec.ports[0].targetPort == 'https' &&
+         has(object.spec.selector) && object.spec.selector == {'app.kubernetes.io/name': 'kodex-api'}) ||
+        (variables.objName == 'kodex-bridge-headless' &&
+         variables.bridgePort >= 1024 && variables.bridgePort <= 65535 &&
+         has(object.spec.clusterIP) && object.spec.clusterIP == 'None' &&
+         (!has(object.spec.publishNotReadyAddresses) || !object.spec.publishNotReadyAddresses) &&
+         (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) &&
+         has(object.spec.ports) && size(object.spec.ports) == 1 &&
+         object.spec.ports[0].name == 'https' &&
+         (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP') &&
+         object.spec.ports[0].port == variables.bridgePort &&
+         object.spec.ports[0].targetPort == 'https' &&
+         has(object.spec.selector) && object.spec.selector == {'app.kubernetes.io/name': 'kodex-bridge'}) ||
+        (variables.objName == 'kodex-worker' &&
+         variables.workerProbePort >= 1024 && variables.workerProbePort <= 65535 &&
+         (!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+         (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) &&
+         has(object.spec.ports) && size(object.spec.ports) == 1 &&
+         object.spec.ports[0].name == 'probe' &&
+         (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP') &&
+         object.spec.ports[0].port == variables.workerProbePort &&
+         object.spec.ports[0].targetPort == 'probe' &&
+         has(object.spec.selector) && object.spec.selector == {'app.kubernetes.io/name': 'kodex-worker'}) ||
+        (variables.objName == 'kodex-admin' &&
+         variables.adminPort >= 1024 && variables.adminPort <= 65535 &&
+         (!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+         (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0) &&
+         has(object.spec.ports) && size(object.spec.ports) == 1 &&
+         object.spec.ports[0].name == 'http' &&
+         (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP') &&
+         object.spec.ports[0].port == variables.adminPort &&
+         object.spec.ports[0].targetPort == 'http' &&
+         has(object.spec.selector) && object.spec.selector == {'app.kubernetes.io/name': 'kodex-admin'})
+    - name: nonAdoptNetworkPolicySpecOk
+      expression: >-
+        variables.op == 'DELETE' ||
+        (variables.objName == 'kodex-api-from-l7' &&
+         variables.apiPort >= 1024 && variables.apiPort <= 65535 &&
+         object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-api'} &&
+         (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
+         object.spec.policyTypes == ['Ingress'] &&
+         has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
+         has(object.spec.ingress[0].from) && size(object.spec.ingress[0].from) == 1 &&
+         has(object.spec.ingress[0].from[0].podSelector) &&
+         !has(object.spec.ingress[0].from[0].namespaceSelector) &&
+         !has(object.spec.ingress[0].from[0].ipBlock) &&
+         object.spec.ingress[0].from[0].podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-l7'} &&
+         (!has(object.spec.ingress[0].from[0].podSelector.matchExpressions) || size(object.spec.ingress[0].from[0].podSelector.matchExpressions) == 0) &&
+         has(object.spec.ingress[0].ports) && size(object.spec.ingress[0].ports) == 1 &&
+         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
+         object.spec.ingress[0].ports[0].port == variables.apiPort &&
+         !has(object.spec.ingress[0].ports[0].endPort) &&
+         (!has(object.spec.egress) || size(object.spec.egress) == 0)) ||
+        (variables.objName == 'kodex-bridge-from-l7' &&
+         variables.bridgePort >= 1024 && variables.bridgePort <= 65535 &&
+         object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-bridge'} &&
+         (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
+         object.spec.policyTypes == ['Ingress'] &&
+         has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
+         has(object.spec.ingress[0].from) && size(object.spec.ingress[0].from) == 1 &&
+         has(object.spec.ingress[0].from[0].podSelector) &&
+         !has(object.spec.ingress[0].from[0].namespaceSelector) &&
+         !has(object.spec.ingress[0].from[0].ipBlock) &&
+         object.spec.ingress[0].from[0].podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-l7'} &&
+         (!has(object.spec.ingress[0].from[0].podSelector.matchExpressions) || size(object.spec.ingress[0].from[0].podSelector.matchExpressions) == 0) &&
+         has(object.spec.ingress[0].ports) && size(object.spec.ingress[0].ports) == 1 &&
+         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
+         object.spec.ingress[0].ports[0].port == variables.bridgePort &&
+         !has(object.spec.ingress[0].ports[0].endPort) &&
+         (!has(object.spec.egress) || size(object.spec.egress) == 0)) ||
+        (variables.objName == 'kodex-admin-internal-only' &&
+         variables.adminPort >= 1024 && variables.adminPort <= 65535 &&
+         object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-admin'} &&
+         (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
+         object.spec.policyTypes == ['Ingress'] &&
+         has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
+         has(object.spec.ingress[0].from) && size(object.spec.ingress[0].from) == 1 &&
+         has(object.spec.ingress[0].from[0].podSelector) &&
+         !has(object.spec.ingress[0].from[0].namespaceSelector) &&
+         !has(object.spec.ingress[0].from[0].ipBlock) &&
+         object.spec.ingress[0].from[0].podSelector.matchLabels == {'kodex.stream29.github.io/admin-proxy': 'true'} &&
+         (!has(object.spec.ingress[0].from[0].podSelector.matchExpressions) || size(object.spec.ingress[0].from[0].podSelector.matchExpressions) == 0) &&
+         has(object.spec.ingress[0].ports) && size(object.spec.ingress[0].ports) == 1 &&
+         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
+         object.spec.ingress[0].ports[0].port == variables.adminPort &&
+         !has(object.spec.ingress[0].ports[0].endPort) &&
+         (!has(object.spec.egress) || size(object.spec.egress) == 0)) ||
+        (variables.objName == 'kodex-l7' &&
+         variables.l7EcsCidr != '' &&
+         variables.l7Port >= 1024 && variables.l7Port <= 65535 &&
+         variables.apiPort >= 1024 && variables.apiPort <= 65535 &&
+         object.spec.podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-l7'} &&
+         (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
+         object.spec.policyTypes == ['Ingress', 'Egress'] &&
+         has(object.spec.ingress) && size(object.spec.ingress) == 1 &&
+         has(object.spec.ingress[0].from) && size(object.spec.ingress[0].from) == 2 &&
+         object.spec.ingress[0].from.exists(f,
+           has(f.ipBlock) && f.ipBlock.cidr == variables.l7EcsCidr &&
+           (!has(f.ipBlock.except) || size(f.ipBlock.except) == 0) &&
+           !has(f.podSelector) && !has(f.namespaceSelector)) &&
+         object.spec.ingress[0].from.exists(f,
+           has(f.podSelector) && f.podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-probe'} &&
+           (!has(f.podSelector.matchExpressions) || size(f.podSelector.matchExpressions) == 0) &&
+           !has(f.namespaceSelector) && !has(f.ipBlock)) &&
+         has(object.spec.ingress[0].ports) && size(object.spec.ingress[0].ports) == 1 &&
+         object.spec.ingress[0].ports[0].protocol == 'TCP' &&
+         object.spec.ingress[0].ports[0].port == variables.l7Port &&
+         !has(object.spec.ingress[0].ports[0].endPort) &&
+         has(object.spec.egress) &&
+         object.spec.egress.exists(e,
+           has(e.to) && size(e.to) == 1 &&
+           !has(e.to[0].ipBlock) &&
+           has(e.to[0].namespaceSelector) && e.to[0].namespaceSelector.matchLabels == {'kubernetes.io/metadata.name': 'kube-system'} &&
+           (!has(e.to[0].namespaceSelector.matchExpressions) || size(e.to[0].namespaceSelector.matchExpressions) == 0) &&
+           has(e.to[0].podSelector) && e.to[0].podSelector.matchLabels == {'k8s-app': 'kube-dns'} &&
+           (!has(e.to[0].podSelector.matchExpressions) || size(e.to[0].podSelector.matchExpressions) == 0) &&
+           has(e.ports) && size(e.ports) == 2 &&
+           e.ports.exists(p, p.protocol == 'UDP' && p.port == 53 && !has(p.endPort)) &&
+           e.ports.exists(p, p.protocol == 'TCP' && p.port == 53 && !has(p.endPort))) &&
+         object.spec.egress.exists(e,
+           has(e.to) && size(e.to) == 1 &&
+           !has(e.to[0].ipBlock) && !has(e.to[0].namespaceSelector) &&
+           has(e.to[0].podSelector) && e.to[0].podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-api'} &&
+           (!has(e.to[0].podSelector.matchExpressions) || size(e.to[0].podSelector.matchExpressions) == 0) &&
+           has(e.ports) && size(e.ports) == 1 &&
+           e.ports[0].protocol == 'TCP' && e.ports[0].port == variables.apiPort && !has(e.ports[0].endPort)) &&
+         ((variables.allowBridge && variables.appPhase in variables.bridgeGuardPhases) ?
+           (variables.bridgePort >= 1024 && variables.bridgePort <= 65535 &&
+            size(object.spec.egress) == 3 &&
+            object.spec.egress.exists(e,
+              has(e.to) && size(e.to) == 1 &&
+              !has(e.to[0].ipBlock) && !has(e.to[0].namespaceSelector) &&
+              has(e.to[0].podSelector) && e.to[0].podSelector.matchLabels == {'app.kubernetes.io/name': 'kodex-bridge'} &&
+              (!has(e.to[0].podSelector.matchExpressions) || size(e.to[0].podSelector.matchExpressions) == 0) &&
+              has(e.ports) && size(e.ports) == 1 &&
+              e.ports[0].protocol == 'TCP' && e.ports[0].port == variables.bridgePort && !has(e.ports[0].endPort))) :
+           size(object.spec.egress) == 2))
+    - name: isApprovedMetaUpdate
+      expression: >-
+        variables.op == 'UPDATE' &&
+        ((!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers)) ||
+         (has(object.metadata.finalizers) && has(oldObject.metadata.finalizers) && object.metadata.finalizers == oldObject.metadata.finalizers)) &&
+        ((!has(object.metadata.ownerReferences) && !has(oldObject.metadata.ownerReferences)) ||
+         (has(object.metadata.ownerReferences) && has(oldObject.metadata.ownerReferences) && object.metadata.ownerReferences == oldObject.metadata.ownerReferences)) &&
+        (!has(object.metadata.labels) || object.metadata.labels.all(k,
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k]) ||
+          k in ['app.kubernetes.io/managed-by', 'app.kubernetes.io/part-of', 'app.kubernetes.io/name', 'app.kubernetes.io/instance', 'app.kubernetes.io/version', 'app.kubernetes.io/component', 'helm.sh/chart'] ||
+          k.startsWith('kodex.stream29.github.io/'))) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k]) ||
+          k in ['meta.helm.sh/release-name', 'meta.helm.sh/release-namespace', 'helm.sh/resource-policy', 'kubectl.kubernetes.io/last-applied-configuration'] ||
+          k.startsWith('kodex.stream29.github.io/')))
+  validations:
+    - expression: "request.namespace == 'kodex'"
+      message: "kodex deployers may mutate resources only inside namespace kodex."
+    - expression: "!(variables.res in ['secrets', 'serviceaccounts', 'roles', 'rolebindings']) && !(variables.res == 'pods' && variables.subres == 'exec')"
+      message: "kodex deployers have zero permission to use pods/exec or mutate Secrets, ServiceAccounts, Roles, or RoleBindings."
+    - expression: >-
+        variables.isHelmHistory ||
+        (variables.validOpBinding &&
+         variables.windowPhaseAligned &&
+         variables.actionTag in variables.targetActions &&
+         (!(variables.op in ['UPDATE', 'DELETE']) ||
+          (variables.oldUidTag in variables.targetOldUids &&
+           variables.oldRvTag in variables.targetOldRvs)))
+      message: "Non-Helm mutation is denied: requires valid signed activeOperationId/activePlanSha256, aligned window/phase, matching approvedTargetActions, and exact oldObject UID + resourceVersion CAS on UPDATE/DELETE."
+    - expression: >-
+        variables.res != 'configmaps' ||
+        (variables.isApp && (
+          variables.appHelmHistory ||
+          (variables.objName == 'kodex-l7' && (
+            (variables.window == 'adopt' && variables.op == 'UPDATE') ||
+            (variables.window != 'adopt' && (variables.op == 'UPDATE' || variables.allowOptApp) && variables.l7ContentApproved)
+          )) ||
+          (variables.objName == 'kodex-migration-directive' && variables.presealContentApproved)
+        )) ||
+        (variables.isInfra && (
+          variables.infraHelmHistory ||
+          (variables.objName in variables.infraCoreConfigMaps && variables.op == 'UPDATE') ||
+          (variables.objName in variables.infraOptionalConfigMaps && (variables.op == 'UPDATE' || (variables.op == 'CREATE' && variables.window != 'adopt'))) ||
+          (variables.isMigMaterialCm && variables.op == 'CREATE' && variables.allowMig &&
+           variables.activePlanSha != '' && variables.migBundleSha != '' && variables.migDriverSha != '' &&
+           variables.migStepName != '' && variables.migStepDir != '' && variables.migStepStage != '' &&
+           variables.migScriptPath != '' && variables.migSourceSchema != '' && variables.migTargetSchema != '' &&
+           size(variables.migMaterialKeys) > 0 &&
+           has(object.immutable) && object.immutable == true &&
+           (!has(object.binaryData) || size(object.binaryData) == 0) &&
+           has(object.data) && size(object.data) == size(variables.migMaterialKeys) &&
+           variables.migMaterialKeys.all(k, k in object.data && object.data[k] != '') &&
+           has(object.metadata.labels) &&
+           'kodex.stream29.github.io/operation-id' in object.metadata.labels &&
+           object.metadata.labels['kodex.stream29.github.io/operation-id'] == variables.activeOpId &&
+           'kodex.stream29.github.io/active-step-seq' in object.metadata.labels &&
+           object.metadata.labels['kodex.stream29.github.io/active-step-seq'] == variables.activeStepSeq &&
+           has(object.metadata.annotations) &&
+           'kodex.stream29.github.io/plan-sha256' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/plan-sha256'] == variables.activePlanSha &&
+           'kodex.stream29.github.io/bundle-sha256' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/bundle-sha256'] == variables.migBundleSha &&
+           'kodex.stream29.github.io/driver-sha256' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/driver-sha256'] == variables.migDriverSha &&
+           'kodex.stream29.github.io/step-name' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/step-name'] == variables.migStepName &&
+           'kodex.stream29.github.io/step-direction' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/step-direction'] == variables.migStepDir &&
+           'kodex.stream29.github.io/step-stage' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/step-stage'] == variables.migStepStage &&
+           'kodex.stream29.github.io/script-path' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/script-path'] == variables.migScriptPath &&
+           (variables.migEdgeSqlPath == '' ?
+             !('kodex.stream29.github.io/edge-sql-path' in object.metadata.annotations) :
+             ('kodex.stream29.github.io/edge-sql-path' in object.metadata.annotations &&
+              object.metadata.annotations['kodex.stream29.github.io/edge-sql-path'] == variables.migEdgeSqlPath)) &&
+           'kodex.stream29.github.io/source-schema' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/source-schema'] == variables.migSourceSchema &&
+           'kodex.stream29.github.io/target-schema' in object.metadata.annotations &&
+           object.metadata.annotations['kodex.stream29.github.io/target-schema'] == variables.migTargetSchema)
+        ))
+      message: "ConfigMap mutation violates release ownership, Helm driver naming, exact before/after L7 Caddyfile or preseal directive content, allowPresealMount gate, or immutable migration material key/digest bindings."
+    - expression: >-
+        variables.res != 'configmaps' ||
+        variables.window != 'adopt' ||
+        variables.appHelmHistory ||
+        variables.infraHelmHistory ||
+        (variables.op == 'UPDATE' &&
+         variables.isApprovedMetaUpdate &&
+         ((!has(object.data) && !has(oldObject.data)) || (has(object.data) && has(oldObject.data) && object.data == oldObject.data)) &&
+         ((!has(object.binaryData) && !has(oldObject.binaryData)) || (has(object.binaryData) && has(oldObject.binaryData) && object.binaryData == oldObject.binaryData)) &&
+         ((!has(object.immutable) && !has(oldObject.immutable)) || (has(object.immutable) && has(oldObject.immutable) && object.immutable == oldObject.immutable)))
+      message: "Adoption locks non-Helm ConfigMap data, binaryData, and immutable fields unchanged (Branch 1 field-table lock)."
+    - expression: >-
+        variables.res != 'deployments' ||
+        (variables.isApp && (
+          (variables.objName in ['kodex-api', 'kodex-worker'] && variables.op == 'UPDATE') ||
+          (variables.objName in ['kodex-admin', 'kodex-l7'] && (variables.op == 'UPDATE' || (variables.allowOptApp && variables.window != 'adopt'))) ||
+          (variables.objName == 'kodex-bridge' && variables.allowBridge && variables.window == 'rolling' && (
+            (variables.op == 'CREATE' && variables.appPhase == 'bridge') ||
+            (variables.op == 'UPDATE' && variables.appPhase in variables.bridgeDeployPhases && object.spec == oldObject.spec) ||
+            (variables.op == 'DELETE' && variables.appPhase == 'retire')
+          ))
+        )) ||
+        (variables.isInfra && variables.objName in ['otel-collector', 'prometheus', 'tempo', 'grafana', 'kodex-probe'] && variables.op == 'UPDATE')
+      message: "Deployment mutation violates App/Infra ownership, Bridge exact rolling-phase lifecycle (CREATE=bridge, UPDATE immutable spec in bridge..a-only, DELETE=retire), or optional create/delete gate."
+    - expression: >-
+        variables.res != 'statefulsets' ||
+        (variables.isInfra && variables.objName in ['postgres', 'redis'] && variables.op == 'UPDATE')
+      message: "StatefulSet mutations are restricted to UPDATE on postgres/redis by kodex-infra-deployer only."
+    - expression: >-
+        variables.res != 'services' ||
+        (variables.isApp && (
+          (variables.objName in ['kodex-api', 'kodex-worker'] && variables.op == 'UPDATE') ||
+          (variables.objName in ['kodex-admin', 'kodex-api-headless'] && (variables.op == 'UPDATE' || (variables.allowOptApp && variables.window != 'adopt'))) ||
+          (variables.objName == 'kodex-bridge-headless' && variables.allowBridge && variables.window == 'rolling' && (
+            (variables.op == 'CREATE' && variables.appPhase == 'guard') ||
+            (variables.op == 'UPDATE' && variables.appPhase in variables.bridgeGuardPhases && object.spec == oldObject.spec) ||
+            (variables.op == 'DELETE' && variables.appPhase == 'serving')
+          ))
+        )) ||
+        (variables.isInfra && variables.objName in ['postgres', 'redis', 'collector', 'prometheus', 'tempo', 'grafana', 'probe'] && variables.op == 'UPDATE')
+      message: "Service mutation violates App/Infra ownership, Bridge Headless exact phase lifecycle (CREATE=guard, UPDATE immutable spec in guard..retire, DELETE=serving), or optional create/delete gate."
+    - expression: >-
+        variables.res != 'services' ||
+        (variables.window == 'adopt' ?
+          (variables.op == 'UPDATE' && object.spec == oldObject.spec && variables.isApprovedMetaUpdate) :
+          variables.nonAdoptServiceSpecOk)
+      message: "Service mutation violates adoption spec lock or non-adopt approved selector/headless contract."
+    - expression: >-
+        variables.res != 'networkpolicies' ||
+        (variables.isApp && (
+          (variables.objName in ['kodex-api-from-l7', 'kodex-l7', 'kodex-admin-internal-only'] &&
+           (variables.op == 'UPDATE' || (variables.allowOptApp && variables.window != 'adopt'))) ||
+          (variables.objName == 'kodex-bridge-from-l7' && variables.allowBridge && variables.window == 'rolling' && (
+            (variables.op == 'CREATE' && variables.appPhase == 'guard') ||
+            (variables.op == 'UPDATE' && variables.appPhase in variables.bridgeGuardPhases && object.spec == oldObject.spec) ||
+            (variables.op == 'DELETE' && variables.appPhase == 'serving')
+          ))
+        ))
+      message: "NetworkPolicy mutations are restricted to named App policies (Bridge policy strictly CREATE=guard, immutable UPDATE in guard..retire, DELETE=serving)."
+    - expression: >-
+        variables.res != 'networkpolicies' ||
+        (variables.window == 'adopt' ?
+          (variables.op == 'UPDATE' && object.spec == oldObject.spec && variables.isApprovedMetaUpdate) :
+          variables.nonAdoptNetworkPolicySpecOk)
+      message: "NetworkPolicy mutation violates adoption spec lock or non-adopt approved podSelector/ingress/egress contract."
+    - expression: >-
+        variables.res != 'jobs' ||
+        (variables.isInfra && variables.op == 'CREATE' && variables.allowMig && variables.stepSuffix != '' &&
+         variables.objName in ['kodex-migrate-' + variables.stepSuffix, 'kodex-verify-' + variables.stepSuffix])
+      message: "Job creation is allowed only for kodex-infra-deployer on the active operation+stepSeq SQL/verify Job during an authorized migration window."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kodex-deployer-release-and-secret-guard
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: admission-ownership
+spec:
+  policyName: kodex-deployer-release-and-secret-guard
+  validationActions: ["Deny"]
+  paramRef:
+    name: kodex-admission-window-params
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kodex
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kodex-storage-and-cluster-guard
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: admission-storage
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["storageclasses"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["persistentvolumes", "persistentvolumeclaims", "namespaces"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["clusterroles", "clusterrolebindings"]
+  matchConditions:
+    - name: only-kodex-deployers
+      expression: "request.userInfo.username in ['kodex-app-deployer', 'kodex-infra-deployer']"
+  variables:
+    - name: isInfra
+      expression: "request.userInfo.username == 'kodex-infra-deployer'"
+    - name: op
+      expression: "request.operation"
+    - name: res
+      expression: "request.resource.resource"
+    - name: objName
+      expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+    - name: allowStorageAdopt
+      expression: "has(params.data) && 'allowStorageAdoptionPatch' in params.data && params.data['allowStorageAdoptionPatch'] == 'true'"
+    - name: window
+      expression: "has(params.data) && 'window' in params.data ? params.data['window'].trim() : ''"
+    - name: activeOpId
+      expression: "has(params.data) && 'activeOperationId' in params.data ? params.data['activeOperationId'].trim() : ''"
+    - name: activePlanSha
+      expression: "has(params.data) && 'activePlanSha256' in params.data ? params.data['activePlanSha256'].trim() : ''"
+    - name: validOpBinding
+      expression: "variables.activeOpId.matches('^[a-z0-9][a-z0-9-]{1,33}[a-z0-9]$') && variables.activePlanSha.matches('^[0-9a-f]{64}$')"
+    - name: targetActions
+      expression: "has(params.data) && 'approvedTargetActions' in params.data && params.data['approvedTargetActions'] != '' ? params.data['approvedTargetActions'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: targetOldUids
+      expression: "has(params.data) && 'approvedTargetOldUids' in params.data && params.data['approvedTargetOldUids'] != '' ? params.data['approvedTargetOldUids'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: targetOldRvs
+      expression: "has(params.data) && 'approvedTargetOldResourceVersions' in params.data && params.data['approvedTargetOldResourceVersions'] != '' ? params.data['approvedTargetOldResourceVersions'].split(',').map(x, x.trim()).filter(x, x != '') : []"
+    - name: actionTag
+      expression: "variables.res + ':' + variables.objName + ':' + variables.op"
+    - name: oldUidTag
+      expression: "variables.op == 'UPDATE' && oldObject != null && has(oldObject.metadata) && has(oldObject.metadata.uid) ? (variables.res + ':' + variables.objName + ':' + oldObject.metadata.uid) : ''"
+    - name: oldRvTag
+      expression: "variables.op == 'UPDATE' && oldObject != null && has(oldObject.metadata) && has(oldObject.metadata.uid) && has(oldObject.metadata.resourceVersion) ? (variables.res + ':' + variables.objName + ':' + oldObject.metadata.uid + ':' + oldObject.metadata.resourceVersion) : ''"
+    - name: isApprovedStorageTarget
+      expression: >-
+        (variables.res == 'storageclasses' && variables.objName == 'kodex-local-retain') ||
+        (variables.res == 'persistentvolumes' && variables.objName in ['kodex-postgres-pv', 'kodex-redis-pv', 'kodex-otel-prometheus-pv', 'kodex-otel-tempo-pv', 'kodex-otel-grafana-pv']) ||
+        (variables.res == 'persistentvolumeclaims' && request.namespace == 'kodex' && variables.objName in ['postgres-data', 'redis-data', 'otel-prometheus-data', 'otel-tempo-data', 'otel-grafana-data'])
+    - name: pvAnnotationsPreserved
+      expression: >-
+        variables.op == 'UPDATE' &&
+        (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+          !k.startsWith('pv.kubernetes.io/') ||
+          (has(object.metadata.annotations) && k in object.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))
+    - name: storageMetaApproved
+      expression: >-
+        variables.op == 'UPDATE' &&
+        ((!has(object.metadata.finalizers) && !has(oldObject.metadata.finalizers)) ||
+         (has(object.metadata.finalizers) && has(oldObject.metadata.finalizers) && object.metadata.finalizers == oldObject.metadata.finalizers)) &&
+        (!has(object.metadata.labels) || object.metadata.labels.all(k,
+          (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k]) ||
+          k in ['app.kubernetes.io/managed-by', 'app.kubernetes.io/part-of', 'app.kubernetes.io/name', 'app.kubernetes.io/instance', 'app.kubernetes.io/version', 'app.kubernetes.io/component', 'helm.sh/chart'] ||
+          k.startsWith('kodex.stream29.github.io/'))) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k]) ||
+          k in ['meta.helm.sh/release-name', 'meta.helm.sh/release-namespace', 'helm.sh/resource-policy'] ||
+          k.startsWith('kodex.stream29.github.io/')))
+  validations:
+    - expression: "!(variables.res in ['namespaces', 'clusterroles', 'clusterrolebindings'])"
+      message: "kodex deployers have zero permission to mutate Namespaces, ClusterRoles, or ClusterRoleBindings."
+    - expression: >-
+        variables.isInfra && variables.op == 'UPDATE' && variables.window == 'adopt' &&
+        variables.allowStorageAdopt && variables.validOpBinding && variables.isApprovedStorageTarget &&
+        variables.actionTag in variables.targetActions &&
+        variables.oldUidTag in variables.targetOldUids &&
+        variables.oldRvTag in variables.targetOldRvs
+      message: "Storage mutations are forbidden except adopt-infra metadata-only UPDATE by kodex-infra-deployer on the 11 named static storage objects bound to a valid signed operation, approvedTargetActions, approvedTargetOldUids, and approvedTargetOldResourceVersions."
+    - expression: "variables.pvAnnotationsPreserved && variables.storageMetaApproved"
+      message: "Storage adoption must preserve pv.kubernetes.io/* annotations and finalizers, and may only add approved Helm adoption/retention metadata."
+    - expression: >-
+        !(variables.res in ['persistentvolumes', 'persistentvolumeclaims']) ||
+        (variables.op == 'UPDATE' && object.spec == oldObject.spec)
+      message: "PersistentVolume and PersistentVolumeClaim spec/binding fields must remain identical during adoption."
+    - expression: >-
+        variables.res != 'storageclasses' ||
+        (variables.op == 'UPDATE' &&
+         object.provisioner == oldObject.provisioner &&
+         ((!has(object.reclaimPolicy) && !has(oldObject.reclaimPolicy)) || (has(object.reclaimPolicy) && has(oldObject.reclaimPolicy) && object.reclaimPolicy == oldObject.reclaimPolicy)) &&
+         ((!has(object.volumeBindingMode) && !has(oldObject.volumeBindingMode)) || (has(object.volumeBindingMode) && has(oldObject.volumeBindingMode) && object.volumeBindingMode == oldObject.volumeBindingMode)) &&
+         ((!has(object.allowVolumeExpansion) && !has(oldObject.allowVolumeExpansion)) || (has(object.allowVolumeExpansion) && has(oldObject.allowVolumeExpansion) && object.allowVolumeExpansion == oldObject.allowVolumeExpansion)) &&
+         ((!has(object.parameters) && !has(oldObject.parameters)) || (has(object.parameters) && has(oldObject.parameters) && object.parameters == oldObject.parameters)) &&
+         ((!has(object.mountOptions) && !has(oldObject.mountOptions)) || (has(object.mountOptions) && has(oldObject.mountOptions) && object.mountOptions == oldObject.mountOptions)) &&
+         ((!has(object.allowedTopologies) && !has(oldObject.allowedTopologies)) || (has(object.allowedTopologies) && has(oldObject.allowedTopologies) && object.allowedTopologies == oldObject.allowedTopologies)))
+      message: "StorageClass business fields must remain identical during adoption (Branch 1 field-table lock)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kodex-storage-and-cluster-guard
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: admission-storage
+spec:
+  policyName: kodex-storage-and-cluster-guard
+  validationActions: ["Deny"]
+  paramRef:
+    name: kodex-admission-window-params
+    namespace: kube-system
+    parameterNotFoundAction: Deny

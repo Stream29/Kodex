@@ -1,0 +1,131 @@
+{{- include "kodex-infra.validateObservability" . -}}
+{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.prometheus" "mode" .Values.observability.prometheus.serviceAccountMode "image" .Values.observability.prometheus.image) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: prometheus
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.prometheus.serviceAccountMode "legacyAutomountFalse" false)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: {{ .Values.observability.prometheus.image }}
+          imagePullPolicy: {{ .Values.observability.prometheus.imagePullPolicy }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - {{ printf "--storage.tsdb.retention.time=%s" .Values.observability.prometheus.retentionTime }}
+            - {{ printf "--storage.tsdb.retention.size=%s" .Values.observability.prometheus.retentionSize }}
+            - --enable-feature=exemplar-storage
+          ports:
+            - name: http
+              containerPort: 9090
+          resources:
+            {{- include "kodex-infra.resources" .Values.observability.prometheus.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: {{ int .Values.observability.prometheus.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.prometheus.probes.readiness.timeoutSeconds }}
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: {{ int .Values.observability.prometheus.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.observability.prometheus.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.prometheus.probes.liveness.timeoutSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: prometheus-config
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+              readOnly: true
+            - name: alerts-config
+              mountPath: /etc/prometheus/alerts
+              readOnly: true
+            - name: expected-jvms
+              mountPath: /etc/prometheus/kodex-expected-jvms.yml
+              subPath: kodex-expected-jvms.yml
+              readOnly: true
+            {{- if .Values.observability.tls.rulesEnabled }}
+            - name: expected-tls
+              mountPath: /etc/prometheus/kodex-expected-tls.yml
+              subPath: kodex-expected-tls.yml
+              readOnly: true
+            {{- end }}
+            {{- if .Values.observability.capacity.rulesEnabled }}
+            - name: expected-capacity
+              mountPath: /etc/prometheus/kodex-expected-capacity.yml
+              subPath: kodex-expected-capacity.yml
+              readOnly: true
+            {{- end }}
+            - name: prometheus-data
+              mountPath: /prometheus
+      volumes:
+        - name: prometheus-config
+          configMap:
+            name: kodex-otel-prometheus-config
+        - name: alerts-config
+          configMap:
+            name: kodex-otel-alerts
+        - name: expected-jvms
+          configMap:
+            name: kodex-expected-jvms
+        {{- if .Values.observability.tls.rulesEnabled }}
+        - name: expected-tls
+          configMap:
+            name: kodex-expected-tls
+        {{- end }}
+        {{- if .Values.observability.capacity.rulesEnabled }}
+        - name: expected-capacity
+          configMap:
+            name: kodex-expected-capacity
+        {{- end }}
+        - name: prometheus-data
+          persistentVolumeClaim:
+            claimName: otel-prometheus-data

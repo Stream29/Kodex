@@ -1,0 +1,159 @@
+{{- include "kodex-infra.validateRedis" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+data:
+  redis.conf: |
+    bind 0.0.0.0
+    protected-mode yes
+    port 6379
+    dir /data
+    maxmemory {{ .Values.redis.config.maxmemory }}
+    maxmemory-policy {{ .Values.redis.config.maxmemoryPolicy }}
+    appendonly {{ .Values.redis.config.appendonly }}
+    appendfsync {{ .Values.redis.config.appendfsync }}
+{{- if not (kindIs "invalid" .Values.redis.config.aofUseRdbPreamble) }}
+    aof-use-rdb-preamble {{ .Values.redis.config.aofUseRdbPreamble }}
+{{- end }}
+    auto-aof-rewrite-percentage {{ int .Values.redis.config.autoAofRewritePercentage }}
+    auto-aof-rewrite-min-size {{ .Values.redis.config.autoAofRewriteMinSize }}
+{{- if eq (len .Values.redis.config.save) 0 }}
+    save ""
+{{- else }}
+{{- range .Values.redis.config.save }}
+    save {{ . }}
+{{- end }}
+{{- end }}
+{{- if .Values.redis.probeAcl.enabled }}
+    include /etc/redis/probe/user.conf
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+spec:
+  clusterIP: None
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+  selector:
+    app.kubernetes.io/name: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.redis.serviceAccountMode "legacyAutomountFalse" false)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ int .Values.redis.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image }}
+          imagePullPolicy: {{ .Values.redis.imagePullPolicy }}
+          command:
+            - sh
+            - -ec
+            - exec redis-server /etc/redis/redis.conf --requirepass "$REDIS_PASSWORD" --appendonly "${KODEX_REDIS_APPENDONLY:-yes}"
+          ports:
+            - name: redis
+              containerPort: 6379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.appSecretName }}
+                  key: KODEX_REDIS_PASSWORD
+            - name: KODEX_REDIS_APPENDONLY
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_REDIS_APPENDONLY
+          resources:
+            {{- include "kodex-infra.resources" .Values.redis.resources | nindent 12 }}
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG
+            initialDelaySeconds: {{ int .Values.redis.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.redis.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.redis.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ int .Values.redis.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG
+            initialDelaySeconds: {{ int .Values.redis.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.redis.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.redis.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ int .Values.redis.probes.liveness.failureThreshold }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+            - name: redis-config
+              mountPath: /etc/redis/redis.conf
+              subPath: redis.conf
+              readOnly: true
+            {{- if .Values.redis.probeAcl.enabled }}
+            - name: redis-probe-user
+              mountPath: /etc/redis/probe
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if .Values.redis.probeAcl.enabled }}
+        - name: redis-probe-user
+          secret:
+            secretName: {{ .Values.redis.probeAcl.secretName }}
+            defaultMode: 0440
+            items:
+              - key: user.conf
+                path: user.conf
+        {{- end }}
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: redis-data
+        - name: redis-config
+          configMap:
+            name: redis-config

@@ -1,0 +1,314 @@
+{{- include "kodex-app.validate" . -}}
+{{- $slot := include "kodex-app.workerReleaseSlot" . -}}
+{{- $rel := index .Values.releases $slot -}}
+{{- $jvm := default .Values.jvmDefaults $rel.jvm -}}
+{{- $presealEnabled := and (eq $rel.runtime "jvm") (not (kindIs "invalid" $rel.presealMount)) $rel.presealMount.worker -}}
+{{- $presealCli := and $presealEnabled $rel.presealMount.passCliFlags -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kodex-worker
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-worker
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: {{ include "kodex-app.workerReplicas" . }}
+{{- if include "kodex-app.workerAllowsRollingUpdate" . }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+{{- else }}
+  strategy:
+    type: Recreate
+{{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-worker
+        app.kubernetes.io/part-of: kodex
+        kodex.stream29.github.io/role: worker
+{{- if not (kindIs "invalid" .Values.configInputs.worker) }}
+      annotations:
+        kodex.stream29.github.io/config-inputs-sha256: {{ .Values.configInputs.worker | quote }}
+{{- end }}
+    spec:
+{{- if eq $rel.runtime "jvm" }}
+      serviceAccountName: default
+      automountServiceAccountToken: false
+{{- else if eq $rel.runtime "frozen-aot" }}
+{{- if not $rel.frozenAot.worker.omitServiceAccount }}
+      serviceAccountName: default
+{{- end }}
+{{- else }}
+{{- fail (printf "kodex-app: unsupported release runtime %q" $rel.runtime) }}
+{{- end }}
+      terminationGracePeriodSeconds: {{ int .Values.worker.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: kodex-worker
+          image: {{ include "kodex-app.imageRef" (dict "runtime" $rel.runtime "image" $rel.images.cloud) | quote }}
+          imagePullPolicy: {{ $rel.images.cloud.pullPolicy }}
+          args:
+{{- if eq $rel.runtime "jvm" }}
+{{- include "kodex-app.jvmCloudArgs" $jvm.worker | nindent 12 }}
+{{- end }}
+            - serve
+            - --role
+            - worker
+            - --pg-host
+            - {{ .Values.postgres.host }}
+            - --pg-port
+            - {{ .Values.postgres.port | toString | quote }}
+            - --pg-database
+            - {{ .Values.postgres.database }}
+            - --pg-user
+            - {{ .Values.postgres.appUser }}
+            - --pg-pool-max-size
+            - {{ .Values.worker.pgPoolMaxSize | toString | quote }}
+            - --pg-ro-pool-max-size
+            - {{ .Values.worker.pgRoPoolMaxSize | toString | quote }}
+            - --worker-probe-port
+            - {{ .Values.worker.probePort | toString | quote }}
+            - --redis-uri
+            - {{ .Values.redis.uri }}
+{{- if $presealCli }}
+            - --preseal-file
+            - /run/kodex/migration-directive/directive.json
+            - --preseal-status-file
+            - /var/lib/kodex-migration/status.json
+{{- end }}
+          ports:
+            - name: probe
+              containerPort: {{ int .Values.worker.probePort }}
+          env:
+{{- if eq $rel.runtime "frozen-aot" }}
+            - name: KODEX_AOT_MODE
+              value: {{ $rel.frozenAot.worker.aotMode | quote }}
+            - name: KODEX_AOT_LOG
+              value: {{ $rel.frozenAot.worker.aotLog | quote }}
+            - name: KODEX_EXTRA_JAVA_OPTS
+              value: {{ $rel.frozenAot.worker.extraJavaOpts | quote }}
+            - name: KODEX_TURN_KEY_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_TURN_KEY_PREFIX
+{{- else }}
+            - name: KODEX_TURN_KEY_PREFIX
+              value: {{ $rel.turnKeys.turnKeyPrefix | quote }}
+{{- if not (kindIs "invalid" $rel.turnKeys.admissionKeyPrefix) }}
+            - name: KODEX_TURN_ADMISSION_KEY_PREFIX
+              value: {{ $rel.turnKeys.admissionKeyPrefix | quote }}
+{{- end }}
+{{- if not (kindIs "invalid" $rel.turnKeys.envTerminalKeyPrefix) }}
+            - name: KODEX_ENV_TERMINAL_KEY_PREFIX
+              value: {{ $rel.turnKeys.envTerminalKeyPrefix | quote }}
+{{- end }}
+{{- end }}
+{{- if $presealEnabled }}
+            - name: KODEX_PRESEAL_FILE
+              value: /run/kodex/migration-directive/directive.json
+            - name: KODEX_PRESEAL_STATUS_FILE
+              value: /var/lib/kodex-migration/status.json
+{{- end }}
+            - name: KODEX_PUBLIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_PUBLIC_BASE_URL
+            - name: KODEX_PUBLIC_STATIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_PUBLIC_STATIC_BASE_URL
+            - name: KODEX_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app }}
+                  key: KODEX_PG_PASSWORD
+            - name: KODEX_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app }}
+                  key: KODEX_REDIS_PASSWORD
+            - name: KODEX_DEPLOYMENT_ENVIRONMENT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_DEPLOYMENT_ENVIRONMENT
+            - name: KODEX_OTEL_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_OTEL_ENABLED
+            - name: KODEX_OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_OTEL_EXPORTER_OTLP_ENDPOINT
+            - name: KODEX_OTEL_ROOT_SAMPLE_RATIO
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_OTEL_ROOT_SAMPLE_RATIO
+            - name: KODEX_JFR_PROFILING_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: KODEX_JFR_PROFILING_ENABLED
+            - name: KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.otel }}
+                  key: otlp_token
+            - name: HTTP_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: HTTP_PROXY
+            - name: HTTPS_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: HTTPS_PROXY
+{{- if .Values.webPush.enabled }}
+            - name: KODEX_WEB_PUSH_PROXY_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: HTTPS_PROXY
+            - name: KODEX_VAPID_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app }}
+                  key: KODEX_VAPID_PUBLIC_KEY
+                  optional: true
+            - name: KODEX_VAPID_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app }}
+                  key: KODEX_VAPID_PRIVATE_KEY
+                  optional: true
+            - name: KODEX_VAPID_SUBJECT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app }}
+                  key: KODEX_VAPID_SUBJECT
+                  optional: true
+{{- end }}
+            - name: NO_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: NO_PROXY
+            - name: http_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: HTTP_PROXY
+            - name: https_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: HTTPS_PROXY
+            - name: no_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ .Values.runtimeConfigMap }}
+                  key: NO_PROXY
+{{- if .Values.worker.pgCapacityEnabled }}
+            - name: KODEX_PG_CAPACITY_ENABLED
+              value: "true"
+{{- end }}
+{{- if gt (int .Values.worker.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - {{ printf "sleep %d" (int .Values.worker.preStopSleepSeconds) }}
+{{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: {{ .Values.worker.resources.requests.cpu | quote }}
+              memory: {{ .Values.worker.resources.requests.memory | quote }}
+            limits:
+              cpu: {{ .Values.worker.resources.limits.cpu | quote }}
+              memory: {{ .Values.worker.resources.limits.memory | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: otel-truststore
+              mountPath: /run/secrets/otel-trust
+              readOnly: true
+            - name: kodex-home
+              mountPath: /var/lib/kodex
+            - name: tmp
+              mountPath: /tmp
+{{- if $presealEnabled }}
+            - name: migration-directive
+              mountPath: /run/kodex/migration-directive
+              readOnly: true
+            - name: migration-state
+              mountPath: /var/lib/kodex-migration
+{{- end }}
+      volumes:
+        - name: otel-truststore
+          secret:
+            secretName: {{ .Values.secrets.otelTruststore }}
+            defaultMode: 0444
+        - name: kodex-home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+{{- if $presealEnabled }}
+        - name: migration-directive
+          configMap:
+            name: {{ .Values.preseal.configMapName }}
+            defaultMode: 0444
+            items:
+              - key: directive.json
+                path: directive.json
+        - name: migration-state
+          emptyDir:
+            sizeLimit: {{ .Values.preseal.stateVolumeSizeLimit }}
+{{- end }}

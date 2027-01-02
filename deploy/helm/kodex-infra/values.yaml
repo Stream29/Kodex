@@ -1,0 +1,252 @@
+# Baseline non-private defaults for kodex-infra.
+# Environment-specific files (environments/production/infra/values-prod.yaml,
+# environments/rehearsal/infra/values-rehearsal.yaml, and per-operation
+# release-values.yaml) must explicitly provide node affinity, host paths,
+# runtime URLs/proxies, PostgreSQL database/probe mode, Redis save/ACL state,
+# probe hostAliases/samplers, expected topology, and resource budgets.
+
+storage:
+  nodeHostname: "k3s-node"
+  volumes:
+    postgres:
+      hostPath: "/var/lib/kodex-k3s/postgres"
+      capacity: "64Gi"
+    redis:
+      hostPath: "/var/lib/kodex-k3s/redis"
+      capacity: "8Gi"
+    prometheus:
+      hostPath: "/var/lib/kodex-k3s/otel-prometheus"
+      capacity: "8Gi"
+    tempo:
+      hostPath: "/var/lib/kodex-k3s/otel-tempo"
+      capacity: "4Gi"
+    grafana:
+      hostPath: "/var/lib/kodex-k3s/otel-grafana"
+      capacity: "2Gi"
+
+runtimeConfig:
+  publicBaseUrl: "https://kodex.example.invalid"
+  publicStaticBaseUrl: "https://assets.kodex.example.invalid"
+  trustedProxies: "127.0.0.1/32"
+  deploymentEnvironment: "production"
+  otelEnabled: true
+  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  otelRootSampleRatio: "1.0"
+  jfrProfilingEnabled: false
+  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
+  turnKeyPrefix: "kodex:v7:turn"
+  redisAppendOnly: "yes"
+  # Optional key referenced by kodex-admin; omitted from ConfigMap when null.
+  commandAdmissionNamespace: null
+
+postgres:
+  # Non-secret database name matching POSTGRES_DB in kodex-postgres-secret.
+  database: "kodex"
+  # null keeps live `-d "$POSTGRES_DB"` on all three probes;
+  # "postgres" switches startup/readiness/liveness probes together to `-d postgres`.
+  probeDatabase: null
+  secretName: "kodex-postgres-secret"
+  # "legacy" preserves existing PodTemplate without adding ServiceAccount fields
+  # for zero-diff adoption; "hardened" adds serviceAccountName: default,
+  # automountServiceAccountToken: false, and requires a pinned @sha256 digest.
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 60
+  image: "postgres:17-bookworm"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    sharedBuffers: "384MB"
+    workMem: "2MB"
+    maxConnections: 80
+    effectiveCacheSize: "1GB"
+    walLevel: "logical"
+    maxWalSize: "2GB"
+    listenAddresses: "*"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "768Mi"
+    limits:
+      cpu: "3"
+      memory: "1536Mi"
+  dshmSizeLimit: "256Mi"
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 24
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+redis:
+  appSecretName: "kodex-app-secrets"
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 30
+  image: "redis:8-alpine"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    maxmemory: "256mb"
+    maxmemoryPolicy: "noeviction"
+    appendonly: "yes"
+    appendfsync: "everysec"
+    # "yes" | "no" | null (null omits aof-use-rdb-preamble to match pre-Gate-A live config).
+    aofUseRdbPreamble: "yes"
+    autoAofRewritePercentage: 100
+    autoAofRewriteMinSize: "64mb"
+    # Empty list emits `save ""`; non-empty list emits one `save <sec> <changes>` line per entry.
+    save: []
+  probeAcl:
+    enabled: false
+    secretName: "kodex-redis-probe"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "1"
+      memory: "768Mi"
+  probes:
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+observability:
+  expectedTopology:
+    apiReplicas: 2
+    workerReplicas: 1
+    redisProbe: false
+  tls:
+    # When true, creates ConfigMap/kodex-expected-tls and adds kodex-tls.yaml to Grafana alerting.
+    rulesEnabled: false
+  capacity:
+    # Rule-before-collector gate: enable rulesEnabled before probeSamplerEnabled.
+    rulesEnabled: false
+    probeSamplerEnabled: false
+  otelCollector:
+    serviceAccountMode: "legacy"
+    image: "otel/opentelemetry-collector-contrib:0.132.0"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-secrets"
+    tailSampling:
+      enabled: false
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3
+  prometheus:
+    serviceAccountMode: "legacy"
+    image: "prom/prometheus:v3.5.3"
+    imagePullPolicy: "IfNotPresent"
+    retentionTime: "30d"
+    retentionSize: "2GB"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "192Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  tempo:
+    serviceAccountMode: "legacy"
+    image: "grafana/tempo:2.9.2"
+    imagePullPolicy: "IfNotPresent"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "384Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  grafana:
+    # "legacy" keeps existing automountServiceAccountToken: false without serviceAccountName;
+    # "hardened" adds serviceAccountName: default and requires a pinned @sha256 digest.
+    serviceAccountMode: "legacy"
+    image: "grafana/grafana:12.3.6"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-grafana-secret"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "96Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  probe:
+    serviceAccountMode: "legacy"
+    image: "python:3.13.12-alpine3.23"
+    imagePullPolicy: "IfNotPresent"
+    hostAliases: []
+    redis:
+      enabled: false
+      secretName: "kodex-redis-probe"
+    privateCa:
+      # Optional public CA ConfigMap projection via SSL_CERT_FILE (for isolated rehearsal).
+      enabled: false
+      configMapName: null
+      key: null
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "500m"
+        memory: "64Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3

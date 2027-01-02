@@ -1,0 +1,132 @@
+{{- include "kodex-infra.validateNamespace" . -}}
+{{- include "kodex-infra.validateWorkloadIdentity" (dict "name" "observability.otelCollector" "mode" .Values.observability.otelCollector.serviceAccountMode "image" .Values.observability.otelCollector.image) -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: internal-metrics
+      port: 8888
+      targetPort: internal
+    - name: app-metrics
+      port: 9464
+      targetPort: prom-export
+  selector:
+    app.kubernetes.io/name: otel-collector
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-collector
+        app.kubernetes.io/part-of: kodex
+    spec:
+      {{- with (include "kodex-infra.workloadServiceAccount" (dict "mode" .Values.observability.otelCollector.serviceAccountMode "legacyAutomountFalse" false)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: collector
+          image: {{ .Values.observability.otelCollector.image }}
+          imagePullPolicy: {{ .Values.observability.otelCollector.imagePullPolicy }}
+          args:
+            - --config=/etc/otelcol-contrib/config.yaml
+            {{- if .Values.observability.otelCollector.tailSampling.enabled }}
+            - --config=env:KODEX_TRACE_OVERLAY
+            {{- end }}
+          {{- if .Values.observability.otelCollector.tailSampling.enabled }}
+          env:
+            - name: KODEX_TRACE_OVERLAY
+              value: |
+                processors:
+                  tail_sampling:
+                    decision_wait: 10s
+                    num_traces: 1024
+                    expected_new_traces_per_sec: 64
+                    policies:
+                      - {name: error, type: status_code, status_code: {status_codes: [ERROR]}}
+                      - {name: business, type: string_attribute, string_attribute: {key: kodex.outcome, values: [error, timeout, slowwriter]}}
+                      - {name: async, type: ottl_condition, ottl_condition: {error_mode: propagate, span: ["kind != SPAN_KIND_SERVER"]}}
+                      - {name: slow, type: latency, latency: {threshold_ms: 1000}}
+                      - {name: normal, type: probabilistic, probabilistic: {sampling_percentage: 10}}
+                service:
+                  pipelines:
+                    traces:
+                      processors: [memory_limiter, filter/kodex, transform/allowlist, tail_sampling, batch]
+          {{- end }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: internal
+              containerPort: 8888
+            - name: prom-export
+              containerPort: 9464
+          resources:
+            {{- include "kodex-infra.resources" .Values.observability.otelCollector.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: internal
+            periodSeconds: {{ int .Values.observability.otelCollector.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.otelCollector.probes.readiness.timeoutSeconds }}
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: internal
+            initialDelaySeconds: {{ int .Values.observability.otelCollector.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ int .Values.observability.otelCollector.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ int .Values.observability.otelCollector.probes.liveness.timeoutSeconds }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: collector-config
+              mountPath: /etc/otelcol-contrib/config.yaml
+              subPath: otel-collector-config.yaml
+              readOnly: true
+            - name: collector-secrets
+              mountPath: /run/secrets
+              readOnly: true
+      volumes:
+        - name: collector-config
+          configMap:
+            name: kodex-otel-collector-config
+        - name: collector-secrets
+          secret:
+            secretName: {{ .Values.observability.otelCollector.secretName }}
+            defaultMode: 0440

@@ -1,0 +1,1203 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "kodex-infra values schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "storage",
+    "runtimeConfig",
+    "postgres",
+    "redis",
+    "observability"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "observability"
+        ],
+        "properties": {
+          "observability": {
+            "required": [
+              "probe"
+            ],
+            "properties": {
+              "probe": {
+                "required": [
+                  "redis"
+                ],
+                "properties": {
+                  "redis": {
+                    "required": [
+                      "enabled"
+                    ],
+                    "properties": {
+                      "enabled": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "redis": {
+            "properties": {
+              "probeAcl": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "k8sName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "hostname": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+    },
+    "ipv4": {
+      "type": "string",
+      "pattern": "^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$"
+    },
+    "absoluteHostPath": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "allOf": [
+        {
+          "pattern": "^/[A-Za-z0-9._/-]+$"
+        },
+        {
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)|//|/$"
+          }
+        }
+      ]
+    },
+    "k8sQuantity": {
+      "type": "string",
+      "allOf": [
+        {
+          "pattern": "^[0-9]+(\\.[0-9]+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$"
+        },
+        {
+          "not": {
+            "pattern": "^0(\\.0+)?(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$"
+          }
+        }
+      ]
+    },
+    "imageRef": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 512,
+      "allOf": [
+        {
+          "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?/)?[a-z0-9]+([._/-][a-z0-9]+)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[0-9a-f]{64})?$"
+        },
+        {
+          "pattern": "(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[0-9a-f]{64})$"
+        },
+        {
+          "not": {
+            "pattern": ":latest(@|$)"
+          }
+        }
+      ]
+    },
+    "imagePullPolicy": {
+      "type": "string",
+      "enum": [
+        "IfNotPresent",
+        "Always",
+        "Never"
+      ]
+    },
+    "serviceAccountMode": {
+      "type": "string",
+      "enum": [
+        "legacy",
+        "hardened"
+      ]
+    },
+    "hardenedDigestConstraint": {
+      "if": {
+        "required": [
+          "serviceAccountMode"
+        ],
+        "properties": {
+          "serviceAccountMode": {
+            "const": "hardened"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "image": {
+            "pattern": "@sha256:[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "resourceSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "memory"
+      ],
+      "properties": {
+        "cpu": {
+          "$ref": "#/definitions/k8sQuantity"
+        },
+        "memory": {
+          "$ref": "#/definitions/k8sQuantity"
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "limits"
+      ],
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/resourceSpec"
+        },
+        "limits": {
+          "$ref": "#/definitions/resourceSpec"
+        }
+      }
+    },
+    "storageVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hostPath",
+        "capacity"
+      ],
+      "properties": {
+        "hostPath": {
+          "$ref": "#/definitions/absoluteHostPath"
+        },
+        "capacity": {
+          "$ref": "#/definitions/k8sQuantity"
+        }
+      }
+    },
+    "probeTimingsBasic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "periodSeconds",
+        "timeoutSeconds"
+      ],
+      "properties": {
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        }
+      }
+    },
+    "probeTimingsWithInitialDelay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "initialDelaySeconds",
+        "periodSeconds",
+        "timeoutSeconds"
+      ],
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        }
+      }
+    },
+    "probeTimingsWithThreshold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "periodSeconds",
+        "timeoutSeconds",
+        "failureThreshold"
+      ],
+      "properties": {
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        }
+      }
+    },
+    "probeTimingsFull": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "initialDelaySeconds",
+        "periodSeconds",
+        "timeoutSeconds",
+        "failureThreshold"
+      ],
+      "properties": {
+        "initialDelaySeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "periodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "failureThreshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        }
+      }
+    },
+    "httpUrl": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 512,
+      "pattern": "^https?://[^\\s]+$"
+    },
+    "optionalHttpUrl": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^(|https?://[^\\s]+)$"
+    },
+    "hostAlias": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ip",
+        "hostnames"
+      ],
+      "properties": {
+        "ip": {
+          "$ref": "#/definitions/ipv4"
+        },
+        "hostnames": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/definitions/hostname"
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nodeHostname",
+        "volumes"
+      ],
+      "properties": {
+        "nodeHostname": {
+          "$ref": "#/definitions/hostname"
+        },
+        "volumes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "postgres",
+            "redis",
+            "prometheus",
+            "tempo",
+            "grafana"
+          ],
+          "properties": {
+            "postgres": {
+              "$ref": "#/definitions/storageVolume"
+            },
+            "redis": {
+              "$ref": "#/definitions/storageVolume"
+            },
+            "prometheus": {
+              "$ref": "#/definitions/storageVolume"
+            },
+            "tempo": {
+              "$ref": "#/definitions/storageVolume"
+            },
+            "grafana": {
+              "$ref": "#/definitions/storageVolume"
+            }
+          }
+        }
+      }
+    },
+    "runtimeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publicBaseUrl",
+        "publicStaticBaseUrl",
+        "trustedProxies",
+        "deploymentEnvironment",
+        "otelEnabled",
+        "otelExporterOtlpEndpoint",
+        "otelRootSampleRatio",
+        "jfrProfilingEnabled",
+        "probeBaseUrl",
+        "httpProxy",
+        "httpsProxy",
+        "noProxy",
+        "turnKeyPrefix",
+        "redisAppendOnly"
+      ],
+      "properties": {
+        "publicBaseUrl": {
+          "$ref": "#/definitions/httpUrl"
+        },
+        "publicStaticBaseUrl": {
+          "$ref": "#/definitions/httpUrl"
+        },
+        "trustedProxies": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^[0-9a-fA-F:.,/]+$"
+        },
+        "deploymentEnvironment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+        },
+        "otelEnabled": {
+          "type": "boolean"
+        },
+        "otelExporterOtlpEndpoint": {
+          "$ref": "#/definitions/httpUrl"
+        },
+        "otelRootSampleRatio": {
+          "type": "string",
+          "pattern": "^(0(\\.[0-9]+)?|1(\\.0+)?)$"
+        },
+        "jfrProfilingEnabled": {
+          "type": "boolean"
+        },
+        "probeBaseUrl": {
+          "$ref": "#/definitions/httpUrl"
+        },
+        "httpProxy": {
+          "$ref": "#/definitions/optionalHttpUrl"
+        },
+        "httpsProxy": {
+          "$ref": "#/definitions/optionalHttpUrl"
+        },
+        "noProxy": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^[^\\s]*$"
+        },
+        "turnKeyPrefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        },
+        "redisAppendOnly": {
+          "type": "string",
+          "enum": [
+            "yes",
+            "no"
+          ]
+        },
+        "commandAdmissionNamespace": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$"
+        }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "secretName",
+        "serviceAccountMode",
+        "terminationGracePeriodSeconds",
+        "image",
+        "imagePullPolicy",
+        "config",
+        "resources",
+        "dshmSizeLimit",
+        "probes"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/hardenedDigestConstraint"
+        },
+        {
+          "if": {
+            "required": [
+              "probeDatabase"
+            ],
+            "properties": {
+              "probeDatabase": {
+                "const": "postgres"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "database": {
+                "not": {
+                  "pattern": "^[Pp][Oo][Ss][Tt][Gg][Rr][Ee][Ss]$"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "database": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$"
+        },
+        "probeDatabase": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            null,
+            "postgres"
+          ]
+        },
+        "secretName": {
+          "$ref": "#/definitions/k8sName"
+        },
+        "serviceAccountMode": {
+          "$ref": "#/definitions/serviceAccountMode"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600
+        },
+        "image": {
+          "$ref": "#/definitions/imageRef"
+        },
+        "imagePullPolicy": {
+          "$ref": "#/definitions/imagePullPolicy"
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sharedBuffers",
+            "workMem",
+            "maxConnections",
+            "effectiveCacheSize",
+            "walLevel",
+            "maxWalSize",
+            "listenAddresses"
+          ],
+          "properties": {
+            "sharedBuffers": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$"
+            },
+            "workMem": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$"
+            },
+            "maxConnections": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 500
+            },
+            "effectiveCacheSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$"
+            },
+            "walLevel": {
+              "type": "string",
+              "enum": [
+                "logical",
+                "replica"
+              ]
+            },
+            "maxWalSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|kB|MB|GB|TB)$"
+            },
+            "listenAddresses": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(\\*|[0-9a-zA-Z._:,-]+)$"
+            }
+          }
+        },
+        "resources": {
+          "$ref": "#/definitions/resources"
+        },
+        "dshmSizeLimit": {
+          "$ref": "#/definitions/k8sQuantity"
+        },
+        "probes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "startup",
+            "readiness",
+            "liveness"
+          ],
+          "properties": {
+            "startup": {
+              "$ref": "#/definitions/probeTimingsWithThreshold"
+            },
+            "readiness": {
+              "$ref": "#/definitions/probeTimingsWithThreshold"
+            },
+            "liveness": {
+              "$ref": "#/definitions/probeTimingsFull"
+            }
+          }
+        }
+      }
+    },
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "appSecretName",
+        "serviceAccountMode",
+        "terminationGracePeriodSeconds",
+        "image",
+        "imagePullPolicy",
+        "config",
+        "probeAcl",
+        "resources",
+        "probes"
+      ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/hardenedDigestConstraint"
+        }
+      ],
+      "properties": {
+        "appSecretName": {
+          "$ref": "#/definitions/k8sName"
+        },
+        "serviceAccountMode": {
+          "$ref": "#/definitions/serviceAccountMode"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 300
+        },
+        "image": {
+          "$ref": "#/definitions/imageRef"
+        },
+        "imagePullPolicy": {
+          "$ref": "#/definitions/imagePullPolicy"
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxmemory",
+            "maxmemoryPolicy",
+            "appendonly",
+            "appendfsync",
+            "autoAofRewritePercentage",
+            "autoAofRewriteMinSize",
+            "save"
+          ],
+          "properties": {
+            "maxmemory": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(b|kb|k|mb|m|gb|g)$"
+            },
+            "maxmemoryPolicy": {
+              "type": "string",
+              "enum": [
+                "noeviction"
+              ]
+            },
+            "appendonly": {
+              "type": "string",
+              "enum": [
+                "yes",
+                "no"
+              ]
+            },
+            "appendfsync": {
+              "type": "string",
+              "enum": [
+                "everysec",
+                "always",
+                "no"
+              ]
+            },
+            "aofUseRdbPreamble": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "yes",
+                "no",
+                null
+              ]
+            },
+            "autoAofRewritePercentage": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "autoAofRewriteMinSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(b|kb|k|mb|m|gb|g)$"
+            },
+            "save": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]* [1-9][0-9]*$"
+              }
+            }
+          }
+        },
+        "probeAcl": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "secretName"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "$ref": "#/definitions/k8sName"
+            }
+          }
+        },
+        "resources": {
+          "$ref": "#/definitions/resources"
+        },
+        "probes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "readiness",
+            "liveness"
+          ],
+          "properties": {
+            "readiness": {
+              "$ref": "#/definitions/probeTimingsFull"
+            },
+            "liveness": {
+              "$ref": "#/definitions/probeTimingsFull"
+            }
+          }
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expectedTopology",
+        "tls",
+        "capacity",
+        "otelCollector",
+        "prometheus",
+        "tempo",
+        "grafana",
+        "probe"
+      ],
+      "properties": {
+        "expectedTopology": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "apiReplicas",
+            "workerReplicas",
+            "redisProbe"
+          ],
+          "properties": {
+            "apiReplicas": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            "workerReplicas": {
+              "type": "integer",
+              "const": 1
+            },
+            "redisProbe": {
+              "type": "boolean"
+            }
+          }
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "rulesEnabled"
+          ],
+          "properties": {
+            "rulesEnabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "rulesEnabled",
+            "probeSamplerEnabled"
+          ],
+          "if": {
+            "required": [
+              "probeSamplerEnabled"
+            ],
+            "properties": {
+              "probeSamplerEnabled": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rulesEnabled": {
+                "const": true
+              }
+            }
+          },
+          "properties": {
+            "rulesEnabled": {
+              "type": "boolean"
+            },
+            "probeSamplerEnabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "otelCollector": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccountMode",
+            "image",
+            "imagePullPolicy",
+            "secretName",
+            "tailSampling",
+            "resources",
+            "probes"
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/hardenedDigestConstraint"
+            }
+          ],
+          "properties": {
+            "serviceAccountMode": {
+              "$ref": "#/definitions/serviceAccountMode"
+            },
+            "image": {
+              "$ref": "#/definitions/imageRef"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/definitions/imagePullPolicy"
+            },
+            "secretName": {
+              "$ref": "#/definitions/k8sName"
+            },
+            "tailSampling": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "readiness",
+                "liveness"
+              ],
+              "properties": {
+                "readiness": {
+                  "$ref": "#/definitions/probeTimingsBasic"
+                },
+                "liveness": {
+                  "$ref": "#/definitions/probeTimingsWithInitialDelay"
+                }
+              }
+            }
+          }
+        },
+        "prometheus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccountMode",
+            "image",
+            "imagePullPolicy",
+            "retentionTime",
+            "retentionSize",
+            "resources",
+            "probes"
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/hardenedDigestConstraint"
+            }
+          ],
+          "properties": {
+            "serviceAccountMode": {
+              "$ref": "#/definitions/serviceAccountMode"
+            },
+            "image": {
+              "$ref": "#/definitions/imageRef"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/definitions/imagePullPolicy"
+            },
+            "retentionTime": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(y|w|d|h|m|s)$"
+            },
+            "retentionSize": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)$"
+            },
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "readiness",
+                "liveness"
+              ],
+              "properties": {
+                "readiness": {
+                  "$ref": "#/definitions/probeTimingsBasic"
+                },
+                "liveness": {
+                  "$ref": "#/definitions/probeTimingsWithInitialDelay"
+                }
+              }
+            }
+          }
+        },
+        "tempo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccountMode",
+            "image",
+            "imagePullPolicy",
+            "resources",
+            "probes"
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/hardenedDigestConstraint"
+            }
+          ],
+          "properties": {
+            "serviceAccountMode": {
+              "$ref": "#/definitions/serviceAccountMode"
+            },
+            "image": {
+              "$ref": "#/definitions/imageRef"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/definitions/imagePullPolicy"
+            },
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "readiness",
+                "liveness"
+              ],
+              "properties": {
+                "readiness": {
+                  "$ref": "#/definitions/probeTimingsBasic"
+                },
+                "liveness": {
+                  "$ref": "#/definitions/probeTimingsWithInitialDelay"
+                }
+              }
+            }
+          }
+        },
+        "grafana": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccountMode",
+            "image",
+            "imagePullPolicy",
+            "secretName",
+            "resources",
+            "probes"
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/hardenedDigestConstraint"
+            }
+          ],
+          "properties": {
+            "serviceAccountMode": {
+              "$ref": "#/definitions/serviceAccountMode"
+            },
+            "image": {
+              "$ref": "#/definitions/imageRef"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/definitions/imagePullPolicy"
+            },
+            "secretName": {
+              "$ref": "#/definitions/k8sName"
+            },
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "readiness",
+                "liveness"
+              ],
+              "properties": {
+                "readiness": {
+                  "$ref": "#/definitions/probeTimingsBasic"
+                },
+                "liveness": {
+                  "$ref": "#/definitions/probeTimingsWithInitialDelay"
+                }
+              }
+            }
+          }
+        },
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "serviceAccountMode",
+            "image",
+            "imagePullPolicy",
+            "hostAliases",
+            "redis",
+            "privateCa",
+            "resources",
+            "probes"
+          ],
+          "allOf": [
+            {
+              "$ref": "#/definitions/hardenedDigestConstraint"
+            }
+          ],
+          "properties": {
+            "serviceAccountMode": {
+              "$ref": "#/definitions/serviceAccountMode"
+            },
+            "image": {
+              "$ref": "#/definitions/imageRef"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/definitions/imagePullPolicy"
+            },
+            "hostAliases": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "$ref": "#/definitions/hostAlias"
+              }
+            },
+            "redis": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled",
+                "secretName"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "secretName": {
+                  "$ref": "#/definitions/k8sName"
+                }
+              }
+            },
+            "privateCa": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "enabled"
+              ],
+              "if": {
+                "required": [
+                  "enabled"
+                ],
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "configMapName",
+                  "key"
+                ],
+                "properties": {
+                  "configMapName": {
+                    "$ref": "#/definitions/k8sName"
+                  },
+                  "key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "allOf": [
+                      {
+                        "pattern": "^[A-Za-z0-9._-]+$"
+                      },
+                      {
+                        "not": {
+                          "pattern": "\\.\\."
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "configMapName": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "key": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "resources": {
+              "$ref": "#/definitions/resources"
+            },
+            "probes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "readiness",
+                "liveness"
+              ],
+              "properties": {
+                "readiness": {
+                  "$ref": "#/definitions/probeTimingsBasic"
+                },
+                "liveness": {
+                  "$ref": "#/definitions/probeTimingsWithInitialDelay"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

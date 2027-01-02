@@ -1,0 +1,13 @@
+{{- include "kodex-app.validate" . -}}
+{{- if .Values.preseal.configMapEnabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.preseal.configMapName }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-migration-directive
+    app.kubernetes.io/part-of: kodex
+data:
+  directive.json: {{ include "kodex-app.presealDirectiveJson" . | quote }}
+{{- end }}

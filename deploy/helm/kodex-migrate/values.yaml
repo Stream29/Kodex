@@ -1,0 +1,107 @@
+# Base input contract for kodex-migrate (HU39 R3 §4 & §5; unidirectional SQL & Exact verify Jobs).
+# Rendered per operation step via `helm template` and applied explicitly by H3; never a long-lived Release or Helm hook.
+# Do not put secrets, forged digests, floating tags, or executable SQL here.
+
+namespace: kodex
+
+# Bound by H3 per operation step; Job name is derived as kodex-(migrate|verify)-<operationId>-s<activeStepSeq> (<= 57 chars).
+operationId: null
+activeStepSeq: null
+planSha256: null
+
+# Mandatory Pod schedulingGate held until H3 verifies unique Job/Pod UID, owner, image, and immutable material.
+schedulingGateName: kodex.stream29.github.io/migration-release-gate
+
+# Allowed modes: "sql" | "verify"
+mode: null
+
+image:
+  repository: null
+  tag: null
+  digest: null
+  pullPolicy: IfNotPresent
+
+# Required non-secret immutable single-volume material projection in mode=sql (<= 900 KiB encoded); must be null in mode=verify.
+# Every file's sha256 is verified against sha256sum(content); `driver/driver.sh` MUST match the
+# Chart's packaged `driver/driver.sh` byte-for-byte; `bundleSha256` MUST equal sha256sum of the
+# sorted canonical manifest lines `<sha256>  <path>\n` across all files.
+# Shape in mode=sql:
+#   configMapName: null | "kodex-migrate-mat-<operationId>-s<activeStepSeq>"
+#   bundleSha256: "<64-hex>"
+#   driverPath: "/mnt/migration/driver/driver.sh"
+#   maxEncodedBytes: 921600
+#   files: [{ key: "f0001", path: "driver/driver.sh", sha256: "<64-hex>", content: "..." }, ...]
+material: null
+
+# Required unidirectional migration step binding in mode=sql; must be null in mode=verify.
+# Shape in mode=sql:
+#   name: "to-0-24-0"
+#   direction: "forward" | "rollback"
+#   stage: "expand" | "rollback-expand" | "upgrade" | "rollback" | "switch" | "clean" | "contract"
+#   scriptPath: "scripts/maintenance/to-0-24-0/expand.sql"
+#   edgeSqlPath: "scripts/maintenance/to-0-24-0/edge.sql"  # required when sourceSchema != targetSchema; null otherwise
+#   sourceSchema: 33 | "0.24.0"  # ONLY whitelisted legacy 33 or canonical X.Y.Z >= 0.24.0 (32 forbidden)
+#   targetSchema: "0.24.0" | 33  # 33->0.24.0 is the unique legacy structural edge; switch/clean allowed ONLY on 33->0.24.0
+#   isolationReceiptRef: null | "<external-ref>"  # required for upgrade | rollback | switch
+#   redisDrainReceiptRef: null | "<external-ref>"
+#   batchBudget: null | { maxBatches: 100000, maxDurationSeconds: 43200, maxBytes: 10737418240 }
+#     (ALL 3 positive integers REQUIRED for B-class 33->0.24.0 expand/clean, with maxDurationSeconds < timeouts.socketTimeoutSeconds)
+step: null
+
+# Required Exact verification contract in mode=verify; must be null in mode=sql.
+# verify-job.yaml unconditionally invokes `migrate --verify-only --pg-pool-max-size 2` (no RO pool).
+# Shape in mode=verify:
+#   expectedSchema: "0.24.0" | 33
+#   verifyOnly: true
+#   jvm:
+#     xms: "256m"
+#     xmx: "640m"
+#     gcFlags: ["-XX:+UseG1GC", "-XX:+UseCompressedOops"]
+verify: null
+
+pg:
+  host: postgres.kodex.svc.cluster.local
+  port: 5432
+  database: kodex
+  # Maintenance probe database verified in an earlier infra-upgrade window; must strictly differ from pg.database.
+  probeDatabase: postgres
+  schema: public
+  # Allowed values: disable | allow | prefer | require | verify-ca | verify-full
+  sslMode: disable
+  ca:
+    enabled: false
+    secretName: null
+    secretKey: ca.crt
+    mountPath: /run/secrets/pg-ca/ca.crt
+  # Explicit maintenance/schema owner role must be supplied per operation; never guessed.
+  ownerRole: null
+  appRole: kodex_app
+  roRole: kodex_sql_ro
+  # Owner password Secret reference only (injected via secretKeyRef env; never PGPASSFILE, no SMTP, no RO password).
+  credentials:
+    secretName: null
+    ownerPasswordKey: null
+
+resources:
+  sql:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  verify:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+
+# Must satisfy lockTimeoutSeconds < statementBudgetSeconds < socketTimeoutSeconds < jobActiveDeadlineSeconds <= 86400.
+# Supports long-running Expand/Clean Jobs up to 86400s (24h, HU39 §5 L49).
+timeouts:
+  lockTimeoutSeconds: 30
+  statementBudgetSeconds: 420
+  socketTimeoutSeconds: 480
+  jobActiveDeadlineSeconds: 600

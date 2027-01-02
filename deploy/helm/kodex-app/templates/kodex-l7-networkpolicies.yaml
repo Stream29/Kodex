@@ -1,0 +1,97 @@
+{{- if include "kodex-app.l7Enabled" . }}
+{{- if include "kodex-app.apiFromL7PolicyEnabled" . }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kodex-api-from-l7
+  namespace: {{ .Values.namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-l7
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.api.port }}
+---
+{{- end }}
+{{- if include "kodex-app.bridgeGuardEnabled" . }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kodex-bridge-from-l7
+  namespace: {{ .Values.namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-bridge
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-l7
+      ports:
+        - protocol: TCP
+          port: {{ include "kodex-app.bridgePort" . }}
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kodex-l7
+  namespace: {{ .Values.namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-l7
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: {{ .Values.l7.edges.ecs.cidr }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-probe
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.l7.port }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-api
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.api.port }}
+{{- if include "kodex-app.bridgeGuardEnabled" . }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kodex-bridge
+      ports:
+        - protocol: TCP
+          port: {{ include "kodex-app.bridgePort" . }}
+{{- end }}
+{{- end }}

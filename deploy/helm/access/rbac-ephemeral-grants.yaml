@@ -1,0 +1,183 @@
+# Short-lived, operation-scoped additional RBAC Roles (HU39 R3 §2.4, §3 L35, §4 L42; P1-5).
+# NEVER persistently bound. External admin binds only the exact required Role for the specific
+# authorized step (with matching kube-system/kodex-admission-window-params flags) and revokes it immediately after.
+# Zero Secret API, zero pods/exec, zero namespace-wide pods/delete, zero namespace-wide pods/log,
+# zero RBAC, zero storage management, zero cluster-admin fallback.
+---
+# 1. Optional steady App resource lifecycle (separate approval only: creating/deleting optional Admin,
+#    L7, or migration directive ConfigMap objects).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-app-optional-lifecycle
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-app-optional-lifecycle
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames:
+      - kodex-admin
+      - kodex-l7
+    verbs: ["delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames:
+      - kodex-admin
+      - kodex-api-headless
+    verbs: ["delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames:
+      - kodex-api-from-l7
+      - kodex-l7
+      - kodex-admin-internal-only
+    verbs: ["delete"]
+---
+# 2. Temporary Bridge B three-object window grant (HU39 §3 L35).
+#    Bind to kodex-app-deployer ONLY during an authorized rolling-upgrade window with
+#    allowBridgeResources="true" and window="rolling"; revoke immediately after phase 13 serving.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-app-bridge-window
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-app-bridge-window
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames:
+      - kodex-bridge
+    verbs: ["get", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames:
+      - kodex-bridge-headless
+    verbs: ["get", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames:
+      - kodex-bridge-from-l7
+    verbs: ["get", "update", "patch", "delete"]
+---
+# 3a. Prepull / bounded-hold Pod create & observe grant (no business Secrets; NO pods/delete!).
+#     Fixed non-business commands and operation labels enforced by ValidatingAdmissionPolicy/kodex-pod-create-guard.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-prepull-hold
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-prepull-hold
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create"]
+---
+# 3b. Prepull / bounded-hold single-Pod cleanup template (P1-5).
+#     NEVER apply with an empty/wildcard resourceNames list.
+#     External admin substitutes the exact approved prepull/hold Pod name AND records `<name>:<uid>` in
+#     `kube-system/kodex-admission-window-params.data.approvedEphemeralDeletePods` (enforced by
+#     ValidatingAdmissionPolicy/kodex-pod-delete-guard), then deletes both Role and RoleBinding immediately after.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-prepull-pod-delete-template
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-prepull-pod-delete
+  annotations:
+    kodex.stream29.github.io/template-placeholder: "Replace REPLACE_WITH_APPROVED_EPHEMERAL_POD_NAME with the exact approved prepull/hold Pod name before binding."
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames:
+      - REPLACE_WITH_APPROVED_EPHEMERAL_POD_NAME
+    verbs: ["get", "delete"]
+---
+# 4a. H4 Migration Job & immutable material ConfigMap CREATE write grant (P1-5 split: write-only).
+#     Bind ONLY while creating the step's immutable ConfigMap and gated Job, then revoke immediately
+#     (before or alongside ungating) while keeping `kodex-ephemeral-migration-read` for terminal observation.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-migration-create
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-migration-create
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+# 4b. H4 Migration read-only observation grant (P1-5 split: zero write verbs, zero pods/log).
+#     Stays bound after revoking `kodex-ephemeral-migration-create` and `kodex-ephemeral-migration-pod-ungate-*`
+#     so H3 can verify immutable material ConfigMap, Job/Pod UIDs, and terminal Pod status/termination message.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-migration-read
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-migration-read
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+---
+# 4c. H4 single-Pod schedulingGate removal template (HU39 §4 L42; P1-5 split: single-Pod ungate write).
+#     NEVER apply with an empty/wildcard resourceNames list.
+#     External admin substitutes the single verified unscheduled original Job Pod name BEFORE binding
+#     (together with verifiedMigrationJobUid/verifiedMigrationPodName/verifiedMigrationPodUid and
+#     allowMigrationPodGateRemoval="true"), applies a JSON Patch with `test` on UID/resourceVersion/schedulingGates
+#     to remove only that gate, and deletes both Role and RoleBinding immediately after ungating.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kodex-ephemeral-migration-pod-ungate-template
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/access-scope: ephemeral-migration-pod-ungate
+  annotations:
+    kodex.stream29.github.io/template-placeholder: "Replace REPLACE_WITH_VERIFIED_MIGRATION_POD_NAME with the exact verified unscheduled Job Pod name before binding."
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames:
+      - REPLACE_WITH_VERIFIED_MIGRATION_POD_NAME
+    verbs: ["get", "patch"]

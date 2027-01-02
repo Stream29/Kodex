@@ -1,0 +1,21 @@
+# Patterns ignored when packaging the kodex-infra OCI chart.
+# Note: files/ is intentionally NOT ignored because the whitelist packager
+# stages verified copies of deploy/otel/* and optional deploy/k8s/capacity/*
+# into files/ immediately before `helm package`.
+.DS_Store
+.git/
+.gitignore
+.bzr/
+.bzrignore
+.hg/
+.hgignore
+.svn/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.project
+.idea/
+*.tmproj
+.vscode/

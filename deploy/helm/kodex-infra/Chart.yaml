@@ -1,0 +1,10 @@
+apiVersion: v2
+name: kodex-infra
+description: Single-node k3s stateful infrastructure and OpenTelemetry observability stack for Kodex
+type: application
+version: 0.1.0
+home: https://github.com/Stream29/Kodex
+sources:
+  - https://github.com/Stream29/Kodex
+annotations:
+  org.opencontainers.image.source: https://github.com/Stream29/Kodex

@@ -1,0 +1,21 @@
+{{- include "kodex-app.validate" . -}}
+{{- if include "kodex-app.bridgeGuardEnabled" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: kodex-bridge-headless
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-bridge
+    app.kubernetes.io/part-of: kodex
+    kodex.stream29.github.io/role: api
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  ports:
+    - name: https
+      port: {{ include "kodex-app.bridgePort" . }}
+      targetPort: https
+  selector:
+    app.kubernetes.io/name: kodex-bridge
+{{- end }}

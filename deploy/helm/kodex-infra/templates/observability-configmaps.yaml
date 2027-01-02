@@ -1,0 +1,145 @@
+{{- include "kodex-infra.validateObservability" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-expected-jvms
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: observability
+data:
+  kodex-expected-jvms.yml: |
+    groups:
+      - name: kodex-topology
+        rules:
+          - record: kodex:expected_jvms
+            labels:
+              deployment_environment_name: {{ .Values.runtimeConfig.deploymentEnvironment }}
+              service_role: api
+            expr: vector({{ int .Values.observability.expectedTopology.apiReplicas }})
+          - record: kodex:expected_jvms
+            labels:
+              deployment_environment_name: {{ .Values.runtimeConfig.deploymentEnvironment }}
+              service_role: worker
+            expr: vector({{ int .Values.observability.expectedTopology.workerReplicas }})
+{{- if .Values.observability.expectedTopology.redisProbe }}
+          - record: kodex:expected_redis_probe
+            expr: vector(1)
+{{- end }}
+---
+{{- $collectorConfig := dict "otel-collector-config.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/otel-collector-config.yaml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-collector-config
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $collectorConfig | nindent 2 }}
+---
+{{- $prometheusConfig := dict "prometheus.yml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/prometheus.yml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-prometheus-config
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $prometheusConfig | nindent 2 }}
+---
+{{- $alertsConfig := dict "kodex-alerts.yml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/alerts/kodex-alerts.yml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-alerts
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $alertsConfig | nindent 2 }}
+---
+{{- $tempoConfig := dict "tempo.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/tempo.yaml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-tempo-config
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $tempoConfig | nindent 2 }}
+---
+{{- $probeScript := dict "probe-kodex.py" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/scripts/probe-kodex.py")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-probe-script
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $probeScript | nindent 2 }}
+---
+{{- $grafanaAlerting := dict "kodex.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/grafana/provisioning/alerting/kodex.yaml")) }}
+{{- if .Values.observability.tls.rulesEnabled }}
+{{- $_ := set $grafanaAlerting "kodex-tls.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/k3s-only/kodex-tls.yaml")) }}
+{{- end }}
+{{- if .Values.observability.capacity.rulesEnabled }}
+{{- $_ := set $grafanaAlerting "kodex-capacity.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/k8s/capacity/grafana.yaml")) }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-grafana-alerting
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $grafanaAlerting | nindent 2 }}
+---
+{{- $grafanaDashboardsProv := dict "kodex.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/grafana/provisioning/dashboards/kodex.yaml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-grafana-dashboards-prov
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $grafanaDashboardsProv | nindent 2 }}
+---
+{{- $grafanaDatasources := dict
+  "prometheus.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/grafana/provisioning/datasources/prometheus.yaml"))
+  "tempo.yaml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/grafana/provisioning/datasources/tempo.yaml"))
+}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-grafana-datasources
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $grafanaDatasources | nindent 2 }}
+---
+{{- $grafanaDashboardJson := dict "kodex-phase1.json" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/grafana/dashboards/kodex-phase1.json")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-otel-grafana-dashboard-json
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $grafanaDashboardJson | nindent 2 }}
+{{- if .Values.observability.tls.rulesEnabled }}
+---
+{{- $expectedTls := dict "kodex-expected-tls.yml" (include "kodex-infra.requireWhitelistedFile" (list . "files/otel/k3s-only/kodex-expected-tls.yml")) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-expected-tls
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $expectedTls | nindent 2 }}
+{{- end }}
+{{- if .Values.observability.capacity.rulesEnabled }}
+---
+{{- $capacityRulesContent := include "kodex-infra.requireWhitelistedFile" (list . "files/k8s/capacity/kodex-expected-capacity.yml") }}
+{{- $expectedEnvSelector := printf "deployment_environment_name=%q" .Values.runtimeConfig.deploymentEnvironment }}
+{{- if not (contains $expectedEnvSelector $capacityRulesContent) }}
+{{- fail (printf "kodex-infra: files/k8s/capacity/kodex-expected-capacity.yml does not target %s; adjust isolated capacity rules before enabling observability.capacity.rulesEnabled" $expectedEnvSelector) }}
+{{- end }}
+{{- $expectedCapacity := dict "kodex-expected-capacity.yml" $capacityRulesContent }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-expected-capacity
+  namespace: {{ .Release.Namespace }}
+data:
+{{- toYaml $expectedCapacity | nindent 2 }}
+{{- end }}

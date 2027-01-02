@@ -1,0 +1,258 @@
+# Layer 2 non-secret isolated rehearsal environment baseline for `kodex-infra` (H5).
+# Three-layer merge contract (H2.2):
+#   1. kodex-infra/values.yaml                                (packaged chart defaults)
+#   2. environments/rehearsal/infra/values-rehearsal.yaml     (this file; never packaged into chart .tgz)
+#   3. <OP_ID>/inputs/release-values.yaml                     (H3/H5 per-operation leased rehearsal inputs)
+#
+# Strict isolation guarantees (H5):
+# - Never reuses production nodeHostname (xiaoxin-ubuntu), host paths (/var/lib/kodex-k3s/*),
+#   public domains (kodex.stream0.top / assets.kodex.stream0.top), production deploymentEnvironment,
+#   production turnKeyPrefix, or production credentials / trust roots.
+# - RFC 2606 `.invalid` URLs and the placeholder `rehearsal-k3s-node` hostname are non-routable markers
+#   that H5 Layer 3 release-values.yaml MUST override with the actual leased amd64 Linux host and isolated origin.
+# - Null-default Layer 1 fields (runtimeConfig.commandAdmissionNamespace, postgres.probeDatabase,
+#   observability.probe.privateCa.{configMapName,key}) are intentionally omitted here so Helm v3
+#   coalesceTables preserves Layer 1 null values without deleting schema-required keys.
+# - V2/V5a start with serviceAccountMode: "legacy" and probeDatabase: null (inherited) to exercise
+#   zero-diff adoption; V5b independently transitions postgres.probeDatabase to "postgres" in Layer 3.
+
+storage:
+  # Isolated placeholder hostname; H5 Layer 3 release-values.yaml overrides with the leased amd64 node hostname.
+  nodeHostname: "rehearsal-k3s-node"
+  volumes:
+    postgres:
+      hostPath: "/var/lib/kodex-rehearsal-k3s/postgres"
+      capacity: "64Gi"
+    redis:
+      hostPath: "/var/lib/kodex-rehearsal-k3s/redis"
+      capacity: "8Gi"
+    prometheus:
+      hostPath: "/var/lib/kodex-rehearsal-k3s/otel-prometheus"
+      capacity: "8Gi"
+    tempo:
+      # Must be backed by a dedicated 4Gi hard-quota mount on the isolated rehearsal host (H5).
+      hostPath: "/var/lib/kodex-rehearsal-k3s/otel-tempo"
+      capacity: "4Gi"
+    grafana:
+      hostPath: "/var/lib/kodex-rehearsal-k3s/otel-grafana"
+      capacity: "2Gi"
+
+runtimeConfig:
+  # Non-routable RFC 2606 placeholders; Layer 3 release-values.yaml overrides with isolated rehearsal origin.
+  publicBaseUrl: "https://kodex.rehearsal.invalid"
+  publicStaticBaseUrl: "https://assets.kodex.rehearsal.invalid"
+  # Fail-closed loopback baseline; Layer 3 supplies the isolated rehearsal ingress/L7 proxy CIDRs.
+  trustedProxies: "127.0.0.1/32"
+  deploymentEnvironment: "rehearsal"
+  otelEnabled: true
+  otelExporterOtlpEndpoint: "https://collector.kodex.svc.cluster.local:4318"
+  otelRootSampleRatio: "1.0"
+  jfrProfilingEnabled: false
+  # In-cluster Service DNS baseline; Layer 3 overrides together with probe.hostAliases + probe.privateCa
+  # when testing rehearsal TLS SAN and isolated CA trust.
+  probeBaseUrl: "https://kodex-api.kodex.svc.cluster.local:8443"
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
+  turnKeyPrefix: "kodex:rehearsal:v7:turn"
+  redisAppendOnly: "yes"
+  # commandAdmissionNamespace inherits null from Layer 1 (omitted from ConfigMap).
+
+postgres:
+  database: "kodex"
+  # probeDatabase inherits null from Layer 1 (keeps `-d "$POSTGRES_DB"` on all 3 probes for V2 adoption).
+  # V5b sets probeDatabase: "postgres" in an independent Layer 3 `infra-upgrade` operation.
+  secretName: "kodex-postgres-secret"
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 60
+  image: "postgres:17-bookworm"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    sharedBuffers: "384MB"
+    workMem: "2MB"
+    maxConnections: 80
+    effectiveCacheSize: "1GB"
+    walLevel: "logical"
+    maxWalSize: "2GB"
+    listenAddresses: "*"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "768Mi"
+    limits:
+      cpu: "3"
+      memory: "1536Mi"
+  dshmSizeLimit: "256Mi"
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 24
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+redis:
+  appSecretName: "kodex-app-secrets"
+  serviceAccountMode: "legacy"
+  terminationGracePeriodSeconds: 30
+  image: "redis:8-alpine"
+  imagePullPolicy: "IfNotPresent"
+  config:
+    maxmemory: "256mb"
+    maxmemoryPolicy: "noeviction"
+    appendonly: "yes"
+    appendfsync: "everysec"
+    aofUseRdbPreamble: "yes"
+    autoAofRewritePercentage: 100
+    autoAofRewriteMinSize: "64mb"
+    # Explicit empty list renders `save ""`.
+    save: []
+  probeAcl:
+    enabled: false
+    secretName: "kodex-redis-probe"
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "1"
+      memory: "768Mi"
+  probes:
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+observability:
+  expectedTopology:
+    apiReplicas: 2
+    workerReplicas: 1
+    redisProbe: false
+  tls:
+    rulesEnabled: false
+  capacity:
+    # Kept disabled because bundled capacity rules target production deployment_environment_name.
+    rulesEnabled: false
+    probeSamplerEnabled: false
+  otelCollector:
+    serviceAccountMode: "legacy"
+    image: "otel/opentelemetry-collector-contrib:0.132.0"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-secrets"
+    tailSampling:
+      enabled: false
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3
+  prometheus:
+    serviceAccountMode: "legacy"
+    image: "prom/prometheus:v3.5.3"
+    imagePullPolicy: "IfNotPresent"
+    retentionTime: "30d"
+    retentionSize: "2GB"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "192Mi"
+      limits:
+        cpu: "500m"
+        memory: "512Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  tempo:
+    serviceAccountMode: "legacy"
+    image: "grafana/tempo:2.9.2"
+    imagePullPolicy: "IfNotPresent"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "128Mi"
+      limits:
+        cpu: "500m"
+        memory: "384Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  grafana:
+    serviceAccountMode: "legacy"
+    image: "grafana/grafana:12.3.6"
+    imagePullPolicy: "IfNotPresent"
+    secretName: "kodex-otel-grafana-secret"
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "96Mi"
+      limits:
+        cpu: "500m"
+        memory: "256Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 20
+        periodSeconds: 20
+        timeoutSeconds: 5
+  probe:
+    serviceAccountMode: "legacy"
+    image: "python:3.13.12-alpine3.23"
+    imagePullPolicy: "IfNotPresent"
+    # Layer 3 injects the isolated rehearsal kodex-api ClusterIP + TLS SAN hostAlias if needed.
+    hostAliases: []
+    redis:
+      enabled: false
+      secretName: "kodex-redis-probe"
+    privateCa:
+      # Enable in H5 Layer 3 release-values.yaml together with the isolated CA ConfigMap name and key.
+      enabled: false
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "32Mi"
+      limits:
+        cpu: "500m"
+        memory: "64Mi"
+    probes:
+      readiness:
+        periodSeconds: 10
+        timeoutSeconds: 3
+      liveness:
+        initialDelaySeconds: 15
+        periodSeconds: 20
+        timeoutSeconds: 3

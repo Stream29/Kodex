@@ -1,0 +1,45 @@
+{{- $selectorMode := include "kodex-app.apiServiceSelectorMode" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: kodex-api
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-api
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: NodePort
+  externalTrafficPolicy: {{ .Values.api.service.externalTrafficPolicy }}
+  ports:
+    - name: https
+      port: {{ int .Values.api.service.port }}
+      targetPort: https
+      nodePort: {{ int .Values.api.service.nodePort }}
+  selector:
+{{- if eq $selectorMode "isolated" }}
+    {{ .Values.ingress.isolatedSelector.key }}: {{ .Values.ingress.isolatedSelector.value | quote }}
+{{- else if eq $selectorMode "l7" }}
+    app.kubernetes.io/name: kodex-l7
+{{- else }}
+    app.kubernetes.io/name: kodex-api
+{{- end }}
+{{- if include "kodex-app.l7Enabled" . }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kodex-api-headless
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: kodex-api
+    app.kubernetes.io/part-of: kodex
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  ports:
+    - name: https
+      port: {{ int .Values.api.port }}
+      targetPort: https
+  selector:
+    app.kubernetes.io/name: kodex-api
+{{- end }}

@@ -1,0 +1,72 @@
+{{- include "kodex-infra.validateStorage" . -}}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: kodex-local-retain
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/part-of: kodex
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+{{- $volumes := list
+  (dict "key" "postgres"   "pvName" "kodex-postgres-pv"        "pvcName" "postgres-data"        "component" "postgres")
+  (dict "key" "redis"      "pvName" "kodex-redis-pv"           "pvcName" "redis-data"           "component" "redis")
+  (dict "key" "prometheus" "pvName" "kodex-otel-prometheus-pv" "pvcName" "otel-prometheus-data" "component" "prometheus")
+  (dict "key" "tempo"      "pvName" "kodex-otel-tempo-pv"      "pvcName" "otel-tempo-data"      "component" "tempo")
+  (dict "key" "grafana"    "pvName" "kodex-otel-grafana-pv"    "pvcName" "otel-grafana-data"    "component" "grafana")
+}}
+{{- range $volumes }}
+{{- $vol := index $.Values.storage.volumes .key }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ .pvName }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: {{ .component }}
+spec:
+  capacity:
+    storage: {{ $vol.capacity }}
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: {{ $.Release.Namespace }}
+    name: {{ .pvcName }}
+  local:
+    path: {{ $vol.hostPath }}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - {{ $.Values.storage.nodeHostname }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .pvcName }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: {{ .component }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: {{ .pvName }}
+  resources:
+    requests:
+      storage: {{ $vol.capacity }}
+{{- end }}

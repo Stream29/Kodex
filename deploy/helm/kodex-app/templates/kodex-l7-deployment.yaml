@@ -1,0 +1,120 @@
+{{- if include "kodex-app.l7Enabled" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kodex-l7
+  namespace: {{ .Values.namespace }}
+spec:
+  replicas: {{ include "kodex-app.l7Replicas" . }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ int .Values.l7.strategy.maxSurge }}
+      maxUnavailable: {{ int .Values.l7.strategy.maxUnavailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-l7
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-l7
+        app.kubernetes.io/part-of: kodex
+{{- if not (kindIs "invalid" .Values.configInputs.l7) }}
+      annotations:
+        kodex.stream29.github.io/config-inputs-sha256: {{ .Values.configInputs.l7 | quote }}
+{{- end }}
+    spec:
+{{- if not .Values.l7.omitServiceAccountName }}
+      serviceAccountName: default
+{{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ int .Values.l7.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caddy
+          image: {{ include "kodex-app.l7ImageRef" . | quote }}
+          imagePullPolicy: {{ .Values.l7.image.pullPolicy }}
+          # Copy without xattrs so exec works with an empty capability bounding set on port 9443.
+          # --watch reloads single-file directory projections from ConfigMap/kodex-l7 without rolling the Pod.
+          command: ["/bin/sh", "-ec"]
+          args:
+{{- if .Values.l7.watchEnabled }}
+            - |
+              cp /usr/bin/caddy /tmp/caddy
+              exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --watch
+{{- else }}
+            - |
+              cp /usr/bin/caddy /tmp/caddy
+              exec /tmp/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+{{- end }}
+          env:
+            - name: XDG_CONFIG_HOME
+              value: /tmp/config
+            - name: XDG_DATA_HOME
+              value: /tmp/data
+            - name: GOMEMLIMIT
+              value: {{ .Values.l7.gomemlimit | quote }}
+          ports:
+            - name: https
+              containerPort: {{ int .Values.l7.port }}
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              port: https
+              path: /readyz
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 6
+            successThreshold: 1
+          livenessProbe:
+            tcpSocket:
+              port: https
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: {{ .Values.l7.resources.requests.cpu | quote }}
+              memory: {{ .Values.l7.resources.requests.memory | quote }}
+            limits:
+              cpu: {{ .Values.l7.resources.limits.cpu | quote }}
+              memory: {{ .Values.l7.resources.limits.memory | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/caddy
+              readOnly: true
+            - name: tailnet-tls
+              mountPath: /run/secrets/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: kodex-l7
+{{- if .Values.l7.watchEnabled }}
+            items:
+              - key: Caddyfile
+                path: Caddyfile
+{{- end }}
+        - name: tailnet-tls
+          secret:
+            secretName: {{ .Values.secrets.tailnetTls }}
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.l7.tmpSizeLimit }}
+{{- end }}

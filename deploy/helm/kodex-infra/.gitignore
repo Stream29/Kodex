@@ -1,0 +1,3 @@
+# Temporary whitelist staging directory populated only during packaging.
+# Never commit duplicated deploy/otel or deploy/k8s/capacity files here.
+/files/
