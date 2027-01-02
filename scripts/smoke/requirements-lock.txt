@@ -1,0 +1,54 @@
+# E2E40 R2a offline Python dependency lock manifest (Python 3.11+, Linux amd64 test slot).
+#
+# Core entry (`run.py`), U0 locks/ledger (`config.py`, `ledger.py`), and all pure-invariant
+# unit tests (`tests/test_smoke_invariants.py`) use ONLY the Python 3.11+ standard library.
+#
+# Optional packages below are imported LAZILY only on live paths that need them:
+#   - aiohttp : U1/U4 loopback HTTP/SSE protocol stub (`stub_server.py`)
+#   - redis   : U1 raw-byte SCAN/UNLINK/DBSIZE Redis harness (`local_stack.py`)
+#   - PyYAML  : U5 2A strict YAML stream parsing & U6 2B static kubeconfig parsing
+#
+# Reproducible Offline Wheelhouse Provisioning Contract (P2-03):
+#   1. On an approved build/staging host matching Linux x86_64 + Python 3.11, download the closed
+#      offline wheelhouse and generate `/etc/kodex-smoke/requirements-hashed.lock` with exact SHA-256
+#      hashes for every wheel (using PEP 427 filename splitting and verifying exact match against the
+#      approved package set in `scripts/smoke/requirements-lock.txt`):
+#        pip download --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.11 \
+#            -d /opt/kodex-smoke/wheelhouse -r scripts/smoke/requirements-lock.txt
+#        python3.11 -I -B -c 'import hashlib, pathlib, re
+#        req = {}
+#        for ln in pathlib.Path("scripts/smoke/requirements-lock.txt").read_text("utf-8").splitlines():
+#            s = ln.split("#", 1)[0].strip()
+#            if s:
+#                p, v = s.split("==", 1)
+#                req[re.sub(r"[-_.]+", "-", p).lower()] = v
+#        seen, out = {}, []
+#        for w in sorted(pathlib.Path("/opt/kodex-smoke/wheelhouse").glob("*.whl")):
+#            parts = w.stem.split("-")
+#            if len(parts) not in (5, 6) or not parts[0] or not parts[1]:
+#                raise SystemExit(f"Invalid PEP 427 wheel filename: {w.name}")
+#            pkg = re.sub(r"[-_.]+", "-", parts[0]).lower(); ver = parts[1]
+#            seen.setdefault(pkg, set()).add(ver)
+#            h = hashlib.sha256(w.read_bytes()).hexdigest()
+#            out.append(f"{pkg}=={ver} --hash=sha256:{h}")
+#        if {k: {v} for k, v in req.items()} != seen:
+#            raise SystemExit(f"Wheelhouse set mismatch: expected={req} observed={seen}")
+#        pathlib.Path("/etc/kodex-smoke/requirements-hashed.lock").write_text("\n".join(out) + "\n", "utf-8")'
+#   2. Install on the offline Linux amd64 test slot ONLY with `--no-index --require-hashes`:
+#        python3.11 -m pip install --no-index --find-links /opt/kodex-smoke/wheelhouse \
+#            --only-binary=:all: --require-hashes -r /etc/kodex-smoke/requirements-hashed.lock
+#   3. Note: Exact wheel SHA-256 digests depend on the target Linux amd64 Python 3.11 CPython
+#      ABI (`cp311-cp311-manylinux_*_x86_64.whl`) and MUST be recorded from the staged offline
+#      wheelhouse at slot provisioning time (never guessed or fabricated in-repo).
+
+aiohttp==3.11.18
+aiohappyeyeballs==2.6.1
+aiosignal==1.3.2
+attrs==25.3.0
+frozenlist==1.5.0
+multidict==6.4.3
+propcache==0.3.1
+yarl==1.19.0
+idna==3.10
+redis==5.2.1
+PyYAML==6.0.2
